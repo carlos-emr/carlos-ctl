@@ -71,7 +71,7 @@ import subprocess
 import sys
 
 # === BEGIN GENERATED DATA (generate_manifests.py) ===
-SCHEMA_MAP_VERSION = 'o19map-8+99e99907'
+SCHEMA_MAP_VERSION = 'o19map-8+b5154180'
 O19_PROFILE = 'on'
 SUPPORTED_PROVINCES = ['on', 'bc']
 REQUIRED_TABLES = [
@@ -742,6 +742,10 @@ B3_FLAGGED_COLUMNS = {
         'dispensingUnits':
             "`dispensingUnits` IS NOT NULL AND `dispensingUnits` <> ''",
     },
+    'favorites': {
+        'dispensingUnits':
+            "`dispensingUnits` IS NOT NULL AND `dispensingUnits` <> ''",
+    },
 }
 CHARSET_SCAN = {
     'appointment': ['reason', 'notes', 'name'],
@@ -918,7 +922,7 @@ LEGACY_PREVENTION_TYPES = [
     'fIPV',
 ]
 PROFILE_BC = {
-    'SCHEMA_MAP_VERSION': 'o19map-8+721abab3',
+    'SCHEMA_MAP_VERSION': 'o19map-8+abbdc2ba',
     'O19_PROFILE': 'bc',
     'PATIENT_DATA_TABLES': [
         'DrugDispensing',
@@ -1599,6 +1603,10 @@ PROFILE_BC = {
                 "`fileSignature` IS NOT NULL AND `fileSignature` <> ''",
         },
         'drugs': {
+            'dispensingUnits':
+                "`dispensingUnits` IS NOT NULL AND `dispensingUnits` <> ''",
+        },
+        'favorites': {
             'dispensingUnits':
                 "`dispensingUnits` IS NOT NULL AND `dispensingUnits` <> ''",
         },

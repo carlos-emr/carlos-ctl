@@ -178,9 +178,15 @@ class TestMergeStatement(unittest.TestCase):
         doc = o19map_schema.TABLES["document"]
         sql = o19etl.copy_statement("document", doc, "src", "dst",
                                     {c: col() for c in doc["cols"]})
-        # bound to the TARGET column, not merely present somewhere in the
-        # select list (observationdate is copied as itself too)
-        self.assertEqual(selected_expr(sql, "receivedDate"),
+        # document.receivedDate (Date Received) is deliberately NOT
+        # synthesized (carlos-emr/carlos#6477): OSCAR 19 never recorded
+        # receipt, and the observation date is the clinical event, so the
+        # column is left out of the copy and arrives empty ("not recorded")
+        targets = sql.split("SELECT")[0]
+        self.assertNotIn("`receivedDate`", targets)
+        self.assertNotIn("receivedDate", doc.get("value_exprs", {}))
+        # observationdate itself still copies as itself
+        self.assertEqual(selected_expr(sql, "observationdate"),
                          "s.`observationdate`")
         tick = o19map_schema.TABLES["tickler"]
         sql = o19etl.copy_statement("tickler", tick, "src", "dst",
