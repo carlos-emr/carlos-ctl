@@ -920,7 +920,18 @@ hold the right NUMBER of rows but not the same values \(em about what
 the ETL did, where content-transfer is about the dump and the restore;
 the few tables a later step deliberately rewrites are reported
 .B NOT CHECKED
-with the reason instead of compared). Every class is recorded in the report and
+with the reason instead of compared),
+.B consent-changes
+(OSCAR 19 consent rows would be stored differently from the clinic's
+record \(em a duplicate live record retired, or a flag the dump left
+NULL filled in. Whether a patient is treated as consenting rides on
+these rows, so the import refuses before copying Consent until this is
+given; it then lists the affected patients in the root\-only
+.I consent-details.txt
+for the clinic to re\-confirm after go\-live, and keeps what each row
+held in the EMR database's
+.IR Consent_migration_audit ).
+Every class is recorded in the report and
 survives \-\-resume.
 .RE
 .TP
@@ -1079,6 +1090,11 @@ the root\-only
 (the primary keys of the rows P7's value checks disagreed about \(em
 PHI\-correlating, so the report carries the counts and this file the
 keys),
+the root\-only
+.I consent-details.txt
+(the patients whose Consent rows the import changed, with what each held
+before \(em PHI\-correlating, so the report carries the counts and this
+file the rows),
 .I roles-details.txt
 and
 .IR privilege-diff.txt ,

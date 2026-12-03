@@ -1625,6 +1625,125 @@ def consent_live_duplicates_sql(dst_schema: str) -> str:
             .format(dst_schema, CONSENT_TABLE))
 
 
+#: CARLOS's own record of what a consent migration changed (created by
+#: V1.0.59.30). The import writes its changes beside the migration's,
+#: under its own `migration` value, so the evidence for a consent
+#: decision is kept and backed up with the consent. `o19_archive` is a
+#: separate schema the nightly dump does not cover (#6482).
+CONSENT_AUDIT_TABLE = "Consent_migration_audit"
+CONSENT_AUDIT_MIGRATION = "o19_import"
+
+#: The clinic's hand-off: one line per consent row the import changed,
+#: in the root-only workspace like every other file that names patients.
+CONSENT_DETAILS_FILE = "consent-details.txt"
+CONSENT_DETAILS_COLUMNS = (
+    "consent_id", "demographic_no", "consent_type_id", "reason",
+    "prior_explicit", "prior_optout", "prior_deleted",
+    "explicit", "optout", "deleted")
+
+
+def consent_audit_statements(dst_schema: str, archive_schema: str
+                             ) -> List[str]:
+    """Carry what the helper recorded onto the target, after the copy:
+    one `Consent_migration_audit` row per changed Consent row and reason.
+
+    One reason word per row, as the migration writes them: the helper
+    joins the two words with a comma for a row changed twice, and a
+    reader asking for `reason = 'duplicate_retired'` must find it either
+    way. The word never overlaps the other (`INSTR` is unambiguous).
+
+    Joined to the target's own Consent row, so an audit row always names
+    a consent the target holds, and keyed by the id the copy STORED
+    (the helper's `id`). Safe to repeat: a resumed run reaches this step
+    again, and `uq_consent_migration_reason` would otherwise refuse the
+    second write."""
+    return [
+        "INSERT INTO `{0}`.`{1}` (`consent_id`, `migration`, `reason`, "
+        "`prior_explicit`, `prior_optout`, `prior_deleted`) SELECT "
+        "r.`id`, '{2}', '{3}', r.`prior_explicit`, r.`prior_optout`, "
+        "r.`prior_deleted` FROM `{4}`.`{5}` r JOIN `{0}`.`{6}` c ON "
+        "c.`id` = r.`id` WHERE INSTR(r.`reason`, '{3}') > 0 AND NOT "
+        "EXISTS (SELECT 1 FROM `{0}`.`{1}` a WHERE a.`consent_id` = "
+        "r.`id` AND a.`migration` = '{2}' AND a.`reason` = '{3}')".format(
+            dst_schema, CONSENT_AUDIT_TABLE, CONSENT_AUDIT_MIGRATION,
+            word, archive_schema, consent_live_table(), CONSENT_TABLE)
+        for word in (CONSENT_NULL_FLAG, CONSENT_DUPLICATE)]
+
+
+def consent_details_sql(dst_schema: str, archive_schema: str) -> str:
+    """The rows the clinic is handed (`CONSENT_DETAILS_COLUMNS`): every
+    Consent row the import changed, what it held before and what is
+    stored now, ordered so one patient's rows sit together. Read after
+    the copy, from the target, because the helper holds only the flags,
+    not the patient or the consent type."""
+    return ("SELECT c.`id`, c.`demographic_no`, c.`consent_type_id`, "
+            "r.`reason`, r.`prior_explicit`, r.`prior_optout`, "
+            "r.`prior_deleted`, c.`explicit`, c.`optout`, c.`deleted` "
+            "FROM `{0}`.`{1}` c JOIN `{2}`.`{3}` r ON r.`id` = c.`id` "
+            "WHERE r.`reason` IS NOT NULL ORDER BY c.`demographic_no`, "
+            "c.`consent_type_id`, c.`id`".format(
+                dst_schema, CONSENT_TABLE, archive_schema,
+                consent_live_table()))
+
+
+#: The operator's sign-off for Consent rows the import stores differently
+#: from the clinic's record. Whether a patient is treated as consenting
+#: rides on these rows (PatientConsentManager.hasPatientConsented), so
+#: the rules are applied only once somebody has agreed to them for this
+#: clinic; the clinic is handed the list (#6482).
+CONSENT_CHANGES_ACCEPT = "consent-changes"
+
+#: Printed at the head of the clinic's list; `#` lines are commentary.
+CONSENT_DETAILS_PREAMBLE = (
+    "# CARLOS EMR - OSCAR 19 import: consent records the import changed",
+    "# PHI-correlating: demographic_no joins to a patient. Root-only; hand it "
+    "to the clinic's privacy contact, do not mail or paste it.",
+    "# CARLOS treats a patient with no live consent record of a type as NOT "
+    "consenting to it. Re-confirm these patients' consents after go-live.",
+    "# reason: null_flag = a flag the dump left NULL was filled in (no "
+    "recorded decision is stored as an opt-out and retired);",
+    "#         duplicate_retired = the patient held another live record of the "
+    "same type, which stayed live (an opt-out is kept ahead of an opt-in).",
+    "# prior_* is what the clinic's OSCAR 19 row held (NULL = no value); "
+    "explicit, optout and deleted are what is stored now (deleted 1 = retired).",
+    "# The same facts are kept in " + CONSENT_AUDIT_TABLE + " (migration '"
+    + CONSENT_AUDIT_MIGRATION + "') in the EMR database.",
+)
+
+
+def consent_details_text(rows: Sequence[Sequence[str]]) -> str:
+    """The clinic's list as written: the commentary, the column heads, then
+    one tab-separated line per row `consent_details_sql` returned. Values
+    are numbers or the word NULL (the client's rendering of SQL NULL), so
+    nothing needs quoting."""
+    lines = list(CONSENT_DETAILS_PREAMBLE)
+    lines.append("\t".join(CONSENT_DETAILS_COLUMNS))
+    lines.extend("\t".join(str(v) for v in row) for row in rows)
+    return "\n".join(lines) + "\n"
+
+
+def consent_changes_refusal(changed: int, lines: Sequence[str],
+                            dst_schema: str, state_dir: str) -> str:
+    """Why the import will not copy Consent without the sign-off. Counts
+    only: a consent row names a patient, and this goes to the terminal and
+    the log. `lines` are the report's own count lines, so the operator
+    reads here what the report would have said."""
+    return (
+        "{0}: {1} row(s) would be stored differently from the clinic's "
+        "OSCAR 19 record:\n  {2}\n"
+        "CARLOS treats a patient with no live consent record of a type as "
+        "NOT consenting to it, so a retired record means the patient is not "
+        "consenting for that purpose until the consent is recorded again. "
+        "Nothing was copied for this table. Review the consent rules in the "
+        "operator guide, then re-run with --resume --accept {3}. The import "
+        "then lists the affected patients in {4} (0600, in {5}) for the "
+        "clinic to re-confirm after go-live, and keeps what each row held in "
+        "{6}.{7}.".format(
+            CONSENT_TABLE, changed, "\n  ".join(lines),
+            CONSENT_CHANGES_ACCEPT, CONSENT_DETAILS_FILE, state_dir,
+            dst_schema, CONSENT_AUDIT_TABLE))
+
+
 def window_delete_statement(table: str, entry: dict, dst_schema: str,
                             window: Tuple[int, int]) -> str:
     """Clear one PK window on the target before re-copying it: a resumed
@@ -3195,6 +3314,16 @@ def etl_precheck_problems(ctx, plain, query, src_schema: str,
             "import. Install the fixed package pair; unchanged package "
             "files can also carry this older mapping".format(
                 CONSENT_TABLE, arch, consent_live_table()))
+    elif consent and CONSENT_AUDIT_TABLE not in dst_info:
+        # CARLOS's own migration (V1.0.59.30) creates it, and the import
+        # keeps what it changes in Consent rows there; without it the
+        # record would live only in o19_archive, which no nightly dump
+        # covers, so the rules are not applied at all
+        problems.append(
+            "{0}: missing from target schema. The import keeps what it "
+            "changes in Consent rows there (created by CARLOS's migration "
+            "V1.0.59.30); migrate the target first".format(
+                CONSENT_AUDIT_TABLE))
     if admin_user == o19map_schema.SEED_USER_NAME:
         problems.append("--admin-user must not be the seeded login '{0}'"
                         .format(admin_user))
@@ -3446,6 +3575,7 @@ class EtlRun(object):
         self.arch = ctx["archive_schema"]
         self.state_dir = ctx["state_dir"]
         self.report = ctx["report"]
+        self.accepted = frozenset(ctx.get("accepted") or ())
         self.progress = progress
         self.src_info = src_info
         self.dst_info = dst_info
@@ -3919,23 +4049,57 @@ def etl_consent_live(run: 'EtlRun', entry: dict, tstate: dict,
          "change: earlier versions of this import brought them in "
          "live"),
     ]
-    # replaced, not appended: a resumed run counts again
-    del run.consent_lines[:]
-    for what, line in lines:
-        if counted.get(what):
-            run.consent_lines.append(
-                line.format(CONSENT_TABLE, counted[what]))
+    counts_lines = [line.format(CONSENT_TABLE, counted[what])
+                    for what, line in lines if counted.get(what)]
     # "changed" (every row the helper gave a reason) has no line of its
     # own: it is what the pointer promises, and it also covers a NULL
     # `explicit` filled as implied, which no line above counts. A row
     # that only stays deleted has no reason and is not a change.
-    if counted.get("changed"):
+    changed = counted.get("changed", 0)
+    if changed and CONSENT_CHANGES_ACCEPT not in run.accepted:
+        # before a line is kept or a row copied: whether a patient is
+        # treated as consenting rides on these rows, and the rules are
+        # applied only once somebody has agreed to them for this clinic
+        die(consent_changes_refusal(changed, counts_lines, run.dst,
+                                    run.state_dir))
+    # replaced, not appended: a resumed run counts again
+    del run.consent_lines[:]
+    run.consent_lines.extend(counts_lines)
+    if changed:
         run.consent_lines.append(
             "{0}: what each changed row held before, and why it was "
             "changed, is kept in {1}.{2} (prior_explicit, prior_optout, "
             "prior_deleted, reason)".format(
                 CONSENT_TABLE, arch, consent_live_table()))
+        run.consent_lines.append(
+            "ACKNOWLEDGED (--accept {0}): {1} consent row(s) stored "
+            "differently from the clinic's record. The patients are listed "
+            "in {2} (0600, in the import workspace; PHI-correlating, not "
+            "repeated here) for the clinic to re-confirm after go-live, and "
+            "each row's prior values are kept in {3}.{4} (migration "
+            "'{5}')".format(
+                CONSENT_CHANGES_ACCEPT, changed, CONSENT_DETAILS_FILE,
+                run.dst, CONSENT_AUDIT_TABLE, CONSENT_AUDIT_MIGRATION))
     save_progress(run.state_dir, run.progress)
+
+
+def etl_consent_record(run: 'EtlRun') -> None:
+    """After the copy: hand the clinic the patients whose consent rows the
+    import changed, and keep what each row held in CARLOS's own audit
+    table, where it is backed up with the consent.
+
+    Safe to repeat -- a resumed run reaches it again: the list is
+    rewritten from the same rows and the audit insert skips what is
+    already there. Nothing is written when nothing changed."""
+    from . import o19import  # imports this module; resolved lazily
+    rows = run.query(consent_details_sql(run.dst, run.arch))
+    if not rows:
+        return
+    o19import.write_private(
+        os.path.join(run.state_dir, CONSENT_DETAILS_FILE),
+        consent_details_text(rows))
+    for sql in consent_audit_statements(run.dst, run.arch):
+        run.query(sql)
 
 
 def etl_consent_check(run: 'EtlRun') -> None:
@@ -4482,6 +4646,7 @@ def run_etl(ctx, make_password_hash: Callable[[], Tuple[str, str, str]]):
             etl_copy_table(run, table, entry, tstate, dcols, repaired)
             if ranked:
                 etl_consent_check(run)
+                etl_consent_record(run)
         etl_post_copy(run, table, entry, base_entry, tstate, dcols)
     # persisted for the validation report, which is written by a later
     # phase and cannot re-derive them: the ledger's marks make the second

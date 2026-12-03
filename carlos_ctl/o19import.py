@@ -88,6 +88,11 @@ ACCEPT_CLASSES = (
     # the ETL did afterwards, and an operator who accepted one has not
     # seen the other.
     "content-migration",
+    # Consent rows the import stores differently from the clinic's record
+    # (retired, or a NULL flag filled): whether a patient is treated as
+    # consenting rides on them, so the rules are applied only once
+    # someone has agreed to them for this clinic (#6482)
+    o19etl.CONSENT_CHANGES_ACCEPT,
 )
 
 #: the run's own copy of the clinic's content digests: P2 measures the
@@ -3495,7 +3500,8 @@ RUN_FILES = ("report.txt", "import-report.txt", "import-report.json", o19debug.F
              "roles-details.txt", "privilege-diff.txt",
              "verify-details.txt", "verify-documents-details.txt", PRISTINE_DETAILS,
              "documents-details.txt", o19docs.DOCUMENT_PREFLIGHT_DETAILS, "billing-files-details.txt",
-             CONTENT_DETAILS, VERIFY_PROBLEMS, "preflight.txt",
+             CONTENT_DETAILS, VERIFY_PROBLEMS, o19etl.CONSENT_DETAILS_FILE,
+             "preflight.txt",
              "preflight.json", "etl-progress.json",
              "content-transfer.json", "o19-digests.json",
              "source-set.json", "staging-diagnostics.txt",

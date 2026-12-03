@@ -754,6 +754,146 @@ class TestTheImportRanksAsTheMigrationDoes(unittest.TestCase):
                 self.assertEqual(sorted(reasons), sorted(
                     (o19etl.CONSENT_NULL_FLAG, o19etl.CONSENT_DUPLICATE)))
 
+    def test_the_audit_table_is_the_one_the_migration_creates(self):
+        # the import writes into CARLOS's own table; if the migration
+        # renames it or a column, this fails instead of the first import
+        for name, text in self.migration_texts():
+            with self.subTest(migration=name):
+                self.assertIn(
+                    "CREATE TABLE IF NOT EXISTS {0} (".format(
+                        o19etl.CONSENT_AUDIT_TABLE), text)
+                for column in ("consent_id", "migration", "reason",
+                               "prior_explicit", "prior_optout",
+                               "prior_deleted"):
+                    self.assertIn(column, text)
+
+
+class ConsentRecordBase(ConsentReplayBase):
+
+    """The helper's record, carried onto the target after the copy: the
+    audit rows CARLOS keeps with the consent (#6482) and the list the
+    clinic is handed."""
+
+    def setUp(self):
+        super(ConsentRecordBase, self).setUp()
+        # the table V1.0.59.30 creates, reduced to what the import
+        # writes and the unique key that makes a repeat harmless
+        self.db.execute(
+            "CREATE TABLE dst.Consent_migration_audit (id INTEGER PRIMARY "
+            "KEY AUTOINCREMENT, consent_id INTEGER NOT NULL, migration "
+            "TEXT NOT NULL, reason TEXT NOT NULL, prior_explicit INTEGER, "
+            "prior_optout INTEGER, prior_deleted INTEGER, UNIQUE "
+            "(consent_id, migration, reason))")
+
+    def record_onto_target(self):
+        for sql in o19etl.consent_audit_statements(DST, ARCH):
+            self.run_sql(sql)
+
+    def audited(self):
+        """(consent_id, migration, reason, prior_explicit, prior_optout,
+        prior_deleted), in a fixed order."""
+        return self.db.execute(
+            "SELECT consent_id, migration, reason, prior_explicit, "
+            "prior_optout, prior_deleted FROM dst.Consent_migration_audit "
+            "ORDER BY consent_id, reason").fetchall()
+
+    def listed(self):
+        return self.run_sql(o19etl.consent_details_sql(DST, ARCH))
+
+
+class TestTheAuditRowsCarriedOntoTheTarget(ConsentRecordBase):
+
+    def test_a_retired_duplicate_is_audited_with_what_it_held(self):
+        # a patient opted out in 2019 and back in during 2022, both live:
+        # the opt-out stays, and the 2022 opt-in's flags are kept
+        self.imported(row(1, optout=1, edited=EARLY),
+                      row(2, optout=0, explicit=1, edited=LATE))
+        self.record_onto_target()
+        self.assertEqual(self.audited(), [
+            (2, "o19_import", "duplicate_retired", 1, 0, 0)])
+
+    def test_a_null_flag_is_audited_as_the_null_it_was(self):
+        self.imported(row(1, optout=None))
+        self.record_onto_target()
+        self.assertEqual(self.audited(), [
+            (1, "o19_import", "null_flag", 0, None, 0)])
+
+    def test_a_row_changed_for_both_reasons_gets_a_row_for_each(self):
+        # the migration audits one reason word per row; the import's
+        # helper joins the two with a comma, and the audit must not
+        self.imported(row(1, explicit=1), row(2, explicit=None))
+        self.record_onto_target()
+        self.assertEqual(self.audited(), [
+            (2, "o19_import", "duplicate_retired", None, 0, 0),
+            (2, "o19_import", "null_flag", None, 0, 0)])
+
+    def test_rows_that_arrived_as_they_were_are_not_audited(self):
+        self.imported(row(1), row(2, patient=200, deleted=1),
+                      row(3, patient=300, explicit=1, optout=1))
+        self.record_onto_target()
+        self.assertEqual(self.audited(), [])
+
+    def test_running_it_again_adds_nothing(self):
+        # a resumed run reaches this step again
+        self.imported(row(1, optout=None), row(2, patient=200, explicit=1),
+                      row(3, patient=200, explicit=0, edited=LATE))
+        self.record_onto_target()
+        first = self.audited()
+        self.assertEqual(len(first), 2)
+        self.record_onto_target()
+        self.assertEqual(self.audited(), first)
+
+    def test_a_row_the_copy_did_not_store_is_not_audited(self):
+        # the audit names a consent row; one that is not on the target
+        # would name nothing
+        self.stage(row(1, optout=None))
+        self.build()
+        self.record_onto_target()
+        self.assertEqual(self.audited(), [])
+
+    def test_the_id_audited_is_the_one_stored(self):
+        # the helper's id is the stored one, so a renumbered consent
+        # is audited under the id the target holds
+        entry = dict(self.entry)
+        entry["value_exprs"] = dict(
+            entry["value_exprs"], id="s.`id` + 1000")
+        self.entry = entry
+        self.imported(row(1, optout=None))
+        self.record_onto_target()
+        self.assertEqual([r[0] for r in self.audited()], [1001])
+
+
+class TestThePatientListForTheClinic(ConsentRecordBase):
+
+    COLUMNS = ("consent_id", "demographic_no", "consent_type_id", "reason",
+               "prior_explicit", "prior_optout", "prior_deleted",
+               "explicit", "optout", "deleted")
+
+    def test_the_columns_are_the_ones_the_file_heads(self):
+        self.assertEqual(tuple(o19etl.CONSENT_DETAILS_COLUMNS),
+                         self.COLUMNS)
+
+    def test_only_changed_rows_are_listed_with_before_and_after(self):
+        self.imported(row(1, optout=1, edited=EARLY),
+                      row(2, optout=0, explicit=1, edited=LATE),
+                      row(3, patient=200, optout=None),
+                      row(4, patient=300))
+        self.assertEqual(self.listed(), [
+            (2, 100, 10, "duplicate_retired", 1, 0, 0, 1, 0, 1),
+            (3, 200, 10, "null_flag", 0, None, 0, 0, 1, 1)])
+
+    def test_the_list_is_ordered_by_patient_type_then_id(self):
+        self.imported(row(5, patient=300, optout=None),
+                      row(4, patient=100, ctype=3, optout=None),
+                      row(3, patient=100, ctype=1, optout=None),
+                      row(2, patient=200, optout=None))
+        self.assertEqual([(r[1], r[2], r[0]) for r in self.listed()], [
+            (100, 10, 3), (100, 30, 4), (200, 10, 2), (300, 10, 5)])
+
+    def test_a_dump_with_nothing_changed_lists_nothing(self):
+        self.imported(row(1), row(2, patient=200, deleted=1))
+        self.assertEqual(self.listed(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

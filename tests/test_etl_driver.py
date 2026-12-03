@@ -29,6 +29,7 @@ import io
 import os
 import re
 import shutil
+import stat
 import tempfile
 import unittest
 from unittest import mock
@@ -168,6 +169,10 @@ class FakeDb(object):
         self.bounds = over.pop("bounds", {"measurements": (1, 3)})
         self.scalars = dict(DEFAULT_SCALARS)
         self.scalars.update(over.pop("scalars", {}))
+        #: {needle: [row, ...]} for a read that returns ROWS, not a count:
+        #: the first needle found in the statement answers it. Values are
+        #: strings, as the client returns them (SQL NULL is "NULL").
+        self.rows = over.pop("rows", {})
         self.fail_on = over.pop("fail_on", None)
         #: rows the merge's anti-join will reject, answered ONLY until
         #: the merge insert has run. Afterwards every staging row has a
@@ -253,7 +258,15 @@ class FakeDb(object):
             return 0
         return self.counts.get((m.group(1), m.group(2)), 0)
 
+    #: the clinic's patient list: no rows unless a test supplies them
+    CONSENT_LIST = "SELECT c.`id`, c.`demographic_no`"
+
     def _scalar(self, sql):
+        for needle, rows in self.rows.items():
+            if needle in sql:
+                return [list(r) for r in rows]
+        if sql.startswith(self.CONSENT_LIST):
+            return []
         for needle, value in self.scalars.items():
             if needle in sql:
                 return [[str(value)]]
@@ -1173,6 +1186,9 @@ CONSENT_LOOKUP = ("IFNULL((SELECT r.`deleted` FROM "
                   "{archive}.`Consent__live` r WHERE r.`id` = s.`id`), 1)")
 CONSENT_COLUMNS = ["id", "demographic_no", "consent_type_id", "explicit",
                    "optout", "edit_date"]
+#: CARLOS's own audit table (V1.0.59.30), which the import writes into
+CONSENT_AUDIT_COLUMNS = ["id", "consent_id", "migration", "reason", "prior_explicit",
+                 "prior_optout", "prior_deleted", "recorded_at"]
 CONSENT_TYPE = {"class": "merge", "merge_keys": ["type"],
                 "surrogate_pk": "id", "cols": ["id", "type"]}
 #: the entry as a manifest generated before the ruling carries it ...
@@ -1206,7 +1222,8 @@ class ConsentDriverBase(EtlDriverBase):
         src = dict(SRC_COLUMNS, consentType=["id", "type"],
                    Consent=CONSENT_COLUMNS + ["deleted"])
         dst = dict(DST_COLUMNS, consentType=["id", "type"],
-                   Consent=CONSENT_COLUMNS + ["deleted"])
+                   Consent=CONSENT_COLUMNS + ["deleted"],
+                   Consent_migration_audit=CONSENT_AUDIT_COLUMNS)
         return FakeDb(src_columns=src, dst_columns=dst, **over)
 
     def first(self, db, prefix):
@@ -1290,7 +1307,10 @@ class TestOneLiveConsentPerType(ConsentDriverBase):
             "s.`deleted` IS NULL": 4,
             "s.`optout` IS NULL AND NOT (": 5,
             "s.`deleted` <> 0": 6,
-            "WHERE `reason` IS NOT NULL": 14}))
+            "WHERE `reason` IS NOT NULL": 14}),
+            # changed rows are refused without the operator's sign-off
+            # (TestConsentChangesNeedASignOff); this is the report's wording
+            ctx_over={"accepted": {"consent-changes"}})
         text = self.report_text(lines)
         self.assertIn("Consent: 3 live row(s) retired (deleted = 1) "
                       "because the patient holds another live record",
@@ -1341,10 +1361,14 @@ class TestOneLiveConsentPerType(ConsentDriverBase):
         # a NULL `explicit` filled as implied has no count of its own;
         # the helper still records it, and the report must say where
         _db, lines, _counts = self.run_etl(db=self.db(scalars={
-            "WHERE `reason` IS NOT NULL": 2}))
+            "WHERE `reason` IS NOT NULL": 2}),
+            ctx_over={"accepted": {"consent-changes"}})
         block = self.consent_block(lines)
         self.assertIn("is kept in o19_archive.Consent__live", block)
-        self.assertNotIn("row(s)", block)
+        # no count line of its own: only the pointer and the sign-off
+        self.assertNotIn("live row(s) retired", block)
+        self.assertNotIn("no recorded decision", block)
+        self.assertNotIn("stay deleted", block)
 
     def test_rows_that_only_stay_deleted_get_no_pointer(self):
         # nothing about them changed, so there is nothing to look up
@@ -1369,6 +1393,169 @@ class TestOneLiveConsentPerType(ConsentDriverBase):
              if re.match(r"^(INSERT INTO|UPDATE|DELETE FROM|ALTER TABLE|"
                          r"DROP TABLE( IF EXISTS)?|CREATE TABLE|RENAME "
                          r"TABLE) `o19_import`\.`Consent`", w)], [])
+
+
+class TestConsentChangesNeedASignOff(ConsentDriverBase):
+
+    """A consent the import stores differently from the clinic's record
+    is a privacy decision made on the clinic's behalf (#6482): a patient
+    with no live record of a type is treated as not consenting. The
+    import therefore refuses, before the Consent copy, until the
+    operator signs off with `--accept consent-changes`; it hands the
+    clinic the affected patients; and it keeps what each row held in
+    CARLOS's own audit table."""
+
+    SIGN_OFF = "consent-changes"
+    CHANGED = {"WHERE `reason` IS NOT NULL": 14,
+               "r.`deleted` = 1 AND": 3, "s.`optout` IS NULL AND (": 2}
+    ROWS = {"FROM `carlos`.`Consent` c JOIN": [
+        ["2", "424242", "10", "duplicate_retired", "1", "0", "0", "1",
+         "0", "1"],
+        ["3", "515151", "10", "null_flag", "0", "NULL", "0", "0", "1",
+         "1"]]}
+    AUDIT = "INSERT INTO `carlos`.`Consent_migration_audit`"
+
+    def changed_db(self, **over):
+        return self.db(scalars=dict(self.CHANGED), **over)
+
+    def signed(self):
+        return {"accepted": {self.SIGN_OFF}}
+
+    def details_path(self):
+        return os.path.join(self.state_dir, o19etl.CONSENT_DETAILS_FILE)
+
+    def test_the_class_is_one_the_import_accepts(self):
+        from carlos_ctl import o19import
+        self.assertEqual(o19etl.CONSENT_CHANGES_ACCEPT, self.SIGN_OFF)
+        self.assertIn(self.SIGN_OFF, o19import.ACCEPT_CLASSES)
+
+    def test_changed_rows_stop_the_import_before_the_copy(self):
+        db = self.changed_db()
+        message = self.refusal(db)
+        self.assertEqual(
+            [w for w in db.writes if w.startswith(self.COPY)], [])
+        self.assertEqual([w for w in db.writes if self.AUDIT in w], [])
+        self.assertFalse(os.path.exists(self.details_path()))
+        # the helper was built: that is where the count comes from
+        self.assertTrue([w for w in db.writes if self.HELPER in w])
+        self.assertIn("--resume --accept consent-changes", message)
+
+    def test_the_refusal_says_what_the_sign_off_means_in_counts_only(self):
+        message = self.refusal(self.changed_db())
+        self.assertIn("Consent: 14 row(s)", message)
+        self.assertIn("3 live row(s) retired (deleted = 1) because the "
+                      "patient holds another live record of the same "
+                      "consent type", message)
+        self.assertIn("2 live row(s) with no recorded decision", message)
+        self.assertIn("not consenting", message)
+        self.assertIn(o19etl.CONSENT_DETAILS_FILE, message)
+        self.assertIn("Consent_migration_audit", message)
+
+    def test_the_sign_off_lets_the_copy_run(self):
+        db, lines, _counts = self.run_etl(
+            db=self.changed_db(rows=self.ROWS), ctx_over=self.signed())
+        self.assertEqual(
+            len([w for w in db.writes if w.startswith(self.COPY)]), 1)
+        self.assertIn(
+            "ACKNOWLEDGED (--accept consent-changes): 14 consent row(s)",
+            self.report_text(lines))
+
+    def test_a_refused_run_resumes_once_signed_off(self):
+        with contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(SystemExit):
+            self.run_etl(db=self.changed_db())
+        self.assertNotIn(
+            "done", o19etl.load_progress(
+                self.state_dir)["tables"].get("Consent", {}))
+        db, _lines, _counts = self.run_etl(
+            db=self.changed_db(rows=self.ROWS), ctx_over=self.signed())
+        self.assertEqual(
+            len([w for w in db.writes if w.startswith(self.COPY)]), 1)
+
+    def test_nothing_changed_needs_no_sign_off(self):
+        db, lines, _counts = self.run_etl(db=self.db())
+        self.assertEqual(
+            len([w for w in db.writes if w.startswith(self.COPY)]), 1)
+        self.assertNotIn("consent-changes", self.report_text(lines))
+
+    def test_rows_that_only_stay_deleted_need_no_sign_off(self):
+        # deleted in OSCAR 19 and deleted here: nothing about them changed
+        db, _lines, _counts = self.run_etl(db=self.db(scalars={
+            "s.`deleted` <> 0": 6}))
+        self.assertEqual(
+            len([w for w in db.writes if w.startswith(self.COPY)]), 1)
+
+    def test_a_finished_copy_is_not_asked_again(self):
+        self.run_etl(db=self.changed_db(rows=self.ROWS),
+                     ctx_over=self.signed())
+        db, _lines, _counts = self.run_etl(
+            db=self.changed_db(rows=self.ROWS))
+        self.assertEqual(
+            [w for w in db.writes if w.startswith(self.COPY)], [])
+
+    def test_the_patients_are_listed_for_the_clinic_after_the_copy(self):
+        self.run_etl(db=self.changed_db(rows=self.ROWS),
+                     ctx_over=self.signed())
+        with open(self.details_path(), encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertEqual(stat.S_IMODE(os.stat(self.details_path()).st_mode),
+                         0o600)
+        body = [ln for ln in text.splitlines() if not ln.startswith("#")]
+        self.assertEqual(body, [
+            "\t".join(o19etl.CONSENT_DETAILS_COLUMNS),
+            "2\t424242\t10\tduplicate_retired\t1\t0\t0\t1\t0\t1",
+            "3\t515151\t10\tnull_flag\t0\tNULL\t0\t0\t1\t1"])
+        self.assertIn("NOT consenting", text)
+
+    def test_the_list_is_tightened_if_an_earlier_run_left_it_open(self):
+        with open(self.details_path(), "w") as fh:
+            fh.write("stale")
+        os.chmod(self.details_path(), 0o644)
+        self.run_etl(db=self.changed_db(rows=self.ROWS),
+                     ctx_over=self.signed())
+        self.assertEqual(stat.S_IMODE(os.stat(self.details_path()).st_mode),
+                         0o600)
+        with open(self.details_path(), encoding="utf-8") as fh:
+            self.assertNotIn("stale", fh.read())
+
+    def test_no_patient_reaches_the_report(self):
+        db, lines, _counts = self.run_etl(
+            db=self.changed_db(rows=self.ROWS), ctx_over=self.signed())
+        text = self.report_text(lines)
+        for identifier in ("424242", "515151"):
+            self.assertNotIn(identifier, text)
+        self.assertIn(o19etl.CONSENT_DETAILS_FILE, text)
+
+    def test_the_prior_values_are_kept_with_the_consent_after_the_copy(self):
+        db, _lines, _counts = self.run_etl(
+            db=self.changed_db(rows=self.ROWS), ctx_over=self.signed())
+        copy = self.first(db, self.COPY)
+        audits = [i for i, w in enumerate(db.log) if w.startswith(self.AUDIT)]
+        self.assertEqual(len(audits), 2, db.log)
+        self.assertTrue(all(copy < i for i in audits))
+        self.assertTrue(any("'null_flag'" in db.log[i] for i in audits))
+        self.assertTrue(any("'duplicate_retired'" in db.log[i]
+                            for i in audits))
+
+    def test_a_dump_with_no_changes_writes_no_list_and_no_audit(self):
+        db, _lines, _counts = self.run_etl(db=self.db())
+        self.assertEqual([w for w in db.writes if self.AUDIT in w], [])
+        self.assertFalse(os.path.exists(self.details_path()))
+
+    def test_a_target_without_the_audit_table_is_refused_up_front(self):
+        # CARLOS's own migration creates it; a target that lacks it
+        # cannot keep the record, and the rule is not applied silently
+        dst = {t: list(c) for t, c in DST_COLUMNS.items()}
+        dst.update(consentType=["id", "type"],
+                   Consent=CONSENT_COLUMNS + ["deleted"])
+        src = dict(SRC_COLUMNS, consentType=["id", "type"],
+                   Consent=CONSENT_COLUMNS + ["deleted"])
+        db = FakeDb(src_columns=src, dst_columns=dst)
+        message = self.refusal(db)
+        self.assertIn("Consent_migration_audit", message)
+        self.assertIn("nothing was written", message)
+        self.assertEqual(
+            [w for w in db.writes if w.startswith(self.COPY)], [])
 
 
 class TestAManifestFromBeforeTheConsentRuling(ConsentDriverBase):
