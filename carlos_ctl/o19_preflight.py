@@ -40,9 +40,11 @@ verdict. Blocker classes this mode can acknowledge (--accept, repeatable):
 archived-forms, unknown-as-archive, olis-gone, dropped-columns,
 carry-credentials (B9 — live OAuth consumer secrets or signing keys the
 copy would carry verbatim; rotate or verify them before go-live),
-charset-repair (apply a lossless repair per value), and
+charset-repair (apply a lossless repair per value),
 keep-unrepairable-text (carry the source text when a repair cannot be
-verified). The
+verified), and appointment-status-codes (carry a clinic's own meaning for
+a status code CARLOS defines, or a code differing from one only by
+letter case). The
 remaining import-side sign-offs belong to phases this mode never runs.
 The JSON report (--json) is the machine contract.
 
@@ -71,7 +73,7 @@ import subprocess
 import sys
 
 # === BEGIN GENERATED DATA (generate_manifests.py) ===
-SCHEMA_MAP_VERSION = 'o19map-8+99e99907'
+SCHEMA_MAP_VERSION = 'o19map-9+dcd84a5b'
 O19_PROFILE = 'on'
 SUPPORTED_PROVINCES = ['on', 'bc']
 REQUIRED_TABLES = [
@@ -228,7 +230,7 @@ KNOWN_TABLES = {
     'OcanStaffForm': 'archive',
     'OcanStaffFormData': 'archive',
     'OcanSubmissionLog': 'archive',
-    'OscarCode': 'reference',
+    'OscarCode': 'merge',
     'OscarJob': 'reference',
     'OscarJobType': 'reference',
     'PHRVerification': 'archive',
@@ -485,9 +487,9 @@ KNOWN_TABLES = {
     'hsfo_patient': 'archive',
     'hsfo_recommit_schedule': 'copy',
     'hsfo_system': 'archive',
-    'icd10': 'reference',
-    'icd9': 'reference',
-    'ichppccode': 'reference',
+    'icd10': 'merge',
+    'icd9': 'merge',
+    'ichppccode': 'merge',
     'immunizations': 'copy',
     'incident': 'archive',
     'incomingLabRules': 'copy',
@@ -576,7 +578,7 @@ KNOWN_TABLES = {
     'measurementCSSLocation': 'copy',
     'measurementGroup': 'merge',
     'measurementGroupStyle': 'merge',
-    'measurementMap': 'reference',
+    'measurementMap': 'merge',
     'measurementType': 'merge',
     'measurementTypeDeleted': 'copy',
     'measurements': 'copy',
@@ -739,6 +741,10 @@ B3_FLAGGED_COLUMNS = {
             "`fileSignature` IS NOT NULL AND `fileSignature` <> ''",
     },
     'drugs': {
+        'dispensingUnits':
+            "`dispensingUnits` IS NOT NULL AND `dispensingUnits` <> ''",
+    },
+    'favorites': {
         'dispensingUnits':
             "`dispensingUnits` IS NOT NULL AND `dispensingUnits` <> ''",
     },
@@ -917,8 +923,66 @@ LEGACY_PREVENTION_TYPES = [
     'dTap',
     'fIPV',
 ]
+APPOINTMENT_STATUS_RULES = {
+    'columns': [
+        'status',
+        'description',
+        'color',
+        'icon',
+        'active',
+        'short_letter_colour',
+        'short_letters',
+    ],
+    'stock': [
+        ['B', 'Billed', '#3ea4e1', 'billed.gif', 1, 0, 'BILL'],
+        ['B', 'Billed', '#3ea4e1', 'billed.gif', 1, None, None],
+        ['C', 'Cancelled', '#999999', 'cancel.gif', 1, 0, 'CAN'],
+        ['C', 'Cancelled', '#999999', 'cancel.gif', 1, None, None],
+        ['E', 'Empty Room', '#FFFF33', 'empty.gif', 1, 0, 'EmpRm'],
+        ['E', 'Empty Room', '#FFFF33', 'empty.gif', 1, None, None],
+        ['H', 'Here', '#00ee00', 'here.gif', 1, 0, 'HERE'],
+        ['H', 'Here', '#00ee00', 'here.gif', 1, None, None],
+        ['N', 'No Show', '#cccccc', 'noshow.gif', 1, 0, 'NOSHO'],
+        ['N', 'No Show', '#cccccc', 'noshow.gif', 1, None, None],
+        ['P', 'Picked', '#FFBBFF', 'picked.gif', 1, 0, 'PICK'],
+        ['P', 'Picked', '#FFBBFF', 'picked.gif', 1, None, None],
+        ['T', 'Daysheet Printed', '#FDFEC7', 'todo.gif', 1, 0, 'DSPrt'],
+        ['T', 'Daysheet Printed', '#FDFEC7', 'todo.gif', 1, None, None],
+        ['a', 'Customized 1', '#897DF8', '1.gif', 1, 0, 'CUST1'],
+        ['a', 'Customized 1', '#897DF8', '1.gif', 1, None, None],
+        ['b', 'Customized 2', '#897DF8', '2.gif', 1, 0, 'CUST2'],
+        ['b', 'Customized 2', '#897DF8', '2.gif', 1, None, None],
+        ['c', 'Customized 3', '#897DF8', '3.gif', 0, 0, 'CUST3'],
+        ['c', 'Customized 3', '#897DF8', '3.gif', 0, None, None],
+        ['d', 'Customized 4', '#897DF8', '4.gif', 1, 0, 'CUST4'],
+        ['d', 'Customized 4', '#897DF8', '4.gif', 1, None, None],
+        ['e', 'Customized 5', '#897DF8', '5.gif', 1, 0, 'CUST5'],
+        ['e', 'Customized 5', '#897DF8', '5.gif', 1, None, None],
+        ['f', 'Custumized 6', '#897DF8', '6.gif', 0, None, None],
+        ['t', 'To Do', '#FDFEC7', 'starbill.gif', 1, 0, 'TODO'],
+        ['t', 'To Do', '#FDFEC7', 'starbill.gif', 1, None, None],
+    ],
+    'carlos': [
+        'B',
+        'C',
+        'E',
+        'H',
+        'N',
+        'P',
+        'T',
+        'a',
+        'b',
+        'c',
+        'd',
+        'e',
+        'f',
+        'h',
+        't',
+    ],
+    'carlos_added': ['f', 'h'],
+}
 PROFILE_BC = {
-    'SCHEMA_MAP_VERSION': 'o19map-8+721abab3',
+    'SCHEMA_MAP_VERSION': 'o19map-9+2655ba86',
     'O19_PROFILE': 'bc',
     'PATIENT_DATA_TABLES': [
         'DrugDispensing',
@@ -1055,7 +1119,7 @@ PROFILE_BC = {
         'OcanStaffForm': 'archive',
         'OcanStaffFormData': 'archive',
         'OcanSubmissionLog': 'archive',
-        'OscarCode': 'reference',
+        'OscarCode': 'merge',
         'OscarJob': 'reference',
         'OscarJobType': 'reference',
         'PHRVerification': 'archive',
@@ -1331,9 +1395,9 @@ PROFILE_BC = {
         'hsfo_patient': 'archive',
         'hsfo_recommit_schedule': 'copy',
         'hsfo_system': 'archive',
-        'icd10': 'reference',
-        'icd9': 'reference',
-        'ichppccode': 'reference',
+        'icd10': 'merge',
+        'icd9': 'merge',
+        'ichppccode': 'merge',
         'immunizations': 'copy',
         'incident': 'archive',
         'incomingLabRules': 'copy',
@@ -1422,7 +1486,7 @@ PROFILE_BC = {
         'measurementCSSLocation': 'copy',
         'measurementGroup': 'merge',
         'measurementGroupStyle': 'merge',
-        'measurementMap': 'reference',
+        'measurementMap': 'merge',
         'measurementType': 'merge',
         'measurementTypeDeleted': 'copy',
         'measurements': 'copy',
@@ -1602,6 +1666,10 @@ PROFILE_BC = {
             'dispensingUnits':
                 "`dispensingUnits` IS NOT NULL AND `dispensingUnits` <> ''",
         },
+        'favorites': {
+            'dispensingUnits':
+                "`dispensingUnits` IS NOT NULL AND `dispensingUnits` <> ''",
+        },
     },
     'CHARSET_SCAN': {
         'appointment': ['reason', 'notes', 'name'],
@@ -1676,7 +1744,7 @@ _MANIFEST_NAMES = (
     'REQUIRED_TABLES', 'PATIENT_DATA_TABLES', 'KNOWN_TABLES',
     'B3_FLAGGED_COLUMNS', 'CHARSET_SCAN', 'DROPPED_PROP_PREFIXES',
     'DROPPED_PROP_KEYS', 'STOCK_ROLE_NAMES', 'LEGACY_PREVENTION_TYPES',
-    'PROFILES',
+    'APPOINTMENT_STATUS_RULES', 'PROFILES',
 )
 
 
@@ -1733,9 +1801,10 @@ INFO = "info"
 KEEP_UNREPAIRABLE_TEXT = "keep-unrepairable-text"
 #: the blocker classes an assessment can acknowledge (a subset of the
 #: import verb's --accept classes; a typo must not read as "accepted")
+APPOINTMENT_STATUS_ACCEPT = "appointment-status-codes"
 ACCEPT_IDS = ("archived-forms", "unknown-as-archive", "olis-gone",
               "dropped-columns", "carry-credentials", "charset-repair",
-              KEEP_UNREPAIRABLE_TEXT)
+              KEEP_UNREPAIRABLE_TEXT, APPOINTMENT_STATUS_ACCEPT)
 #: copy-class tables whose rows are live credentials (OAuth consumer
 #: secrets, signing keys); mirrors o19map_schema.CREDENTIAL_TABLES
 CREDENTIAL_TABLES = ("ServiceClient", "ServiceAccessToken", "oscarKeys", "publicKeys")
@@ -3477,6 +3546,129 @@ def check_prevention_types(c):
                 "cannot render, which stays as it is for review."))
 
 
+#: an absent value in check_appointment_statuses' rows (HEX never
+#: produces it, and a CAST to CHAR of a number never does either)
+_STATUS_NULL = "-"
+
+
+def _status_value(raw, numeric):
+    """One column of an appointment_status row as the manifest's stock
+    rows hold it: None for NULL, an int for a numeric column, otherwise
+    the text decoded from the HEX the query returned."""
+    if raw is None or raw == _STATUS_NULL or raw == "NULL":
+        return None
+    if numeric:
+        try:
+            return int(raw)
+        except ValueError:
+            return raw
+    try:
+        return bytearray.fromhex(raw).decode("utf-8", "replace")
+    except ValueError:
+        return raw
+
+
+def check_appointment_statuses(c):
+    """Appointment status codes whose meaning needs a decision.
+
+    The import lets the clinic's own status names, colours and settings
+    win over CARLOS's placeholder rows wherever the clinic's row is not a
+    stock OSCAR row (carlos issue #6479). Two cases are not a matter of
+    labels and are stopped here:
+
+    * a code CARLOS adds to the OSCAR 19 set (`f`, `h`) holding the
+      clinic's own values: CARLOS gives `h` a fixed meaning (Confirmed,
+      followed by Here), and the clinic's appointments carry its own;
+    * a code that differs from a CARLOS code only by letter case: the
+      codes are compared exactly, so it is carried as a status of its
+      own beside CARLOS's.
+
+    Acknowledged with --accept appointment-status-codes: the import then
+    carries the clinic's rows as described."""
+    findings = c.findings
+    tables = c.tables
+    rules = APPOINTMENT_STATUS_RULES or {}
+    columns = list(rules.get("columns") or [])
+    if "appointment_status" not in tables or not columns:
+        return
+    live = tables["appointment_status"]
+    try:
+        present = set(r[0].lower() for r in c.query(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE "
+            "TABLE_SCHEMA = {0} AND TABLE_NAME = '{1}'".format(
+                c.schema_expr, live.replace("'", "''"))) if r)
+    except Exception as exc:
+        c.query_errors["appointment_status [columns]"] = (
+            str(exc).strip().splitlines() or [""])[-1]
+        return
+    stock = [list(r) for r in rules.get("stock") or []]
+    numeric = [any(isinstance(r[i], int) for r in stock)
+               for i in range(len(columns))]
+    if columns[0].lower() not in present:
+        return
+    # a column this patch level lacks holds no clinic value: it is left
+    # out of the comparison, as the import leaves it out
+    # (o19etl.stock_match_predicate)
+    kept = [i for i, col in enumerate(columns) if col.lower() in present]
+    exprs = []
+    for i in kept:
+        col, num = columns[i], numeric[i]
+        if num:
+            exprs.append("IFNULL(CAST({0} AS CHAR), '{1}')".format(
+                _ident(col), _STATUS_NULL))
+        else:
+            exprs.append("IFNULL(HEX(CONVERT({0} USING utf8mb4)), '{1}')"
+                         .format(_ident(col), _STATUS_NULL))
+    try:
+        rows = c.query("SELECT {0} FROM {1}".format(", ".join(exprs),
+                                                     _ident(live)))
+    except Exception as exc:
+        c.query_errors["appointment_status [codes]"] = (
+            str(exc).strip().splitlines() or [""])[-1]
+        return
+    stock_set = set(tuple(r[i] for i in kept) for r in stock)
+    carlos = list(rules.get("carlos") or [])
+    added = set(rules.get("carlos_added") or [])
+    named_at = kept.index(1) if 1 in kept else None
+    own, variants = [], []
+    for row in rows:
+        if not row or len(row) < len(kept):
+            continue
+        values = [_status_value(v, numeric[i]) for v, i in zip(row, kept)]
+        code = values[0]
+        if code is None:
+            continue
+        name = values[named_at] if named_at is not None else None
+        if code in added and tuple(values) not in stock_set:
+            own.append({"code": code, "description": name})
+        elif code not in carlos:
+            twins = [x for x in carlos if x.lower() == code.lower()]
+            if twins:
+                variants.append({"code": code, "description": name,
+                                 "carlos_code": twins[0]})
+    if not own and not variants:
+        return
+    named = ["'{0}' ({1})".format(x["code"], x["description"] or "")
+             for x in own + variants]
+    findings.append(finding(
+        "appointment-status-codes", BLOCKER,
+        "{0} appointment status code(s) need a decision: {1}".format(
+            len(named), ", ".join(named)),
+        "The import keeps the clinic's own status names, colours and "
+        "settings, since every booked appointment carries the code. "
+        "These codes are not just labels. CARLOS adds `f` (Customized 6) "
+        "and `h` (Confirmed, which the schedule follows with `H`, Here) "
+        "to the OSCAR 19 set; a clinic row on one of them with its own "
+        "values keeps the clinic's meaning, and CARLOS's is gone for "
+        "this clinic. A code that differs from a CARLOS code only by "
+        "letter case is compared exactly and carried as a status of its "
+        "own beside CARLOS's. Accept with --accept "
+        "appointment-status-codes, or recode those appointments in "
+        "OSCAR 19 and export again.",
+        accept=APPOINTMENT_STATUS_ACCEPT,
+        data={"carlos_added": own, "case_variants": variants}))
+
+
 def check_rich_text_letter(c):
     """The Rich Text Letter eform, which the roles step modernises."""
     count_live = c.count_live
@@ -4109,6 +4301,7 @@ def run_checks(query, properties=None, province="on", accepted=(),
     check_expired_logins(c)
     check_login_names(c)
     check_prevention_types(c)
+    check_appointment_statuses(c)
     check_rich_text_letter(c)
     check_removed_module_properties(c)
     check_indicator_templates(c)

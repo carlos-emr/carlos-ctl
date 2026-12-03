@@ -861,12 +861,47 @@ def target_key_expr(expr: str, info: dict) -> str:
     return expr
 
 
+#: The prefix that runs one statement with MariaDB's subquery cache off.
+#: The cache keys a correlated subquery's answer on the OUTER row's
+#: referenced column values, looked up under that column's own collation.
+#: A staging `status` is case-insensitive latin1, so with the cache on,
+#: the answer computed for `a` was reused for `A` however exactly the
+#: subquery itself compared them: `A` was taken for CARLOS's `a` and
+#: never appended (carlos issue #6479 A, reproduced on MariaDB 10.11).
+NO_SUBQUERY_CACHE = "SET STATEMENT optimizer_switch='subquery_cache=off' FOR "
+
+
+def exact_key_statement(entry: dict, sql: str) -> str:
+    """`sql` with the subquery cache off when `entry` has exact merge
+    keys, else `sql` unchanged.
+
+    For the statements whose correlated subquery takes a STAGING row as
+    its outer row -- the merge's anti-join and the counts and checks
+    shaped like it. A subquery whose outer row is a CARLOS row needs
+    nothing: an exact key's target column is binary-collated
+    (appointment_status.status is utf8mb4_bin since V1.0.59.6), so the
+    cache cannot fold two codes there. Only a whole statement can carry
+    the prefix; a builder whose SQL a caller embeds or extends returns it
+    bare, and the caller applies this at the point it runs it."""
+    if entry.get("exact_keys"):
+        return NO_SUBQUERY_CACHE + sql
+    return sql
+
+
 def merge_key_exprs(entry: dict, archive_schema: Optional[str] = None,
                     dst_cols: Optional[Dict[str, dict]] = None
                     ) -> List[str]:
     """The source-side expression for each merge key — what the insert
     actually stores, so the anti-join, the insert and the id map all
-    agree on what a row's key is."""
+    agree on what a row's key is.
+
+    A key the manifest lists in `exact_keys` is compared byte for byte
+    whatever the target column's collation: the expression becomes a
+    binary string, and MariaDB compares a binary string with a character
+    column as bytes. Appointment status codes need this -- `t` and `T`
+    are two stock statuses, and a folding collation made a clinic's `A`
+    the twin of CARLOS's `a` (carlos issue #6479)."""
+    exact = set(entry.get("exact_keys") or ())
     out = []
     for k in entry["merge_keys"]:
         # `k in dst_cols` as well as `dst_cols`: a caller can hold an
@@ -880,7 +915,22 @@ def merge_key_exprs(entry: dict, archive_schema: Optional[str] = None,
         if dst_cols and k in dst_cols:
             expr = sanitize_expr(expr, dst_cols[k])
             expr = target_key_expr(expr, dst_cols[k])
+        if k in exact:
+            expr = "CAST({0} AS BINARY)".format(expr)
         out.append(expr)
+    return out
+
+
+def target_key_columns(entry: dict, alias: Optional[str] = None
+                       ) -> List[str]:
+    """The TARGET side's merge key columns, as a partition or comparison
+    reads them: an `exact_keys` column as a binary string, so the target's
+    own twins group the way `merge_join` pairs them."""
+    exact = set(entry.get("exact_keys") or ())
+    out = []
+    for k in entry["merge_keys"]:
+        col = "{0}.{1}".format(alias, ident(k)) if alias else ident(k)
+        out.append("CAST({0} AS BINARY)".format(col) if k in exact else col)
     return out
 
 
@@ -949,7 +999,7 @@ def merge_statement(table: str, entry: dict, src_schema: str,
         sql += " AND NOT ({0})".format(entry["merge_exclude"])
     if surrogate:
         sql += " ORDER BY s.`{0}`".format(surrogate)
-    return sql
+    return exact_key_statement(entry, sql)
 
 
 def archived_backfill_statement(table: str, entry: dict, src_schema: str,
@@ -1021,8 +1071,7 @@ def preseed_exists(table: str, entry: dict,
     keys = entry.get("merge_keys") or ()
     if not archive_schema or not keys:
         return None
-    exprs = source_exprs or ["{0}.{1}".format(dst_alias, ident(k))
-                             for k in keys]
+    exprs = source_exprs or target_key_columns(entry, dst_alias)
     match = " AND ".join(
         "p.`{0}` <=> {1}".format(k, e) for k, e in zip(keys, exprs))
     return ("EXISTS (SELECT 1 FROM `{0}`.{1} p WHERE {2})".format(
@@ -1107,7 +1156,7 @@ def merge_overridden_count_sql(table: str, entry: dict, src_schema: str,
                merge_join(entry, archive_schema, dst_cols)))
     if entry.get("merge_exclude"):
         sql += " OR ({0})".format(entry["merge_exclude"])
-    return sql
+    return exact_key_statement(entry, sql)
 
 
 def merge_missing_count_sql(table: str, entry: dict, src_schema: str,
@@ -1126,7 +1175,208 @@ def merge_missing_count_sql(table: str, entry: dict, src_schema: str,
     for predicate in (entry.get("merge_exclude"), exclude):
         if predicate:
             sql += " AND NOT ({0})".format(predicate)
-    return sql
+    return exact_key_statement(entry, sql)
+
+
+def _stock_literal(value) -> str:
+    """One stock value as SQL: NULL, an integer, or a string literal."""
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError("unsupported stock value: {0!r}".format(value))
+    if isinstance(value, int):
+        return str(value)
+    return "'{0}'".format(_sql_str(value))
+
+
+def clinic_wins_columns(entry: dict,
+                        dst_cols: Optional[Dict[str, dict]] = None
+                        ) -> List[str]:
+    """The `clinic_wins` columns this import can write: the ones the
+    effective entry still copies (`effective_entry` drops a column the
+    clinic's patch level does not have) and, given `dst_cols`, the live
+    table has. A column the dump lacks holds no clinic value, so it stays
+    CARLOS's, and the stock comparison leaves it out."""
+    have = set(entry.get("cols") or ())
+    return [c for c in (entry.get("clinic_wins") or {}).get("cols") or ()
+            if c in have and (dst_cols is None or c in dst_cols)]
+
+
+def stock_match_predicate(table: str, entry: dict, alias: str = "s"
+                          ) -> str:
+    """TRUE when staging row `alias` is, on the merge key and every
+    `clinic_wins` column the dump has, one of the stock OSCAR rows the
+    manifest lists.
+
+    Raw staging values, compared exactly: a string as a utf8mb4 binary
+    string (case and accents count, as `value_comparison` counts them),
+    anything else with the NULL-safe `<=>`. A row that matches is one the
+    clinic never changed, and CARLOS's seed row keeps its values; any
+    difference at all is the clinic's own label, and wins. A column the
+    dump lacks is left out of the comparison (`clinic_wins_columns`), as
+    the preflight leaves it out."""
+    rule = entry.get("clinic_wins") or {}
+    stock = rule.get("stock") or []
+    cols = list(entry["merge_keys"]) + list(rule.get("cols") or [])
+    if not stock:
+        return "FALSE"
+    compared = set(entry["merge_keys"]) | set(clinic_wins_columns(entry))
+    renames = entry.get("renames", {})
+    terms = []
+    for row in stock:
+        if len(row) != len(cols):
+            raise ValueError("{0}: a stock row has {1} values for {2} "
+                             "columns".format(table, len(row), len(cols)))
+        parts = []
+        for col, value in zip(cols, row):
+            if col not in compared:
+                continue
+            expr = "{0}.{1}".format(alias, ident(renames.get(col, col)))
+            if value is None:
+                parts.append("{0} IS NULL".format(expr))
+            elif isinstance(value, str):
+                parts.append("BINARY CONVERT({0} USING utf8mb4) = "
+                             "BINARY CONVERT({1} USING utf8mb4)".format(
+                                 expr, _stock_literal(value)))
+            else:
+                parts.append("{0} <=> {1}".format(
+                    expr, _stock_literal(value)))
+        terms.append("(" + " AND ".join(parts) + ")")
+    return "(" + " OR ".join(terms) + ")"
+
+
+def clinic_wins_source(table: str, entry: dict, src_schema: str,
+                       archive_schema: Optional[str] = None,
+                       dst_cols: Optional[Dict[str, dict]] = None) -> str:
+    """The staging rows whose values replace CARLOS's on a shared key:
+    rows that are NOT stock, one per key.
+
+    One per key because a clinic table may hold two rows on one status
+    code and a single live row can take only one set of values: the
+    lowest id wins, so the choice is deterministic and the same one the
+    P7 check reads. Partitioned by the join's own key expressions, as
+    `backfill_source` is, so "one per key" means one per row the join can
+    reach."""
+    partition = merge_key_exprs(entry, archive_schema, dst_cols)
+    surrogate = entry.get("surrogate_pk")
+    order = ("s.{0}".format(ident(surrogate)) if surrogate
+             else ", ".join(partition))
+    where = "NOT {0}".format(stock_match_predicate(table, entry))
+    if entry.get("merge_exclude"):
+        where += " AND NOT ({0})".format(entry["merge_exclude"])
+    return ("(SELECT * FROM (SELECT s.*, ROW_NUMBER() OVER (PARTITION BY "
+            "{0} ORDER BY {1}) AS o19_clinic_rank FROM `{2}`.`{3}` s "
+            "WHERE {4}) r WHERE r.o19_clinic_rank = 1)".format(
+                ", ".join(partition), order, src_schema, table, where))
+
+
+def clinic_wins_statement(table: str, entry: dict, src_schema: str,
+                          dst_schema: str, dst_cols: Dict[str, dict],
+                          repaired: Optional[set] = None,
+                          archive_schema: Optional[str] = None
+                          ) -> Optional[str]:
+    """The UPDATE that lets a clinic-customised row win over the CARLOS
+    seed row on its key, or None when the table has no `clinic_wins`.
+
+    The merge itself keeps CARLOS's row on a shared key and appends the
+    rest; this then writes the clinic's values for the `clinic_wins`
+    columns onto exactly the seed rows a non-stock clinic row shares a key
+    with -- the pre-merge snapshot names them, so an appended row is never
+    touched. Columns not listed (the id, `editable`) stay CARLOS's. The
+    values are the ones the merge's INSERT would have written
+    (`written_expr`), so the P7 check can model the write.
+
+    Idempotent: it assigns the same values every time it runs."""
+    cols = clinic_wins_columns(entry, dst_cols)
+    if not cols:
+        return None
+    if not archive_schema:
+        raise ValueError("{0}: a clinic-wins update needs the pre-merge "
+                         "snapshot in the archive schema".format(table))
+    sets = ", ".join("d.{0} = {1}".format(
+        ident(c), written_expr(entry, c, dst_cols, repaired, archive_schema))
+        for c in cols)
+    return ("UPDATE `{0}`.`{1}` d JOIN {2} s ON {3} SET {4} WHERE {5}"
+            .format(dst_schema, table,
+                    clinic_wins_source(table, entry, src_schema,
+                                       archive_schema, dst_cols),
+                    merge_join(entry, archive_schema, dst_cols), sets,
+                    preseed_exists(table, entry, archive_schema)))
+
+
+def clinic_wins_count_sql(table: str, entry: dict, src_schema: str,
+                          dst_schema: str, dst_cols: Dict[str, dict],
+                          archive_schema: str) -> str:
+    """CARLOS seed rows a clinic-customised row won (one per key): the
+    rows `clinic_wins_statement` writes. Counted against the pre-merge
+    snapshot, so it means the same before and after the update."""
+    return ("SELECT COUNT(*) FROM `{0}`.`{1}` d WHERE {2} AND EXISTS "
+            "(SELECT 1 FROM {3} s WHERE {4})".format(
+                dst_schema, table,
+                preseed_exists(table, entry, archive_schema),
+                clinic_wins_source(table, entry, src_schema,
+                                   archive_schema, dst_cols),
+                merge_join(entry, archive_schema, dst_cols)))
+
+
+def merge_compared_columns(entry: dict) -> List[str]:
+    """The columns a clinic row can DIFFER from CARLOS's row on: every
+    copied column except the merge key (equal by definition), the
+    surrogate id (CARLOS's by design) and the `import_archived_` columns
+    (the clinic's own values, written onto the seed row)."""
+    skip = set(entry.get("merge_keys") or ())
+    skip.add(entry.get("surrogate_pk"))
+    skip.update(entry.get("archived_cols") or {})
+    return [c for c in entry.get("cols") or () if c not in skip]
+
+
+def merge_differing_sql(table: str, entry: dict, src_schema: str,
+                        dst_schema: str, dst_cols: Dict[str, dict],
+                        archive_schema: str,
+                        repaired: Optional[set] = None,
+                        select: Optional[str] = None) -> Optional[str]:
+    """Clinic rows that share a key with a CARLOS seed row and differ from
+    the row that is live on that key in any other column (carlos issue
+    #6479 D), or None when there is nothing to compare.
+
+    "Kept CARLOS's row on the shared key" counts every such clinic row,
+    and most of them are untouched stock rows identical to CARLOS's: a
+    real edit could not be seen in that number. This is the short list
+    that can be reviewed. The live row is the comparison, not the
+    pre-merge seed: where a clinic-customised status won, its columns are
+    the clinic's own and no longer a difference. Values are compared as
+    the merge would have written them (`written_expr`), the way the P7
+    value checks compare.
+
+    Run after the merge, its backfill and the clinic-wins update. The
+    seed rows are told apart from appended ones by the pre-merge
+    snapshot."""
+    cols = [c for c in merge_compared_columns(entry) if c in dst_cols]
+    seeded = preseed_exists(table, entry, archive_schema)
+    if not cols or not seeded:
+        return None
+    join = merge_join(entry, archive_schema, dst_cols)
+    same = " AND ".join(
+        value_comparison(c, written_expr(entry, c, dst_cols, repaired,
+                                         archive_schema), dst_cols[c])
+        for c in cols)
+    sql = ("SELECT {0} FROM `{1}`.`{2}` s WHERE EXISTS (SELECT 1 FROM "
+           "`{3}`.`{2}` d WHERE {4} AND {5}) AND NOT EXISTS (SELECT 1 FROM "
+           "`{3}`.`{2}` d WHERE {4} AND {5} AND {6})".format(
+               select or "COUNT(*)", src_schema, table, dst_schema, join,
+               seeded, same))
+    if entry.get("merge_exclude"):
+        sql += " AND NOT ({0})".format(entry["merge_exclude"])
+    return exact_key_statement(entry, sql)
+
+
+def merge_differing_projection(entry: dict) -> str:
+    """The staging key columns `merge_differing_sql` names rows by: the
+    clinic's own values, as the file the clinic reviews should show
+    them."""
+    renames = entry.get("renames", {})
+    return ", ".join("s.{0}".format(ident(renames.get(k, k)))
+                     for k in entry["merge_keys"])
 
 
 def pruned_encounter_form_predicate(dst_schema: str,
@@ -1353,7 +1603,7 @@ def idmap_statements(table: str, entry: dict, src_schema: str,
             "ON {8} AND d1.rn = 1 WHERE COALESCE(d.`{2}`, d1.`{2}`) IS NOT "
             "NULL".format(
                 archive_schema, scratch, pk,
-                ", ".join("`{0}`".format(k) for k in keys),
+                ", ".join(target_key_columns(entry)),
                 src_schema, table, dst_schema, join,
                 merge_join(entry, archive_schema, dst_cols, dst_alias="d1"),
                 ", ".join(merge_key_exprs(entry, archive_schema, dst_cols))),
@@ -3463,6 +3713,13 @@ class EtlRun(object):
         self.drop_lines = kept.setdefault("drop", [])
         self.reference_lines = kept.setdefault("reference", [])
         self.merge_lines = kept.setdefault("merge", [])
+        # carlos issue #6479 D: per merge table, the clinic rows that
+        # differ from the live CARLOS row on their key. Counts only in the
+        # ledger; the keys go to MERGE_DIFFERENCES_FILE, rebuilt on every
+        # pass (they are re-derived, read-only, from the pre-merge
+        # snapshot), never into the ledger or the report.
+        self.differing_lines = kept.setdefault("merge_differing", [])
+        self.differing_keys: Dict[str, List[str]] = {}
         self.archived_col_lines = kept.setdefault("archived_cols", [])
         self.twin_exempt_lines = kept.setdefault("twin_exempt", [])
         self.shadow_notes = kept.setdefault("shadow", [])
@@ -3682,6 +3939,17 @@ def etl_merge_table(run: 'EtlRun', table: str, entry: dict, tstate: dict,
             table, entry, src, dst, dcols, arch)
         if backfill:
             query(backfill)
+        # where the clinic's row is not a stock OSCAR row, its values win
+        # over the seed row's on the manifest's `clinic_wins` columns
+        # (carlos issue #6479 A); the pre-merge snapshot confines the
+        # UPDATE to seed rows
+        clinic_wins = clinic_wins_statement(
+            table, entry, src, dst, dcols, repaired, arch)
+        if clinic_wins:
+            query(clinic_wins)
+            tstate["clinic_won"] = int(query(clinic_wins_count_sql(
+                table, entry, src, dst, dcols, arch))[0][0])
+            save_progress(state_dir, progress)
         # the id map is rebuilt with every (re)merge so child
         # tables always read a map matching the target's ids
         for sql in idmap_statements(table, entry, src, dst, arch,
@@ -3714,14 +3982,100 @@ def etl_merge_table(run: 'EtlRun', table: str, entry: dict, tstate: dict,
         tstate["archived"] = True
         save_progress(state_dir, progress)
     overridden = tstate.get("overridden") or 0
-    if n and overridden:
+    won = tstate.get("clinic_won") or 0
+    if n and overridden and won:
+        line = ("{0}: {1} of {2} clinic row(s) share a key with CARLOS's "
+                "row; on {3} key(s) the clinic's own row is not a stock "
+                "OSCAR row, and its {4} replaced CARLOS's; all {2} "
+                "preserved at {5}.{0}".format(
+                    table, overridden, n, won,
+                    ", ".join(clinic_wins_columns(entry, dcols)), arch))
+    elif n and overridden:
         line = ("{0}: {1} of {2} clinic row(s) kept CARLOS's row "
                 "on the shared key; all {2} preserved at {3}.{0}"
                 .format(table, overridden, n, arch))
-        if line not in merge_lines:
-            merge_lines.append(line)
+    else:
+        line = None
+    if line and line not in merge_lines:
+        merge_lines.append(line)
+    if n and overridden:
+        etl_merge_differences(run, table, entry, dcols, repaired)
     counts["merge"] += 1
     counts["merge_overridden"] += overridden
+
+
+#: The private file listing, per merge table, the clinic rows that differ
+#: from the live CARLOS row on their key (carlos issue #6479 D), for the
+#: clinic to review and sign off. Private (0600) because a merge key can
+#: name a provider (`property`, `secObjPrivilege`); the report carries
+#: only the counts.
+MERGE_DIFFERENCES_FILE = "merge-differences.txt"
+
+
+def etl_merge_differences(run: 'EtlRun', table: str, entry: dict,
+                          dcols: Dict[str, dict], repaired) -> None:
+    """Count and name the clinic rows of one merge table that differ from
+    the CARLOS row that won their key.
+
+    Read-only and re-derived on every pass from the pre-merge snapshot,
+    so a resumed run lists every table, not only the ones it merged. A
+    failed query is recorded as such in the file and the report: the
+    import is not refused for a review list it could not build."""
+    sql = merge_differing_sql(table, entry, run.src, run.dst, dcols,
+                              run.arch, repaired)
+    if not sql:
+        return
+    prefix = "{0}: ".format(table)
+    run.differing_lines[:] = [x for x in run.differing_lines
+                              if not x.startswith(prefix)]
+    keys = list(entry["merge_keys"])
+    try:
+        rows = run.plain(merge_differing_sql(
+            table, entry, run.src, run.dst, dcols, run.arch, repaired,
+            select=merge_differing_projection(entry)))
+    except Exception as exc:                          # noqa: BLE001
+        run.differing_lines.append(
+            "{0}differing rows could not be listed ({1})".format(
+                prefix, _query_reason(exc)))
+        run.differing_keys[table] = ["{0}(keys unavailable: {1})".format(
+            prefix, _query_reason(exc))]
+        return
+    if not rows:
+        return
+    run.differing_lines.append(
+        "{0}{1} clinic row(s) on a key CARLOS also holds differ from the "
+        "live row in another column (keys in {2})".format(
+            prefix, len(rows), MERGE_DIFFERENCES_FILE))
+    run.differing_keys[table] = [
+        "{0}(".format(prefix) + ", ".join(
+            "{0}={1}".format(k, v) for k, v in zip(keys, row)) + ")"
+        for row in rows]
+
+
+def write_merge_differences(state_dir: str,
+                            differing: Dict[str, List[str]]) -> Optional[str]:
+    """Write MERGE_DIFFERENCES_FILE (0600) from this pass's lists, or
+    remove a stale one when nothing differs. Returns the path written."""
+    path = os.path.join(state_dir, MERGE_DIFFERENCES_FILE)
+    if not differing:
+        if os.path.exists(path):
+            os.unlink(path)
+        return None
+    body = ["# Clinic rows of OSCAR 19 merge tables whose values differ "
+            "from the CARLOS row",
+            "# that is live on the same key. The live row is CARLOS's "
+            "(or, for a clinic-customised",
+            "# appointment status, the clinic's own); the clinic's row is "
+            "in o19_archive.<table>.",
+            "# Review each one and re-apply the customisations to keep "
+            "after go-live.", ""]
+    for table in sorted(differing):
+        body.extend(differing[table])
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)  # the mode argument applies to a NEW file only
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(body) + "\n")
+    return path
 
 
 def etl_copy_table(run: 'EtlRun', table: str, entry: dict, tstate: dict,
@@ -4216,6 +4570,14 @@ def report_etl_findings(run: 'EtlRun') -> None:
         report("clinic rows the CARLOS seed overrode on a merge table "
                "(the live table holds CARLOS's row; the clinic's is "
                "preserved, not discarded):\n  " + "\n  ".join(merge_lines))
+    differing_path = write_merge_differences(run.state_dir,
+                                             run.differing_keys)
+    if run.differing_lines:
+        report("clinic rows that differ from the CARLOS row on their key "
+               "-- edits to a stock row, as opposed to untouched stock "
+               "rows; review {0} and re-apply what the clinic keeps after "
+               "go-live:\n  ".format(differing_path or MERGE_DIFFERENCES_FILE)
+               + "\n  ".join(sorted(run.differing_lines)))
     if idmap_lines:
         report("surrogate ids reassigned on merge (child foreign keys "
                "remapped through the id maps):\n  "
@@ -5129,7 +5491,9 @@ def merge_seed_change_sql(table: str, dst_schema: str, archive_schema: str,
                           dst_cols: Dict[str, dict], key: Sequence[str],
                           cols: Sequence[str],
                           select: Optional[str] = None,
-                          exclude: Optional[str] = None) -> str:
+                          exclude: Optional[str] = None,
+                          clinic_won: Optional[Tuple[str, Sequence[str]]] = None
+                          ) -> str:
     """Pre-merge target rows that are gone, or no longer hold what they
     held.
 
@@ -5143,10 +5507,23 @@ def merge_seed_change_sql(table: str, dst_schema: str, archive_schema: str,
     `cols` excludes the `import_archived_` columns: the merge's own
     `archived_backfill_statement` writes those onto exactly these rows,
     by design. `merge_backfill_mismatch_sql` makes that write its own
-    claim rather than leaving it unexamined."""
+    claim rather than leaving it unexamined.
+
+    `clinic_won` is (predicate on `p`, columns) for a `clinic_wins`
+    table: on a seed row the predicate names -- one a clinic-customised
+    row won -- those columns hold the clinic's values by design, and
+    `clinic_wins_mismatch_sql` checks them instead. Every other column of
+    that row, and every column of every other seed row, must still be
+    CARLOS's."""
+    won_pred, won_cols = clinic_won or (None, ())
     same = " AND ".join(
         value_comparison(c, "p.{0}".format(ident(c)), dst_cols[c])
-        for c in cols)
+        for c in cols if c not in won_cols) or "TRUE"
+    won_same = [value_comparison(c, "p.{0}".format(ident(c)), dst_cols[c])
+                for c in cols if c in won_cols]
+    if won_pred and won_same:
+        same = "{0} AND ({1} OR ({2}))".format(
+            same, won_pred, " AND ".join(won_same))
     # LEFT JOIN, not a semi-join: a seed row the import DELETED is as
     # much a violation as one it edited, and only the outer join sees it
     where = "(d.{0} IS NULL OR NOT ({1}))".format(ident(key[0]), same)
@@ -5254,6 +5631,42 @@ def merge_backfill_mismatch_sql(table: str, entry: dict, src_schema: str,
                 select or "COUNT(*)", dst_schema, ident(table),
                 archive_schema, ident(preseed_table(table)),
                 _key_match(key, "p", "d"), twin, same))
+
+
+def clinic_won_predicate(table: str, entry: dict, src_schema: str,
+                         archive_schema: str,
+                         dst_cols: Optional[Dict[str, dict]] = None,
+                         alias: str = "p") -> str:
+    """TRUE when the row at `alias` (the pre-merge snapshot, by default)
+    shares its key with a clinic row that is not stock -- a seed row the
+    clinic-wins update wrote."""
+    return "EXISTS (SELECT 1 FROM {0} s WHERE {1})".format(
+        clinic_wins_source(table, entry, src_schema, archive_schema,
+                           dst_cols),
+        merge_join(entry, archive_schema, dst_cols, dst_alias=alias))
+
+
+def clinic_wins_mismatch_sql(table: str, entry: dict, src_schema: str,
+                             dst_schema: str, archive_schema: str,
+                             dst_cols: Dict[str, dict],
+                             repaired: Optional[set] = None,
+                             select: Optional[str] = None) -> str:
+    """Seed rows a clinic-customised row won whose live `clinic_wins`
+    columns do NOT hold the value `clinic_wins_statement` wrote -- the
+    same source rows (one per key), the same written expressions."""
+    cols = clinic_wins_columns(entry, dst_cols)
+    same = " AND ".join(
+        value_comparison(c, written_expr(entry, c, dst_cols, repaired,
+                                         archive_schema), dst_cols[c])
+        for c in cols) or "TRUE"
+    return ("SELECT {0} FROM {1} s JOIN `{2}`.{3} d ON {4} WHERE {5} AND "
+            "NOT ({6})".format(
+                select or "COUNT(*)",
+                clinic_wins_source(table, entry, src_schema, archive_schema,
+                                   dst_cols),
+                dst_schema, ident(table),
+                merge_join(entry, archive_schema, dst_cols),
+                preseed_exists(table, entry, archive_schema), same))
 
 
 def ordered_columns(plain_query, schema: str
@@ -5409,13 +5822,17 @@ def _merge_table_parity(plain_query, table: str, entry: dict,
     # make the statement an error rather than an answer
     seed_cols = [c for c in sorted(dst_cols)
                  if c in preseed_cols and c not in archived]
+    won_cols = clinic_wins_columns(entry, dst_cols)
+    clinic_won = ((clinic_won_predicate(table, entry, src_schema,
+                                        archive_schema, dst_cols), won_cols)
+                  if won_cols else None)
     if not seed_cols:
         unchecked(table, "the pre-merge snapshot shares no comparable "
                          "column with the live table")
     else:
         n = count(table, merge_seed_change_sql(
             table, dst_schema, archive_schema, dst_cols, key, seed_cols,
-            exclude=exclude))
+            exclude=exclude, clinic_won=clinic_won))
         if n:
             bad.append("{0}: {1} pre-merge CARLOS row(s) were removed or "
                        "changed by the import; the merge must leave the "
@@ -5427,10 +5844,30 @@ def _merge_table_parity(plain_query, table: str, entry: dict,
                     merge_seed_change_sql(
                         table, dst_schema, archive_schema, dst_cols, key,
                         seed_cols, select=key_projection(key, "p"),
-                        exclude=exclude), key))
+                        exclude=exclude, clinic_won=clinic_won), key))
         elif n == 0:
             ok.append("{0} (merge): the CARLOS seed rows are unchanged"
-                      .format(table))
+                      .format(table) + (" apart from the clinic-customised "
+                                        "values that won" if won_cols
+                                        else ""))
+
+    if won_cols:
+        n = count(table, clinic_wins_mismatch_sql(
+            table, entry, src_schema, dst_schema, archive_schema, dst_cols,
+            repaired))
+        if n:
+            bad.append("{0}: {1} seed row(s) a clinic-customised row won do "
+                       "not hold the clinic's values".format(table, n))
+            if details is not None:
+                details.extend(detail_lines(
+                    plain_query, table, "merge/clinic-wins",
+                    clinic_wins_mismatch_sql(
+                        table, entry, src_schema, dst_schema,
+                        archive_schema, dst_cols, repaired,
+                        select=key_projection(key, "d")), key))
+        elif n == 0:
+            ok.append("{0} (merge): every seed row a clinic-customised row "
+                      "won holds the clinic's values".format(table))
 
     surrogate = entry.get("surrogate_pk")
     if surrogate and not arch_columns.get(idmap_table(table)):
@@ -5583,6 +6020,108 @@ def _shape_difference(expected: Sequence[Tuple[str, str]],
             return ("column `{0}` is {1} where staging has {2}"
                     .format(got_c, got_t, want_t))
     return None
+
+
+#: the Disease Registry table whose entries name a code in a code table
+DX_REGISTRY_TABLE = "dxresearch"
+
+
+def dx_orphan_sql(schema: str, coding_system: str, code_table: str,
+                  select: Optional[str] = None,
+                  src_schema: Optional[str] = None) -> str:
+    """Live Disease Registry entries coded in `coding_system` whose code
+    has no row in `code_table` (carlos issue #6479 C).
+
+    The predicate is the registry's own join, read in reverse: CARLOS
+    lists an entry only where `dxresearch_code` equals the code table's
+    self-named column, `status <> 'D'` and `coding_system` names the
+    table (DxresearchDAOImpl.findResearchAndCodingSystemByDemographic...),
+    compared under the columns' own collations as that query compares
+    them. An entry this finds is in the database but missing from the
+    patient's Disease Registry, from decision support and from flowsheet
+    selection, with no message anywhere.
+
+    Given `src_schema`, only the entries whose code DID have a row in
+    the clinic's own OSCAR 19 table: the ones the import itself lost."""
+    sql = ("SELECT {0} FROM `{1}`.{2} d WHERE d.`coding_system` = '{3}' "
+           "AND d.`status` <> 'D' AND NOT EXISTS (SELECT 1 FROM `{1}`.{4} c "
+           "WHERE c.{5} = d.`dxresearch_code`)".format(
+               select or "COUNT(*)", schema, ident(DX_REGISTRY_TABLE),
+               _sql_str(coding_system), ident(code_table), ident(code_table)))
+    if src_schema:
+        sql += (" AND EXISTS (SELECT 1 FROM `{0}`.{1} o WHERE o.{2} = "
+                "d.`dxresearch_code`)".format(src_schema, ident(code_table),
+                                              ident(code_table)))
+    return sql
+
+
+def dx_code_parity(plain_query, src_schema: str, dst_schema: str,
+                   dst_info: Dict[str, Dict[str, dict]],
+                   src_tables: Optional[set] = None,
+                   details: Optional[List[str]] = None
+                   ) -> Tuple[List[str], List[str]]:
+    """(ok_lines, failure_lines): every live Disease Registry entry has a
+    row in its coding system's code table (carlos issue #6479 C).
+
+    A failure, not a content difference `--accept content-migration` can
+    wave through: the entry is silently missing from the chart. It holds
+    until resolved -- a code row added to the CARLOS table, or the entries
+    recoded -- and a --resume then verifies again. Entries whose code had
+    no row in the clinic's own table either were equally hidden in
+    OSCAR 19; they are counted separately so the line says which the
+    import caused. The report gets counts; the codes go to the private
+    details file, with how many entries carry each."""
+    ok, bad = [], []
+    tables = getattr(o19map_schema, "DX_CODE_TABLES", None) or {}
+    registry = dst_info.get(DX_REGISTRY_TABLE) or {}
+    if not tables or not {"coding_system", "status",
+                          "dxresearch_code"} <= set(registry):
+        return ok, bad
+    for coding_system, table in sorted(tables.items()):
+        if table not in dst_info:
+            continue
+        try:
+            n = int(plain_query(dx_orphan_sql(
+                dst_schema, coding_system, table))[0][0])
+            lost = 0
+            if n and (src_tables is None or table in src_tables):
+                lost = int(plain_query(dx_orphan_sql(
+                    dst_schema, coding_system, table,
+                    src_schema=src_schema))[0][0])
+        except Exception as exc:                      # noqa: BLE001
+            bad.append("{0} ({1}): the registry-code check could not be "
+                       "read ({2})".format(DX_REGISTRY_TABLE, coding_system,
+                                           _query_reason(exc)))
+            continue
+        if not n:
+            ok.append("{0} ({1}): every registry entry has a row in {2}"
+                      .format(DX_REGISTRY_TABLE, coding_system, table))
+            continue
+        bad.append(
+            "{0} ({1}): {2} registry entr(ies) name a code with no row in "
+            "{3} ({4} had one in OSCAR 19, {5} did not), so CARLOS does not "
+            "list them in the Disease Registry or use them for decision "
+            "support; add the code rows to {3} or recode the entries, then "
+            "re-run with --resume (codes in the details file)".format(
+                DX_REGISTRY_TABLE, coding_system, n, table, lost, n - lost))
+        if details is not None:
+            try:
+                rows = plain_query(dx_orphan_sql(
+                    dst_schema, coding_system, table,
+                    select="d.`dxresearch_code`, COUNT(*)")
+                    + " GROUP BY d.`dxresearch_code` ORDER BY "
+                      "d.`dxresearch_code` LIMIT {0}".format(DETAIL_ROWS))
+            except Exception as exc:                  # noqa: BLE001
+                details.append("{0} ({1}): codes unavailable ({2})".format(
+                    DX_REGISTRY_TABLE, coding_system, _query_reason(exc)))
+            else:
+                details.append("{0} ({1}): codes with no row in {2}: {3}"
+                               .format(DX_REGISTRY_TABLE, coding_system,
+                                       table, ", ".join(
+                                           "{0} ({1} entr(ies))".format(
+                                               r[0], r[1]) for r in rows)
+                                       or "none returned"))
+    return ok, bad
 
 
 def preserved_parity(plain_query, src_schema: str, dst_schema: str,
@@ -5796,10 +6335,11 @@ def twin_surplus(plain_query, table: str, source: str, src_sql: str,
     if not seeded:
         return 0
     body = src_sql.split(" FROM ", 1)[1] + " AND " + seeded
-    groups = int(plain_query(
-        "SELECT COUNT(*) FROM (SELECT 1 FROM {0} GROUP BY {1}) g".format(
-            body, ", ".join(partition)))[0][0])
-    rows = int(plain_query("SELECT COUNT(*) FROM " + body)[0][0])
+    groups = int(plain_query(exact_key_statement(
+        entry, "SELECT COUNT(*) FROM (SELECT 1 FROM {0} GROUP BY {1}) g"
+        .format(body, ", ".join(partition))))[0][0])
+    rows = int(plain_query(exact_key_statement(
+        entry, "SELECT COUNT(*) FROM " + body))[0][0])
     return max(0, rows - groups)
 
 

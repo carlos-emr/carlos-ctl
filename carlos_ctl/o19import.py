@@ -76,6 +76,7 @@ ACCEPT_CLASSES = (
     "unverified-bundle", "carry-credentials",
     o19docs.MISSING_DOCUMENTS_ACCEPT,
     o19_preflight.KEEP_UNREPAIRABLE_TEXT,
+    o19_preflight.APPOINTMENT_STATUS_ACCEPT,
     o19billing.LATEST_GENERATION_ACCEPT,
     # M22 content integrity: a DISAGREEMENT and a GAP are separate
     # sign-offs. The first says the bytes differ from what the clinic
@@ -2285,6 +2286,15 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
             "digest, which yields no per-row key — re-run the digest "
             "against o19_archive.<table> to narrow it".format(
                 len(content_bad)))
+    # a Disease Registry entry whose code has no row in its code table is
+    # silently left out of the chart: a structural failure, resolved by
+    # adding the code row or recoding, never by a content sign-off
+    # (carlos issue #6479 C)
+    dx_ok, dx_bad = o19etl.dx_code_parity(
+        ctx["query"], STAGING_SCHEMA, ctx["target_db"], dst_info,
+        src_tables=set(src_info), details=details)
+    ok.extend(dx_ok)
+    bad.extend(dx_bad)
     post_copy = {}
     if document_placeholders:
         post_copy["document"] = (o19docs.placeholder_predicate(document_placeholders, "s"),
@@ -3496,6 +3506,7 @@ RUN_FILES = ("report.txt", "import-report.txt", "import-report.json", o19debug.F
              "verify-details.txt", "verify-documents-details.txt", PRISTINE_DETAILS,
              "documents-details.txt", o19docs.DOCUMENT_PREFLIGHT_DETAILS, "billing-files-details.txt",
              CONTENT_DETAILS, VERIFY_PROBLEMS, "preflight.txt",
+             o19etl.MERGE_DIFFERENCES_FILE,
              "preflight.json", "etl-progress.json",
              "content-transfer.json", "o19-digests.json",
              "source-set.json", "staging-diagnostics.txt",

@@ -68,9 +68,12 @@ class TestBillingContract(unittest.TestCase):
                                            {table: {"class": "copy"}}, province="bc"))
 
     def test_schema_envelope_requires_helper_aware_cli_protocol(self):
-        self.assertEqual(o19manifest.manifest_format("o19map-schema"), 3)
+        # format 3 introduced the helper-aware billing protocol; later
+        # formats (4: clinic-wins merges and registry code tables, #6479)
+        # keep it
+        self.assertGreaterEqual(o19manifest.manifest_format("o19map-schema"), 3)
         self.assertEqual(o19manifest.manifest_format("o19map-props"), 1)
-        self.assertEqual(o19manifest.manifest_format("o19-preflight"), 1)
+        self.assertEqual(o19manifest.manifest_format("o19-preflight"), 2)
 
     def test_audit_provenance_columns_are_required_before_copy(self):
         """A target missing either required update-audit column must fail before writes."""
