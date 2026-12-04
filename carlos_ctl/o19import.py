@@ -2288,7 +2288,7 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
                 len(content_bad)))
     # a Disease Registry entry whose code has no row in its code table is
     # silently left out of the chart: a structural failure, resolved by
-    # adding the code row or recoding, never by a content sign-off
+    # adding the code row, never by a content sign-off
     # (carlos issue #6479 C)
     dx_ok, dx_bad = o19etl.dx_code_parity(
         ctx["query"], STAGING_SCHEMA, ctx["target_db"], dst_info,
@@ -2331,10 +2331,10 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
     # stale. verify-details.txt and documents-details.txt are truncated
     # per pass for the same reason.
     if details:
-        body = ("rows whose values disagree, by primary key (at most "
+        body = ("content verification findings by row key or registry code (at most "
                 "{0} per check)\n".format(o19etl.DETAIL_ROWS)
                 + "\n".join(details) + "\n")
-    elif content_bad or copy_read_errors:
+    elif content_bad or copy_read_errors or dx_bad:
         # a check can FAIL without naming rows: the count query itself
         # errored, or the check is a whole-table digest with no keys to
         # give. Writing "clean" beside a FAILED verification would say
@@ -2353,7 +2353,7 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
     # to say carries no pointer: "clean" is nothing to send a reviewer to
     # open, but a failure with no keys still needs explaining.
     ctx.pop("content_details", None)
-    if details or content_bad or copy_read_errors:
+    if details or content_bad or copy_read_errors or dx_bad:
         ctx["content_details"] = path
     if content_bad and "content-migration" in (ctx.get("accepted") or ()):
         # a recorded sign-off: the operator was shown the mismatches and

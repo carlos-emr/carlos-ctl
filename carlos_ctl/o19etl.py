@@ -1210,7 +1210,7 @@ def stock_match_predicate(table: str, entry: dict, alias: str = "s"
 
     Raw staging values, compared exactly: a string as a utf8mb4 binary
     string (case and accents count, as `value_comparison` counts them),
-    anything else with the NULL-safe `<=>`. A row that matches is one the
+    with NULL-safe equality. A row that matches is one the
     clinic never changed, and CARLOS's seed row keeps its values; any
     difference at all is the clinic's own label, and wins. A column the
     dump lacks is left out of the comparison (`clinic_wins_columns`), as
@@ -1219,7 +1219,7 @@ def stock_match_predicate(table: str, entry: dict, alias: str = "s"
     stock = rule.get("stock") or []
     cols = list(entry["merge_keys"]) + list(rule.get("cols") or [])
     if not stock:
-        return "FALSE"
+        raise ValueError("{0}: a clinic-wins rule needs stock rows".format(table))
     compared = set(entry["merge_keys"]) | set(clinic_wins_columns(entry))
     renames = entry.get("renames", {})
     terms = []
@@ -1235,7 +1235,7 @@ def stock_match_predicate(table: str, entry: dict, alias: str = "s"
             if value is None:
                 parts.append("{0} IS NULL".format(expr))
             elif isinstance(value, str):
-                parts.append("BINARY CONVERT({0} USING utf8mb4) = "
+                parts.append("BINARY CONVERT({0} USING utf8mb4) <=> "
                              "BINARY CONVERT({1} USING utf8mb4)".format(
                                  expr, _stock_literal(value)))
             else:
@@ -1576,7 +1576,6 @@ def idmap_statements(table: str, entry: dict, src_schema: str,
     if not pk:
         return []
     name = idmap_table(table)
-    keys = entry["merge_keys"]
     join = merge_join(entry, archive_schema, dst_cols)
 
     def build(scratch: str) -> List[str]:
@@ -3899,6 +3898,9 @@ def etl_merge_table(run: 'EtlRun', table: str, entry: dict, tstate: dict,
     counts, merge_lines = run.counts, run.merge_lines
     idmap_lines = run.idmap_lines
     if not tstate.get("done"):
+        # Validate the stock rule before writing or checkpointing the merge.
+        clinic_wins = clinic_wins_statement(
+            table, entry, src, dst, dcols, repaired, arch)
         # counted BEFORE the insert and kept in the ledger: after
         # the merge every staging row has a target twin (its own
         # included), so nothing can tell afterwards which rows
@@ -3943,8 +3945,6 @@ def etl_merge_table(run: 'EtlRun', table: str, entry: dict, tstate: dict,
         # over the seed row's on the manifest's `clinic_wins` columns
         # (carlos issue #6479 A); the pre-merge snapshot confines the
         # UPDATE to seed rows
-        clinic_wins = clinic_wins_statement(
-            table, entry, src, dst, dcols, repaired, arch)
         if clinic_wins:
             query(clinic_wins)
             tstate["clinic_won"] = int(query(clinic_wins_count_sql(
@@ -6026,7 +6026,7 @@ def _shape_difference(expected: Sequence[Tuple[str, str]],
 DX_REGISTRY_TABLE = "dxresearch"
 
 
-def dx_orphan_sql(schema: str, coding_system: str, code_table: str,
+def dx_orphan_sql(schema: str, coding_system: str, code_table: Optional[str],
                   select: Optional[str] = None,
                   src_schema: Optional[str] = None) -> str:
     """Live Disease Registry entries coded in `coding_system` whose code
@@ -6041,14 +6041,17 @@ def dx_orphan_sql(schema: str, coding_system: str, code_table: str,
     patient's Disease Registry, from decision support and from flowsheet
     selection, with no message anywhere.
 
-    Given `src_schema`, only the entries whose code DID have a row in
-    the clinic's own OSCAR 19 table: the ones the import itself lost."""
+    When `code_table` is absent, every active entry in this coding system
+    is an orphan. Given `src_schema`, only entries whose code had a row
+    in the clinic's own OSCAR 19 table are included."""
     sql = ("SELECT {0} FROM `{1}`.{2} d WHERE d.`coding_system` = '{3}' "
-           "AND d.`status` <> 'D' AND NOT EXISTS (SELECT 1 FROM `{1}`.{4} c "
-           "WHERE c.{5} = d.`dxresearch_code`)".format(
+           "AND d.`status` <> 'D'".format(
                select or "COUNT(*)", schema, ident(DX_REGISTRY_TABLE),
-               _sql_str(coding_system), ident(code_table), ident(code_table)))
-    if src_schema:
+               _sql_str(coding_system)))
+    if code_table:
+        sql += (" AND NOT EXISTS (SELECT 1 FROM `{0}`.{1} c WHERE "
+                "c.{1} = d.`dxresearch_code`)".format(schema, ident(code_table)))
+    if src_schema and code_table:
         sql += (" AND EXISTS (SELECT 1 FROM `{0}`.{1} o WHERE o.{2} = "
                 "d.`dxresearch_code`)".format(src_schema, ident(code_table),
                                               ident(code_table)))
@@ -6065,8 +6068,8 @@ def dx_code_parity(plain_query, src_schema: str, dst_schema: str,
 
     A failure, not a content difference `--accept content-migration` can
     wave through: the entry is silently missing from the chart. It holds
-    until resolved -- a code row added to the CARLOS table, or the entries
-    recoded -- and a --resume then verifies again. Entries whose code had
+    until the missing code is added to the CARLOS lookup table and
+    --resume verifies again. Entries whose code had
     no row in the clinic's own table either were equally hidden in
     OSCAR 19; they are counted separately so the line says which the
     import caused. The report gets counts; the codes go to the private
@@ -6078,13 +6081,12 @@ def dx_code_parity(plain_query, src_schema: str, dst_schema: str,
                           "dxresearch_code"} <= set(registry):
         return ok, bad
     for coding_system, table in sorted(tables.items()):
-        if table not in dst_info:
-            continue
+        lookup = table if table in dst_info else None
         try:
             n = int(plain_query(dx_orphan_sql(
-                dst_schema, coding_system, table))[0][0])
+                dst_schema, coding_system, lookup))[0][0])
             lost = 0
-            if n and (src_tables is None or table in src_tables):
+            if n and lookup and (src_tables is None or table in src_tables):
                 lost = int(plain_query(dx_orphan_sql(
                     dst_schema, coding_system, table,
                     src_schema=src_schema))[0][0])
@@ -6094,20 +6096,28 @@ def dx_code_parity(plain_query, src_schema: str, dst_schema: str,
                                            _query_reason(exc)))
             continue
         if not n:
-            ok.append("{0} ({1}): every registry entry has a row in {2}"
-                      .format(DX_REGISTRY_TABLE, coding_system, table))
+            if lookup:
+                ok.append("{0} ({1}): every registry entry has a row in {2}"
+                          .format(DX_REGISTRY_TABLE, coding_system, table))
             continue
-        bad.append(
-            "{0} ({1}): {2} registry entr(ies) name a code with no row in "
-            "{3} ({4} had one in OSCAR 19, {5} did not), so CARLOS does not "
-            "list them in the Disease Registry or use them for decision "
-            "support; add the code rows to {3} or recode the entries, then "
-            "re-run with --resume (codes in the details file)".format(
-                DX_REGISTRY_TABLE, coding_system, n, table, lost, n - lost))
+        if lookup:
+            bad.append(
+                "{0} ({1}): {2} registry entr(ies) name a code with no row in "
+                "{3} ({4} had one in OSCAR 19, {5} did not), so CARLOS does not "
+                "list them in the Disease Registry or use them for decision "
+                "support. Add the missing code rows to {3} and re-run with "
+                "--resume (codes in the details file).".format(
+                    DX_REGISTRY_TABLE, coding_system, n, table, lost, n - lost))
+        else:
+            bad.append(
+                "{0} ({1}): {2} registry entr(ies) have no lookup table {3}. "
+                "Restore the CARLOS lookup table, add the missing code rows, "
+                "and re-run with --resume (codes in the details file).".format(
+                    DX_REGISTRY_TABLE, coding_system, n, table))
         if details is not None:
             try:
                 rows = plain_query(dx_orphan_sql(
-                    dst_schema, coding_system, table,
+                    dst_schema, coding_system, lookup,
                     select="d.`dxresearch_code`, COUNT(*)")
                     + " GROUP BY d.`dxresearch_code` ORDER BY "
                       "d.`dxresearch_code` LIMIT {0}".format(DETAIL_ROWS))

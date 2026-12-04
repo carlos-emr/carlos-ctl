@@ -107,6 +107,12 @@ REQUIRED_KEYS = {
     ),
     "o19-preflight": PREFLIGHT_BLOCK_NAMES + ("PROFILES",),
 }
+# Previous deployed manifests can be used with a newer CLI. Their rules
+# predate these optional checks and still describe the older CARLOS schema.
+PREVIOUS_FORMATS = {
+    "o19map-schema": (3, ("DX_CODE_TABLES", "APPOINTMENT_STATUS_RULES")),
+    "o19-preflight": (1, ("APPOINTMENT_STATUS_RULES",)),
+}
 #: the preflight names that are PER-PROVINCE (repeated under PROFILES)
 PREFLIGHT_PROFILE_NAMES = (
     "SCHEMA_MAP_VERSION", "O19_PROFILE", "PATIENT_DATA_TABLES",
@@ -129,8 +135,7 @@ def manifest_path(kind: str) -> str:
 
 
 def load(kind: str) -> Dict[str, Any]:
-    """The manifest of `kind`, checked: the envelope's kind and format
-    must be the ones this CLI expects. Returns the data keys only.
+    """Check the envelope's kind and format, then return the data keys.
 
     Raises ManifestError with the remedy in the message; callers turn it
     into util.die so the operator sees one line, not a traceback.
@@ -158,19 +163,23 @@ def load(kind: str) -> Dict[str, Any]:
     fmt = data.get("format")
     # `type is int`, not `==`: JSON true would otherwise pass as format 1
     expected_format = manifest_format(kind)
-    if type(fmt) is not int or fmt != expected_format:
+    previous_format, new_keys = PREVIOUS_FORMATS.get(kind, (None, ()))
+    if type(fmt) is not int or fmt not in (expected_format, previous_format):
         raise ManifestError(
             "{0}: manifest format {1!r}, but this carlos-ctl reads format "
             "{2}. Install the carlos-ctl release that matches the installed "
             "carlos-emr (dpkg -l carlos-emr carlos-ctl).".format(
                 path, fmt, expected_format))
+    if fmt == previous_format:
+        for key in new_keys:
+            data[key] = {}
     missing = [k for k in REQUIRED_KEYS[kind] if k not in data]
     if missing:
         raise ManifestError(
             "{0}: manifest is missing {1} -- not a complete format {2} "
             "{3} manifest. Reinstall carlos-emr (dpkg -l carlos-emr; apt "
             "reinstall carlos-emr).".format(
-                path, ", ".join(missing), expected_format, kind))
+                path, ", ".join(missing), fmt, kind))
     return {k: v for k, v in data.items()
             if k not in ("format", "kind", "generator")}
 

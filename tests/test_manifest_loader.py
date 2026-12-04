@@ -116,6 +116,21 @@ class TestEnvelope(unittest.TestCase):
         self.assertIn("format", str(caught.exception))
         self.assertIn("carlos-ctl release that matches", str(caught.exception))
 
+    def test_previous_installed_manifest_formats_keep_their_original_rules(self):
+        for kind, (version, added_keys) in o19manifest.PREVIOUS_FORMATS.items():
+            with self.subTest(kind=kind):
+                path = _write(self.tmp.name, kind, format=version)
+                with open(path, encoding="utf-8") as fh:
+                    body = json.load(fh)
+                for key in added_keys:
+                    del body[key]
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(body, fh)
+                data = o19manifest.load(kind)
+                self.assertEqual(data["SCHEMA_MAP_VERSION"], body["SCHEMA_MAP_VERSION"])
+                self.assertEqual([data[key] for key in added_keys],
+                                 [{} for _ in added_keys])
+
     def test_a_file_of_another_kind_is_refused(self):
         _write(self.tmp.name, "o19map-schema", kind="o19map-props")
         with self.assertRaises(o19manifest.ManifestError) as caught:

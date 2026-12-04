@@ -149,6 +149,27 @@ class TestClinicWinsMariaDB(unittest.TestCase):
         self.assertTrue(any("clinic-customised row won holds" in line
                             for line in ok), ok)
 
+    def test_should_carry_a_cleared_stock_string_and_verify_it(self):
+        # The cleared `a` is otherwise pristine stock, but the old stock
+        # variant with NULL letters also has a NULL colour. `H` still
+        # exactly matches the old stock variant and keeps CARLOS's HERE.
+        self.plain("UPDATE `{0}`.appointment_status SET description = "
+                   "'Customized 1', short_letters = NULL WHERE BINARY "
+                   "status = 'a'".format(self.src))
+        self.merge()
+        live = self.statuses()
+        self.assertEqual(live["a"][:3], ["Customized 1", "#897DF8", "NULL"])
+        self.assertEqual(live["H"][:3], ["Here", "#00ee00", "HERE"])
+        _ok, bad, _details = self.parity()
+        self.assertEqual(bad, [])
+
+        self.plain("UPDATE `{0}`.appointment_status SET short_letters = "
+                   "'CUST1' WHERE status = 'a'".format(self.dst))
+        _ok, bad, details = self.parity()
+        self.assertTrue(any("do not hold the clinic's values" in line
+                            for line in bad), bad)
+        self.assertTrue(any("merge/clinic-wins" in line for line in details))
+
     def test_should_fail_p7_when_a_won_row_is_changed_after_the_merge(self):
         self.merge()
         self.plain("UPDATE `{0}`.appointment_status SET description = "
@@ -242,17 +263,24 @@ class TestRegistryCodesMariaDB(unittest.TestCase):
 
     def test_should_fail_for_registry_entries_whose_code_has_no_row(self):
         _ok, bad, details = self.check()
-        self.assertEqual(len(bad), 1, bad)
-        self.assertIn("dxresearch (icd9): 3 registry entr(ies)", bad[0])
-        self.assertIn("1 had one in OSCAR 19, 2 did not", bad[0])
-        # the deleted entry and the codes CARLOS has are not counted;
-        # an absent code table (ichppccode here) is not checked
+        self.assertEqual(len(bad), 2, bad)
+        self.assertIn("dxresearch (ichppccode): 1 registry entr(ies) have no "
+                      "lookup table ichppccode", bad[0])
+        self.assertIn("dxresearch (icd9): 3 registry entr(ies)", bad[1])
+        self.assertIn("1 had one in OSCAR 19, 2 did not", bad[1])
+        # The deleted entry and the codes CARLOS has are not counted.
         self.assertEqual(details, [
+            "dxresearch (ichppccode): codes with no row in ichppccode: "
+            "250.0 (1 entr(ies))",
             "dxresearch (icd9): codes with no row in icd9: "
             "555.5 (2 entr(ies)), 777.7 (1 entr(ies))"])
 
     def test_should_pass_once_the_code_rows_are_added(self):
         self.plain("INSERT INTO `{0}`.icd9 (icd9) VALUES ('555.5'),('777.7')"
+                   .format(self.dst))
+        self.plain("CREATE TABLE `{0}`.ichppccode (ichppccode VARCHAR(10) "
+                   "NOT NULL) DEFAULT CHARSET=utf8mb4".format(self.dst))
+        self.plain("INSERT INTO `{0}`.ichppccode VALUES ('250.0')"
                    .format(self.dst))
         ok, bad, details = self.check()
         self.assertEqual(bad, [])

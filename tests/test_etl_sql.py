@@ -179,9 +179,11 @@ class TestMergeStatement(unittest.TestCase):
         sql = o19etl.copy_statement("document", doc, "src", "dst",
                                     {c: col() for c in doc["cols"]})
         # bound to the TARGET column, not merely present somewhere in the
-        # select list (observationdate is copied as itself too)
-        self.assertEqual(selected_expr(sql, "receivedDate"),
-                         "s.`observationdate`")
+        # select list (observationdate is copied as itself too). Older
+        # CARLOS manifests supply observationdate; newer ones map NULL.
+        received = doc["value_exprs"]["receivedDate"]
+        self.assertIn(received, ("NULL", "s.`observationdate`"))
+        self.assertEqual(selected_expr(sql, "receivedDate"), received)
         tick = o19map_schema.TABLES["tickler"]
         sql = o19etl.copy_statement("tickler", tick, "src", "dst",
                                     {c: col() for c in tick["cols"]})
@@ -2859,13 +2861,19 @@ class TestClinicWinsSql(unittest.TestCase):
 
     def test_should_compare_stock_rows_exactly_on_present_columns(self):
         pred = o19etl.stock_match_predicate("t", self.ENTRY)
-        self.assertIn("BINARY CONVERT(s.`description` USING utf8mb4) = "
+        self.assertIn("BINARY CONVERT(s.`description` USING utf8mb4) <=> "
                       "BINARY CONVERT('Billed' USING utf8mb4)", pred)
         self.assertIn("s.`short_letters` IS NULL", pred)
         older = dict(self.ENTRY, cols=["id", "status", "description"])
         pred = o19etl.stock_match_predicate("t", older)
         self.assertNotIn("short_letters", pred)
         self.assertEqual(o19etl.clinic_wins_columns(older), ["description"])
+
+    def test_should_refuse_a_clinic_wins_rule_without_stock_rows(self):
+        entry = dict(self.ENTRY, clinic_wins={"cols": ["description"]})
+        with self.assertRaisesRegex(ValueError, "clinic-wins rule needs stock rows"):
+            o19etl.clinic_wins_statement("t", entry, "src", "dst", self.dst(),
+                                         set(), "arch")
 
     def test_should_write_only_clinic_wins_columns_onto_seed_rows(self):
         sql = o19etl.clinic_wins_statement("t", self.ENTRY, "src", "dst",

@@ -1,3 +1,12 @@
+carlos-ctl (1.3.7) resolute; urgency=medium
+
+  * Preserve clinic-customised appointment statuses, lab mappings and
+    diagnosis code rows during OSCAR 19 import.
+  * Verify that Disease Registry entries remain visible, and record merge
+    differences in a private report.
+
+ -- CARLOS EMR Maintainers <michael@maplecreekmedical.ca>  Thu, 03 Dec 2026 23:39:00 -0500
+
 carlos-ctl (1.3.6) resolute; urgency=medium
 
   * Detect missing OSCAR 19 chart attachments in preflight and offer
