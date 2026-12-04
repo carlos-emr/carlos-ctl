@@ -5,6 +5,8 @@
 A. appointment_status: a clinic row that is not a stock OSCAR row wins
    over CARLOS's placeholder on the same code, codes compare exactly, and
    the P7 merge checks accept exactly that write.
+B. measurementMap: the merged mappings must not introduce competing
+   destinations when filing a lab result to the flowsheet.
 C. dxresearch: an entry whose code has no row in its code table is a
    verification failure, and says whether the import lost the code.
 D. the merge-differences review file names clinic rows that differ from
@@ -209,6 +211,51 @@ class TestClinicWinsMariaDB(unittest.TestCase):
         # a clean pass removes a stale file
         self.assertIsNone(o19etl.write_merge_differences(self.ledger.name, {}))
         self.assertFalse(os.path.exists(path))
+
+    def test_should_block_new_ambiguous_measurement_filing_destinations(self):
+        for schema, map_table, type_table in (
+                (self.dst, "measurementMap", "measurementType"),
+                (self.arch, "measurementMap__preseed", "measurementType__preseed")):
+            maps = f"`{schema}`.`{map_table}`"
+            types = f"`{schema}`.`{type_table}`"
+            self.plain(f"CREATE TABLE {maps} (ident_code VARCHAR(20), name VARCHAR(20), "
+                       "loinc_code VARCHAR(20), lab_type VARCHAR(10)) "
+                       "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci")
+            self.plain(f"CREATE TABLE {types} (type VARCHAR(20), measuringInstruction VARCHAR(20)) "
+                       "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci")
+            self.plain(f"INSERT INTO {maps} VALUES ('Seed','Order','1-1','PATHL7'),"
+                       "('Old','Order','1-1','PATHL7'),('OLD','Order','2-2','OTHER'),"
+                       "('TypeA','First','1-1','FLOWSHEET'),('TypeB','Second','2-2','FLOWSHEET')")
+            self.plain(f"INSERT INTO {types} VALUES ('TypeA','instruction A'),('TypeB','instruction B')")
+
+        src_info = {"measurementMap": {}, "measurementType": {}}
+        dst_info = o19etl.introspect_columns(self.plain, self.dst)
+        details = []
+
+        def check():
+            return o19etl.measurement_mapping_parity(
+                self.plain, self.dst, self.arch, src_info, dst_info, details)
+
+        # The existing ambiguity (Old/OLD) remains. An added path to the
+        # same type and measuring instruction as an existing one is safe.
+        self.plain(f"INSERT INTO `{self.dst}`.measurementMap VALUES "
+                   "('seed','Duplicate','1-1','CLINIC')")
+        self.assertEqual(check()[1], [])
+        self.assertEqual(details, [])
+
+        self.plain(f"INSERT INTO `{self.dst}`.measurementMap VALUES "
+                   "('SEED','Local order','2-2','CLINIC')")
+        ok, bad = check()
+        self.assertEqual(ok, [])
+        self.assertEqual(len(bad), 1)
+        self.assertIn("1 identifier(s) gained ambiguous flowsheet destinations", bad[0])
+        self.assertEqual(len(details), 1)
+        self.assertIn("seed", details[0].lower())
+        self.assertNotIn("seed", bad[0].lower())
+
+        # An unreadable seed snapshot must not turn into a passing check.
+        self.plain(f"DROP TABLE `{self.arch}`.measurementType__preseed")
+        self.assertIn("could not be verified", check()[1][0])
 
 
 @unittest.skipUnless(os.environ.get("CARLOS_TEST_MARIADB_SOCKET")

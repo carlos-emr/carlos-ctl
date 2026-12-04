@@ -2295,6 +2295,10 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
         src_tables=set(src_info), details=details)
     ok.extend(dx_ok)
     bad.extend(dx_bad)
+    mapping_ok, mapping_bad = o19etl.measurement_mapping_parity(
+        ctx["query"], ctx["target_db"], archive, src_info, dst_info, details)
+    ok.extend(mapping_ok)
+    bad.extend(mapping_bad)
     post_copy = {}
     if document_placeholders:
         post_copy["document"] = (o19docs.placeholder_predicate(document_placeholders, "s"),

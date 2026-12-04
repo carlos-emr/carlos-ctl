@@ -6022,6 +6022,69 @@ def _shape_difference(expected: Sequence[Tuple[str, str]],
     return None
 
 
+def measurement_mapping_parity(plain_query, dst_schema: str, archive_schema: str,
+                               src_info: dict, dst_info: dict,
+                               details: List[str]) -> Tuple[List[str], List[str]]:
+    """Reject ambiguous flowsheet destinations introduced by the import.
+
+    Match MeasurementMapDao.findMeasurements under the default identifier-only
+    setting. Multiple physical rows for the same type and instruction do not
+    change filing. Compare against the pre-merge snapshots so longstanding
+    target ambiguities do not start blocking otherwise unrelated imports.
+    """
+    map_table, type_table = "measurementMap", "measurementType"
+    entry = o19map_schema.TABLES.get(map_table, {})
+    if (entry.get("merge_keys") != ["lab_type", "ident_code", "loinc_code"]
+            or not ({map_table, type_table} & src_info.keys())):
+        return [], []
+    if not {map_table, type_table} <= dst_info.keys():
+        return [], ["measurementMap: cannot verify filing destinations without both target tables"]
+
+    def table_reference(table: str, baseline: bool) -> str:
+        if baseline and table in src_info:
+            return f"{ident(archive_schema)}.{ident(preseed_table(table))}"
+        return f"{ident(dst_schema)}.{ident(table)}"
+
+    def filing_destinations(baseline: bool) -> str:
+        maps = table_reference(map_table, baseline)
+        types = table_reference(type_table, baseline)
+        return (
+            "SELECT DISTINCT a.`ident_code` AS identifier, "
+            "BINARY b.`ident_code` AS measurement_type, "
+            "BINARY t.`measuringInstruction` AS instruction "
+            f"FROM {maps} a JOIN {maps} b ON a.`loinc_code` = b.`loinc_code` "
+            f"JOIN {types} t ON t.`type` = b.`ident_code` "
+            "WHERE b.`lab_type` = 'FLOWSHEET' AND a.`name` LIKE '%' "
+            "AND a.`ident_code` <> ''")
+
+    # MariaDB groups incoming identifiers with their database collation,
+    # just as the DAO does, but type and instruction are written verbatim.
+    query = (
+        f"WITH live AS ({filing_destinations(False)}), "
+        f"seed AS ({filing_destinations(True)}), "
+        "ambiguous AS (SELECT identifier FROM live GROUP BY identifier HAVING COUNT(*) > 1), "
+        "introduced AS (SELECT DISTINCT l.identifier FROM live l JOIN ambiguous a "
+        "ON a.identifier = l.identifier WHERE NOT EXISTS (SELECT 1 FROM seed s "
+        "WHERE s.identifier = l.identifier AND s.measurement_type = l.measurement_type "
+        "AND s.instruction <=> l.instruction)) "
+        "SELECT identifier FROM introduced")
+    try:
+        count = int(plain_query(f"SELECT COUNT(*) FROM ({query}) conflicts")[0][0])
+        if count:
+            identifiers = plain_query(f"{query} ORDER BY identifier LIMIT {DETAIL_ROWS}")
+    except Exception as exc:  # noqa: BLE001
+        issue = "measurementMap: filing destinations could not be verified ({0})".format(
+            _query_reason(exc))
+        details.append(issue)
+        return [], [issue]
+    if not count:
+        return ["measurementMap: no ambiguous flowsheet destinations were introduced"], []
+    details.extend(f"measurementMap: ambiguous flowsheet identifier {row[0]!r}" for row in identifiers)
+    return [], [f"measurementMap: {count} identifier(s) gained ambiguous flowsheet destinations; "
+                "review content-details.txt, resolve the mappings with the clinic, then "
+                "rehearse the corrected source against a fresh target"]
+
+
 #: the Disease Registry table whose entries name a code in a code table
 DX_REGISTRY_TABLE = "dxresearch"
 
