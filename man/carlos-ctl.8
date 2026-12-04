@@ -888,6 +888,14 @@ the exact ISO-8859-1 en-dash and less-than-or-equal sequences),
 .B keep-unrepairable-text
 (carry the full original source value when a verified repair leaves
 unresolved encoding),
+.B appointment-status-codes
+(the clinic gave a status code CARLOS adds,
+.B f
+or
+.BR h ,
+its own meaning, or uses a code that differs from a CARLOS code only by
+letter case; the clinic's row is carried and wins, so its appointments keep
+the meaning they were booked with),
 .B latest-billing-generation
 (use the highest ID for a repeated exact billing filename within one
 table after the clinic confirms which generation owns the surviving file),
@@ -975,9 +983,9 @@ takes its own flags \(em
 .BR \-\-accept ", " \-\-json " and " \-\-digests
 \(em not this verb's, and its
 .B \-\-accept
-knows only the seven classes an assessment can acknowledge: archived\-forms,
+knows only the eight classes an assessment can acknowledge: archived\-forms,
 unknown\-as\-archive, olis\-gone, dropped\-columns, carry\-credentials,
-charset\-repair and keep\-unrepairable\-text.
+charset\-repair, keep\-unrepairable\-text and appointment\-status\-codes.
 .B \-\-digests
 .I PATH
 writes a content digest of every table (0600) for the clinic to ship in
@@ -1078,7 +1086,12 @@ the root\-only
 .I content-details.txt
 (the primary keys of the rows P7's value checks disagreed about \(em
 PHI\-correlating, so the report carries the counts and this file the
-keys),
+keys \(em and the codes of Disease Registry entries whose code has no row
+in its code table, a verification failure until the code row is added),
+the root\-only
+.I merge-differences.txt
+(for each merge table, the keys of the clinic rows that differ from the
+row live on the same key, for the clinic to review),
 .I roles-details.txt
 and
 .IR privilege-diff.txt ,

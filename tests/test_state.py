@@ -2788,6 +2788,16 @@ class TestRowParityComposition(unittest.TestCase):
         self.assertEqual(open(path, encoding="utf-8").read(), "clean\n")
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
+    def test_a_registry_check_failure_without_codes_does_not_write_clean(self):
+        ctx = self.ctx(self.sound())
+        ctx["accepted"] = ["content-migration"]
+        failure = "dxresearch (icd9): the registry-code check could not be read"
+        with mock.patch.object(o19etl, "dx_code_parity", return_value=([], [failure])):
+            _ok, bad = o19import._row_parity(ctx)
+        self.assertEqual(bad, [failure])
+        with open(ctx["content_details"], encoding="utf-8") as report:
+            self.assertIn("no row keys are available", report.read())
+
     def test_a_clean_rerun_replaces_a_failed_passes_details_file(self):
         """The realistic path after a failed P7 is --resume in the same
         state directory. The keys the failed attempt wrote must not

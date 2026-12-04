@@ -19,10 +19,12 @@ import shutil
 import tempfile
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from carlos_ctl import o19_preflight as pf
 from carlos_ctl import o19etl
 
+from . import MANIFEST_FIXTURES
 from .carlos_src import carlos_path, requires_carlos_src
 
 
@@ -531,7 +533,8 @@ class TestVerdicts(unittest.TestCase):
                          {"archived-forms", "unknown-as-archive",
                           "olis-gone", "dropped-columns",
                           "carry-credentials", "charset-repair",
-                          "keep-unrepairable-text"})
+                          "keep-unrepairable-text",
+                          "appointment-status-codes"})
 
     def test_ambiguous_oauth_identifiers_are_not_clearable_by_credential_acceptance(self):
         report = pf.run_checks(FakeDb(base_tables(ServiceAccessToken=2),
@@ -750,6 +753,132 @@ class TestVerdicts(unittest.TestCase):
         before = dict(pf.KNOWN_TABLES)
         self.assertEqual(pf.bind("ab"), default)
         self.assertEqual(pf.KNOWN_TABLES, before)
+
+
+STATUS_COLUMNS = ["status", "description", "color", "icon", "active",
+                  "short_letter_colour", "short_letters"]
+
+
+def status_db(rows, columns=None):
+    """A FakeDb whose appointment_status holds `rows`, each a list of
+    Python values in pf.APPOINTMENT_STATUS_RULES' column order, served
+    the way check_appointment_statuses reads them: strings as HEX of
+    their utf8mb4 bytes, numbers as text, NULL as '-'."""
+    columns = list(STATUS_COLUMNS if columns is None else columns)
+    order = pf.APPOINTMENT_STATUS_RULES["columns"]
+    served = []
+    for row in rows:
+        out = []
+        for col, value in zip(order, row):
+            if col not in columns:
+                continue
+            if value is None:
+                out.append("-")
+            elif isinstance(value, int):
+                out.append(str(value))
+            else:
+                out.append(value.encode("utf-8").hex().upper())
+        served.append(out)
+    return FakeDb(base_tables(appointment_status=len(rows)), rows={
+        "TABLE_NAME = 'appointment_status'": [[c] for c in columns],
+        "IFNULL(HEX(CONVERT(`status`": served})
+
+
+class TestAppointmentStatusCodes(unittest.TestCase):
+
+    """carlos issue #6479 A: a clinic's own status labels win over
+    CARLOS's, but a code CARLOS gives a meaning of its own (`f`, `h`) or
+    a code differing from a CARLOS code only by case is a decision."""
+
+    def setUp(self):
+        if not pf.APPOINTMENT_STATUS_RULES:
+            fixture = Path(MANIFEST_FIXTURES) / "o19_preflight.json"
+            rules = json.loads(fixture.read_text(encoding="utf-8"))["APPOINTMENT_STATUS_RULES"]
+            self.enterContext(patch.object(pf, "APPOINTMENT_STATUS_RULES", rules))
+
+    def stock(self, code):
+        return [list(r) for r in pf.APPOINTMENT_STATUS_RULES["stock"]
+                if r[0] == code][0]
+
+    def ids(self, report):
+        return {f["id"] for f in report["findings"]}
+
+    def test_the_rules_carry_carlos_codes_and_the_ones_it_adds(self):
+        rules = pf.APPOINTMENT_STATUS_RULES
+        self.assertEqual(rules["columns"][0], "status")
+        self.assertEqual(rules["carlos_added"], ["f", "h"])
+        self.assertIn("H", rules["carlos"])
+        self.assertIn("h", rules["carlos"])
+
+    def test_stock_and_renamed_statuses_need_no_decision(self):
+        renamed = self.stock("a")
+        renamed[1] = "Telephone visit"
+        report = pf.run_checks(status_db([self.stock("B"), renamed,
+                                          self.stock("f"), self.stock("T"),
+                                          self.stock("t")]),
+                               properties=clean_props())
+        self.assertNotIn("appointment-status-codes", self.ids(report))
+        self.assertEqual(report["verdict"], "go")
+
+    def test_a_clinic_h_blocks_until_accepted(self):
+        db = status_db([self.stock("H"),
+                        ["h", "Housecall", "#123456", "h.gif", 1, 0, "HC"]])
+        report = pf.run_checks(db, properties=clean_props())
+        self.assertEqual(report["verdict"], "go-with-acknowledgements")
+        self.assertIn("appointment-status-codes", report["required_accepts"])
+        f = [x for x in report["findings"]
+             if x["id"] == "appointment-status-codes"][0]
+        self.assertEqual(f["data"]["carlos_added"],
+                         [{"code": "h", "description": "Housecall"}])
+        self.assertIn("'h' (Housecall)", f["title"])
+        report = pf.run_checks(db, properties=clean_props(),
+                               accepted=["appointment-status-codes"])
+        self.assertEqual(report["verdict"], "go")
+
+    def test_a_relabelled_f_blocks(self):
+        own = self.stock("f")
+        own[1] = "Virtual"
+        report = pf.run_checks(status_db([own]), properties=clean_props())
+        self.assertIn("appointment-status-codes", self.ids(report))
+
+    def test_a_case_variant_of_a_carlos_code_blocks(self):
+        report = pf.run_checks(status_db([
+            ["A", "Arrived", "#00ff00", "1.gif", 1, 0, "ARR"]]),
+            properties=clean_props())
+        f = [x for x in report["findings"]
+             if x["id"] == "appointment-status-codes"][0]
+        self.assertEqual(f["data"]["case_variants"], [
+            {"code": "A", "description": "Arrived", "carlos_code": "a"}])
+
+    def test_a_code_carlos_does_not_know_at_all_is_not_a_decision(self):
+        report = pf.run_checks(status_db([
+            ["X", "Extra", "#00ff00", "x.gif", 1, 0, "EXT"]]),
+            properties=clean_props())
+        self.assertNotIn("appointment-status-codes", self.ids(report))
+
+    def test_a_column_the_patch_level_lacks_is_left_out(self):
+        # an older OSCAR 19 without the short-letter columns: its stock
+        # `f` row is still stock on the columns it has
+        cols = STATUS_COLUMNS[:5]
+        report = pf.run_checks(status_db([self.stock("f")], columns=cols),
+                               properties=clean_props())
+        self.assertNotIn("appointment-status-codes", self.ids(report))
+        own = ["h", "Here too", "#000000", "x.gif", 1, None, None]
+        report = pf.run_checks(status_db([own], columns=cols),
+                               properties=clean_props())
+        self.assertIn("appointment-status-codes", self.ids(report))
+
+    def test_an_unreadable_status_table_is_a_query_error(self):
+        db = status_db([])
+
+        def boom(sql, inner=db.__call__):
+            if "IFNULL(HEX(CONVERT(`status`" in sql:
+                raise RuntimeError("ERROR 1142: denied")
+            return inner(sql)
+        report = pf.run_checks(boom, properties=clean_props())
+        self.assertEqual(report["verdict"], "no-go")
+        self.assertIn("appointment_status [codes]",
+                      json.dumps(report["findings"]))
 
 
 class TestAdvisories(unittest.TestCase):

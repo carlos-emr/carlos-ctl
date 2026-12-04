@@ -1,3 +1,15 @@
+carlos-ctl (1.3.7) resolute; urgency=medium
+
+  * Preserve clinic-customised appointment statuses, lab mappings and
+    diagnosis code rows during OSCAR 19 import.
+  * Verify that Disease Registry entries remain visible, and record merge
+    differences in a private report.
+  * The new lookup rules and appointment-status-codes acknowledgement use
+    CARLOS schema format 4 and preflight format 2. Existing schema format 3
+    and preflight format 1 imports still run with their original rules.
+
+ -- CARLOS EMR Maintainers <michael@maplecreekmedical.ca>  Thu, 03 Dec 2026 23:39:00 -0500
+
 carlos-ctl (1.3.6) resolute; urgency=medium
 
   * Detect missing OSCAR 19 chart attachments in preflight and offer

@@ -178,10 +178,12 @@ class TestMergeStatement(unittest.TestCase):
         doc = o19map_schema.TABLES["document"]
         sql = o19etl.copy_statement("document", doc, "src", "dst",
                                     {c: col() for c in doc["cols"]})
-        # bound to the TARGET column, not merely present somewhere in the
-        # select list (observationdate is copied as itself too)
-        self.assertEqual(selected_expr(sql, "receivedDate"),
-                         "s.`observationdate`")
+        # Earlier manifests supply observationdate. Newer manifests omit
+        # receivedDate so the target retains its NULL default.
+        if "receivedDate" in doc["cols"]:
+            self.assertEqual(selected_expr(sql, "receivedDate"), "s.`observationdate`")
+        else:
+            self.assertNotIn("`receivedDate`", sql)
         tick = o19map_schema.TABLES["tickler"]
         sql = o19etl.copy_statement("tickler", tick, "src", "dst",
                                     {c: col() for c in tick["cols"]})
@@ -2817,9 +2819,85 @@ class TestManifestDrivenGeneration(unittest.TestCase):
             for k in entry["merge_keys"]:
                 # the anti-join compares the SAME expression the insert
                 # stores (a value_exprs key such as property.provider_no
-                # joins through its NULLIF, not the raw column)
-                self.assertIn("d.`{0}` <=> {1}".format(
-                    k, o19etl.source_expr(entry, k)), sql)
+                # joins through its NULLIF, not the raw column); an
+                # exact key compares it as bytes (#6479 A)
+                expr = o19etl.source_expr(entry, k)
+                if k in (entry.get("exact_keys") or ()):
+                    expr = "CAST({0} AS BINARY)".format(expr)
+                self.assertIn("d.`{0}` <=> {1}".format(k, expr), sql)
+
+
+class TestClinicWinsSql(unittest.TestCase):
+    """carlos issue #6479 A, as SQL: exact keys, the stock comparison and
+    the clinic-wins write."""
+
+    ENTRY = {"class": "merge", "merge_keys": ["status"],
+             "exact_keys": ["status"], "surrogate_pk": "id",
+             "cols": ["id", "status", "description", "short_letters"],
+             "clinic_wins": {"cols": ["description", "short_letters"],
+                             "stock": [["B", "Billed", "BILL"],
+                                       ["B", "Billed", None]]}}
+
+    def dst(self):
+        return {c: col() for c in self.ENTRY["cols"]}
+
+    def test_should_run_staging_outer_statements_without_subquery_cache(self):
+        dst = self.dst()
+        for sql in (
+                o19etl.merge_statement("t", self.ENTRY, "src", "dst", dst,
+                                       set(), "arch"),
+                o19etl.merge_overridden_count_sql("t", self.ENTRY, "src",
+                                                  "dst", dst, "arch"),
+                o19etl.merge_missing_count_sql("t", self.ENTRY, "src",
+                                               "dst", dst, "arch"),
+                o19etl.merge_differing_sql("t", self.ENTRY, "src", "dst",
+                                           dst, "arch")):
+            self.assertTrue(sql.startswith(o19etl.NO_SUBQUERY_CACHE), sql)
+            self.assertIn("CAST(", sql)
+        plain = dict(self.ENTRY)
+        del plain["exact_keys"]
+        self.assertFalse(o19etl.merge_statement(
+            "t", plain, "src", "dst", dst, set(), "arch").startswith("SET "))
+
+    def test_should_compare_stock_rows_exactly_on_present_columns(self):
+        pred = o19etl.stock_match_predicate("t", self.ENTRY)
+        self.assertIn("BINARY CONVERT(s.`description` USING utf8mb4) <=> "
+                      "BINARY CONVERT('Billed' USING utf8mb4)", pred)
+        self.assertIn("s.`short_letters` IS NULL", pred)
+        older = dict(self.ENTRY, cols=["id", "status", "description"])
+        pred = o19etl.stock_match_predicate("t", older)
+        self.assertNotIn("short_letters", pred)
+        self.assertEqual(o19etl.clinic_wins_columns(older), ["description"])
+
+    def test_should_refuse_a_clinic_wins_rule_without_stock_rows(self):
+        entry = dict(self.ENTRY, clinic_wins={"cols": ["description"]})
+        with self.assertRaisesRegex(ValueError, "clinic-wins rule needs stock rows"):
+            o19etl.clinic_wins_statement("t", entry, "src", "dst", self.dst(),
+                                         set(), "arch")
+
+    def test_should_write_only_clinic_wins_columns_onto_seed_rows(self):
+        sql = o19etl.clinic_wins_statement("t", self.ENTRY, "src", "dst",
+                                           self.dst(), set(), "arch")
+        self.assertTrue(sql.startswith("UPDATE `dst`.`t` d JOIN "))
+        self.assertIn("d.`description` = ", sql)
+        self.assertIn("d.`short_letters` = ", sql)
+        self.assertNotIn("d.`id` = ", sql)
+        self.assertIn("`arch`.`t__preseed`", sql)
+        self.assertIn("o19_clinic_rank = 1", sql)
+        self.assertIsNone(o19etl.clinic_wins_statement(
+            "t", dict(self.ENTRY, clinic_wins=None), "src", "dst",
+            self.dst(), set(), "arch"))
+        with self.assertRaises(ValueError):
+            o19etl.clinic_wins_statement("t", self.ENTRY, "src", "dst",
+                                         self.dst(), set(), None)
+
+    def test_should_name_registry_entries_by_the_registry_join(self):
+        sql = o19etl.dx_orphan_sql("dst", "icd9", "icd9")
+        self.assertIn("d.`coding_system` = 'icd9'", sql)
+        self.assertIn("d.`status` <> 'D'", sql)
+        self.assertIn("c.`icd9` = d.`dxresearch_code`", sql)
+        lost = o19etl.dx_orphan_sql("dst", "icd9", "icd9", src_schema="src")
+        self.assertIn("FROM `src`.`icd9` o", lost)
 
 
 class TestChunkSpanRefusal(unittest.TestCase):

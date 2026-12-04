@@ -42,14 +42,24 @@ MANIFEST_DIR_ENV = "CARLOS_CTL_O19_MANIFEST_DIR"
 #: MANIFEST_FORMAT into every file and bumps it only when a consumer could
 #: misread the previous shape
 MANIFEST_FORMAT = 1
-# Schema format 3 requires sentinel-preserving signature mapping and the
-# document/source provenance checks. Earlier CLIs must refuse these rules.
-SCHEMA_MANIFEST_FORMAT = 3
+# Schema format 3 required sentinel-preserving signature mapping and the
+# document/source provenance checks. Format 4 adds the merge refinements of
+# carlos issue #6479 (a table's `exact_keys` and `clinic_wins`) and the
+# DX_CODE_TABLES / APPOINTMENT_STATUS_RULES keys: a CLI that ignored the
+# table attributes would let CARLOS's seed win on every clinic-customised
+# appointment status, so earlier CLIs must refuse these rules.
+SCHEMA_MANIFEST_FORMAT = 4
+# Preflight format 2 adds APPOINTMENT_STATUS_RULES to the inlined block.
+PREFLIGHT_MANIFEST_FORMAT = 2
 
 
 def manifest_format(kind):
-    """Return the schema envelope version while preserving legacy props and preflight formats."""
-    return SCHEMA_MANIFEST_FORMAT if kind == "o19map-schema" else MANIFEST_FORMAT
+    """The envelope format this CLI reads for a manifest of `kind`."""
+    if kind == "o19map-schema":
+        return SCHEMA_MANIFEST_FORMAT
+    if kind == "o19-preflight":
+        return PREFLIGHT_MANIFEST_FORMAT
+    return MANIFEST_FORMAT
 
 #: manifest kind -> file name (the kind is written into the file too)
 MANIFEST_FILES = {
@@ -68,7 +78,11 @@ PREFLIGHT_BLOCK_NAMES = (
     "REQUIRED_TABLES", "PATIENT_DATA_TABLES", "KNOWN_TABLES",
     "B3_FLAGGED_COLUMNS", "CHARSET_SCAN", "DROPPED_PROP_PREFIXES",
     "DROPPED_PROP_KEYS", "STOCK_ROLE_NAMES", "LEGACY_PREVENTION_TYPES",
+    "APPOINTMENT_STATUS_RULES",
 )
+#: the block names rendered against the file's 79 columns (a dict value
+#: or a list moves onto its own lines); the generator's copy is the same
+WRAPPED_PREFLIGHT_NAMES = ("B3_FLAGGED_COLUMNS", "APPOINTMENT_STATUS_RULES")
 #: the data keys a format-1 manifest of each kind carries -- the names
 #: the loaders bind at import (o19map_schema, o19map_props) and the
 #: preflight consumers read. A file with the right envelope but a key
@@ -84,13 +98,20 @@ REQUIRED_KEYS = {
         "CREDENTIAL_TABLES", "CLAIM_HEADER_TABLE", "STARTUP_CREATED_ROWS",
         "STOCK_ROLE_NAMES", "ROLE_TEMPLATE_MIN_JACCARD",
         "PREVENTION_TYPE_MAP", "KNOWN_PREVENTION_TYPES",
-        "PRIMITIVE_COLUMNS", "PROFILES",
+        "PRIMITIVE_COLUMNS", "DX_CODE_TABLES", "APPOINTMENT_STATUS_RULES",
+        "PROFILES",
     ),
     "o19map-props": (
         "PROPS_MAP_VERSION", "O19_DEFAULTS", "SECRET_DEFAULT_KEYS",
         "CARLOS_DEFAULTS", "BUNDLE_KEY_RENAMES", "KEYS", "PREFIX_RULES",
     ),
     "o19-preflight": PREFLIGHT_BLOCK_NAMES + ("PROFILES",),
+}
+# Previous deployed manifests can be used with a newer CLI. Their rules
+# predate these optional checks and still describe the older CARLOS schema.
+PREVIOUS_FORMATS = {
+    "o19map-schema": (3, ("DX_CODE_TABLES", "APPOINTMENT_STATUS_RULES")),
+    "o19-preflight": (1, ("APPOINTMENT_STATUS_RULES",)),
 }
 #: the preflight names that are PER-PROVINCE (repeated under PROFILES)
 PREFLIGHT_PROFILE_NAMES = (
@@ -114,8 +135,7 @@ def manifest_path(kind: str) -> str:
 
 
 def load(kind: str) -> Dict[str, Any]:
-    """The manifest of `kind`, checked: the envelope's kind and format
-    must be the ones this CLI expects. Returns the data keys only.
+    """Check the envelope's kind and format, then return the data keys.
 
     Raises ManifestError with the remedy in the message; callers turn it
     into util.die so the operator sees one line, not a traceback.
@@ -143,19 +163,23 @@ def load(kind: str) -> Dict[str, Any]:
     fmt = data.get("format")
     # `type is int`, not `==`: JSON true would otherwise pass as format 1
     expected_format = manifest_format(kind)
-    if type(fmt) is not int or fmt != expected_format:
+    previous_format, new_keys = PREVIOUS_FORMATS.get(kind, (None, ()))
+    if type(fmt) is not int or fmt not in (expected_format, previous_format):
         raise ManifestError(
             "{0}: manifest format {1!r}, but this carlos-ctl reads format "
             "{2}. Install the carlos-ctl release that matches the installed "
             "carlos-emr (dpkg -l carlos-emr carlos-ctl).".format(
                 path, fmt, expected_format))
+    if fmt == previous_format:
+        for key in new_keys:
+            data[key] = {}
     missing = [k for k in REQUIRED_KEYS[kind] if k not in data]
     if missing:
         raise ManifestError(
             "{0}: manifest is missing {1} -- not a complete format {2} "
             "{3} manifest. Reinstall carlos-emr (dpkg -l carlos-emr; apt "
             "reinstall carlos-emr).".format(
-                path, ", ".join(missing), expected_format, kind))
+                path, ", ".join(missing), fmt, kind))
     return {k: v for k, v in data.items()
             if k not in ("format", "kind", "generator")}
 
@@ -190,7 +214,10 @@ def _fmt(obj, indent: int = 0, pair_width: Optional[int] = None) -> str:
         if not obj:
             return "[]"
         one = "[" + ", ".join(repr(x) for x in obj) + "]"
-        if len(one) + len(pad) <= 96:
+        # with a pair_width, a one-line list must also fit when a dict
+        # moves it onto its own line (pad + 8 columns)
+        width = 96 if pair_width is None else pair_width - 8
+        if len(one) + len(pad) <= width:
             return one
         lines = ["["]
         for x in obj:
@@ -207,7 +234,7 @@ def render_preflight_block(data: Dict[str, Any]) -> str:
     contract test compares them when a carlos checkout is at hand)."""
     lines: List[str] = [MARKER_BEGIN]
     for name in PREFLIGHT_BLOCK_NAMES:
-        width = 79 if name == "B3_FLAGGED_COLUMNS" else None
+        width = 79 if name in WRAPPED_PREFLIGHT_NAMES else None
         lines.append("{0} = {1}".format(
             name, _fmt(data[name], pair_width=width)))
     others = sorted(data.get("PROFILES") or {})
