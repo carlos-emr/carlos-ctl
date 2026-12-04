@@ -301,6 +301,9 @@ class TestRegistryCodesMariaDB(unittest.TestCase):
                    .format(self.dst))
         self.plain("INSERT INTO `{0}`.icd9 (icd9) VALUES ('250.0'),('999.1'),"
                    "('777.7')".format(self.src))
+        self.plain("CREATE TABLE `{0}`.ichppccode (ichppccode VARCHAR(10) "
+                   "NOT NULL) DEFAULT CHARSET=utf8mb4".format(self.src))
+        self.plain("INSERT INTO `{0}`.ichppccode VALUES ('250.0')".format(self.src))
         self.plain("INSERT INTO `{0}`.dxresearch (demographic_no, "
                    "dxresearch_code, coding_system, status) VALUES "
                    "(1,'250.0','icd9','A'),(2,'999.1','icd9','A'),"
@@ -326,9 +329,10 @@ class TestRegistryCodesMariaDB(unittest.TestCase):
     def test_should_fail_for_registry_entries_whose_code_has_no_row(self):
         _ok, bad, details = self.check()
         self.assertEqual(len(bad), 2, bad)
-        lookup, registry = sorted(bad, reverse=True)
+        registry, lookup = bad
         self.assertIn("dxresearch (ichppccode): 1 registry entr(ies) have no "
                       "lookup table ichppccode", lookup)
+        self.assertIn("1 had a code row in OSCAR 19, 0 did not", lookup)
         self.assertIn("dxresearch (icd9): 3 registry entr(ies)", registry)
         self.assertIn("1 had one in OSCAR 19, 2 did not", registry)
         # The deleted entry and the codes CARLOS has are not counted.
@@ -350,6 +354,13 @@ class TestRegistryCodesMariaDB(unittest.TestCase):
         self.assertEqual(details, [])
         self.assertIn("dxresearch (icd9): every registry entry has a row in "
                       "icd9", ok)
+
+    def test_legacy_manifest_discloses_absence_of_a_registry_visibility_check(self):
+        with patch.object(o19map_schema, "DX_CODE_TABLES", {}):
+            ok, bad, details = self.check()
+        self.assertEqual(bad, [])
+        self.assertEqual(details, [])
+        self.assertIn("registry visibility could not be checked", "\n".join(ok))
 
 
 if __name__ == "__main__":

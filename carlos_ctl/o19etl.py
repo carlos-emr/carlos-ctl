@@ -6089,9 +6089,9 @@ def measurement_mapping_parity(plain_query, dst_schema: str, archive_schema: str
 DX_REGISTRY_TABLE = "dxresearch"
 
 
-def dx_orphan_sql(schema: str, coding_system: str, code_table: Optional[str],
+def dx_orphan_sql(schema: str, coding_system: str, code_table: str,
                   select: Optional[str] = None,
-                  src_schema: Optional[str] = None) -> str:
+                  src_schema: Optional[str] = None, *, lookup_exists: bool = True) -> str:
     """Live Disease Registry entries coded in `coding_system` whose code
     has no row in `code_table` (carlos issue #6479 C).
 
@@ -6104,17 +6104,17 @@ def dx_orphan_sql(schema: str, coding_system: str, code_table: Optional[str],
     patient's Disease Registry, from decision support and from flowsheet
     selection, with no message anywhere.
 
-    When `code_table` is absent, every active entry in this coding system
+    When the target lookup is absent, every active entry in this coding system
     is an orphan. Given `src_schema`, only entries whose code had a row
     in the clinic's own OSCAR 19 table are included."""
     sql = ("SELECT {0} FROM `{1}`.{2} d WHERE d.`coding_system` = '{3}' "
            "AND d.`status` <> 'D'".format(
                select or "COUNT(*)", schema, ident(DX_REGISTRY_TABLE),
                _sql_str(coding_system)))
-    if code_table:
+    if lookup_exists:
         sql += (" AND NOT EXISTS (SELECT 1 FROM `{0}`.{1} c WHERE "
                 "c.{1} = d.`dxresearch_code`)".format(schema, ident(code_table)))
-    if src_schema and code_table:
+    if src_schema:
         sql += (" AND EXISTS (SELECT 1 FROM `{0}`.{1} o WHERE o.{2} = "
                 "d.`dxresearch_code`)".format(src_schema, ident(code_table),
                                               ident(code_table)))
@@ -6140,30 +6140,33 @@ def dx_code_parity(plain_query, src_schema: str, dst_schema: str,
     ok, bad = [], []
     tables = getattr(o19map_schema, "DX_CODE_TABLES", None) or {}
     registry = dst_info.get(DX_REGISTRY_TABLE) or {}
-    if not tables or not {"coding_system", "status",
-                          "dxresearch_code"} <= set(registry):
+    if not {"coding_system", "status", "dxresearch_code"} <= set(registry):
+        return ok, bad
+    if not tables:
+        ok.append("{0}: registry visibility could not be checked because the CARLOS "
+                  "manifest has no diagnosis lookup rules".format(DX_REGISTRY_TABLE))
         return ok, bad
     for coding_system, table in sorted(tables.items()):
-        lookup = table if table in dst_info else None
+        lookup_exists = table in dst_info
         try:
             n = int(plain_query(dx_orphan_sql(
-                dst_schema, coding_system, lookup))[0][0])
+                dst_schema, coding_system, table, lookup_exists=lookup_exists))[0][0])
             lost = 0
-            if n and lookup and (src_tables is None or table in src_tables):
+            if n and (src_tables is None or table in src_tables):
                 lost = int(plain_query(dx_orphan_sql(
                     dst_schema, coding_system, table,
-                    src_schema=src_schema))[0][0])
+                    src_schema=src_schema, lookup_exists=lookup_exists))[0][0])
         except Exception as exc:                      # noqa: BLE001
             bad.append("{0} ({1}): the registry-code check could not be "
                        "read ({2})".format(DX_REGISTRY_TABLE, coding_system,
                                            _query_reason(exc)))
             continue
         if not n:
-            if lookup:
+            if lookup_exists:
                 ok.append("{0} ({1}): every registry entry has a row in {2}"
                           .format(DX_REGISTRY_TABLE, coding_system, table))
             continue
-        if lookup:
+        if lookup_exists:
             bad.append(
                 "{0} ({1}): {2} registry entr(ies) name a code with no row in "
                 "{3} ({4} had one in OSCAR 19, {5} did not), so CARLOS does not "
@@ -6173,15 +6176,16 @@ def dx_code_parity(plain_query, src_schema: str, dst_schema: str,
                     DX_REGISTRY_TABLE, coding_system, n, table, lost, n - lost))
         else:
             bad.append(
-                "{0} ({1}): {2} registry entr(ies) have no lookup table {3}. "
+                "{0} ({1}): {2} registry entr(ies) have no lookup table {3} "
+                "({4} had a code row in OSCAR 19, {5} did not). "
                 "Restore the CARLOS lookup table, add the missing code rows, "
                 "and re-run with --resume (codes in the details file).".format(
-                    DX_REGISTRY_TABLE, coding_system, n, table))
+                    DX_REGISTRY_TABLE, coding_system, n, table, lost, n - lost))
         if details is not None:
             try:
                 rows = plain_query(dx_orphan_sql(
-                    dst_schema, coding_system, lookup,
-                    select="d.`dxresearch_code`, COUNT(*)")
+                    dst_schema, coding_system, table,
+                    select="d.`dxresearch_code`, COUNT(*)", lookup_exists=lookup_exists)
                     + " GROUP BY d.`dxresearch_code` ORDER BY "
                       "d.`dxresearch_code` LIMIT {0}".format(DETAIL_ROWS))
             except Exception as exc:                  # noqa: BLE001
