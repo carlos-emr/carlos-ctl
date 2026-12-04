@@ -238,15 +238,17 @@ class TestPreflightManifest(unittest.TestCase):
         # a stale block is the drift --write-standalone exists to cure,
         # and here it would mean the assessment and the import disagree
         data = o19manifest.load("o19-preflight")
-        if not data["APPOINTMENT_STATUS_RULES"]:
-            # The source script's bundled rules reflect the new schema.
-            # Installed legacy rules are checked by the writer test below.
-            with mock.patch.dict(os.environ, {o19manifest.MANIFEST_DIR_ENV: MANIFEST_FIXTURES}):
-                data = o19manifest.load("o19-preflight")
-        source = open(o19_preflight.__file__, encoding="utf-8").read()
+        with open(o19_preflight.__file__, encoding="utf-8") as fh:
+            source = fh.read()
         b = source.index(o19manifest.MARKER_BEGIN)
         e = source.index(o19manifest.MARKER_END) + len(o19manifest.MARKER_END)
-        self.assertEqual(source[b:e], o19manifest.render_preflight_block(data))
+        installed = o19manifest.render_preflight_block(data)
+        if not data["APPOINTMENT_STATUS_RULES"] and source[b:e] != installed:
+            # CARLOS CI exports a test copy using its installed manifest.
+            # An unmodified source checkout still carries the new rules.
+            with mock.patch.dict(os.environ, {o19manifest.MANIFEST_DIR_ENV: MANIFEST_FIXTURES}):
+                installed = o19manifest.render_preflight_block(o19manifest.load("o19-preflight"))
+        self.assertEqual(source[b:e], installed)
 
     def test_load_manifest_replaces_the_data_and_retakes_the_snapshot(self):
         data = o19manifest.load("o19-preflight")
