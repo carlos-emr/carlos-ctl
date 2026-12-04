@@ -6025,29 +6025,27 @@ def _shape_difference(expected: Sequence[Tuple[str, str]],
 def measurement_mapping_parity(plain_query, dst_schema: str, archive_schema: str,
                                src_info: dict, dst_info: dict,
                                details: List[str]) -> Tuple[List[str], List[str]]:
-    """Reject ambiguous flowsheet destinations introduced by the import.
+    """Reject ambiguous flowsheet destinations introduced by the mapping merge.
 
     Match MeasurementMapDao.findMeasurements under the default identifier-only
     setting. Multiple physical rows for the same type and instruction do not
-    change filing. Compare against the pre-merge snapshots so longstanding
-    target ambiguities do not start blocking otherwise unrelated imports.
+    change filing. Compare the live map to its pre-merge snapshot with the
+    same live measurement types on each side, so this check attributes changes
+    to the new map merge, independently of the existing type merge.
     """
     map_table, type_table = "measurementMap", "measurementType"
     entry = o19map_schema.TABLES.get(map_table, {})
     if (entry.get("merge_keys") != ["lab_type", "ident_code", "loinc_code"]
-            or not ({map_table, type_table} & src_info.keys())):
+            or map_table not in src_info):
         return [], []
     if not {map_table, type_table} <= dst_info.keys():
         return [], ["measurementMap: cannot verify filing destinations without both target tables"]
 
-    def table_reference(table: str, baseline: bool) -> str:
-        if baseline and table in src_info:
-            return f"{ident(archive_schema)}.{ident(preseed_table(table))}"
-        return f"{ident(dst_schema)}.{ident(table)}"
+    live_map = f"{ident(dst_schema)}.{ident(map_table)}"
+    seed_map = f"{ident(archive_schema)}.{ident(preseed_table(map_table))}"
+    types = f"{ident(dst_schema)}.{ident(type_table)}"
 
-    def filing_destinations(baseline: bool) -> str:
-        maps = table_reference(map_table, baseline)
-        types = table_reference(type_table, baseline)
+    def filing_destinations(maps: str) -> str:
         return (
             "SELECT DISTINCT a.`ident_code` AS identifier, "
             "BINARY b.`ident_code` AS measurement_type, "
@@ -6060,8 +6058,8 @@ def measurement_mapping_parity(plain_query, dst_schema: str, archive_schema: str
     # MariaDB groups incoming identifiers with their database collation,
     # just as the DAO does, but type and instruction are written verbatim.
     query = (
-        f"WITH live AS ({filing_destinations(False)}), "
-        f"seed AS ({filing_destinations(True)}), "
+        f"WITH live AS ({filing_destinations(live_map)}), "
+        f"seed AS ({filing_destinations(seed_map)}), "
         "ambiguous AS (SELECT identifier FROM live GROUP BY identifier HAVING COUNT(*) > 1), "
         "introduced AS (SELECT DISTINCT l.identifier FROM live l JOIN ambiguous a "
         "ON a.identifier = l.identifier WHERE NOT EXISTS (SELECT 1 FROM seed s "

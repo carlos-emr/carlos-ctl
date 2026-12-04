@@ -224,20 +224,19 @@ class TestClinicWinsMariaDB(unittest.TestCase):
         self.assertFalse(os.path.exists(path))
 
     def test_should_block_new_ambiguous_measurement_filing_destinations(self):
-        for schema, map_table, type_table in (
-                (self.dst, "measurementMap", "measurementType"),
-                (self.arch, "measurementMap__preseed", "measurementType__preseed")):
+        for schema, map_table in ((self.dst, "measurementMap"),
+                                  (self.arch, "measurementMap__preseed")):
             maps = f"`{schema}`.`{map_table}`"
-            types = f"`{schema}`.`{type_table}`"
             self.plain(f"CREATE TABLE {maps} (ident_code VARCHAR(20), name VARCHAR(20), "
                        "loinc_code VARCHAR(20), lab_type VARCHAR(10)) "
-                       "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci")
-            self.plain(f"CREATE TABLE {types} (type VARCHAR(20), measuringInstruction VARCHAR(20)) "
                        "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci")
             self.plain(f"INSERT INTO {maps} VALUES ('Seed','Order','1-1','PATHL7'),"
                        "('Old','Order','1-1','PATHL7'),('OLD','Order','2-2','OTHER'),"
                        "('TypeA','First','1-1','FLOWSHEET'),('TypeB','Second','2-2','FLOWSHEET')")
-            self.plain(f"INSERT INTO {types} VALUES ('TypeA','instruction A'),('TypeB','instruction B')")
+        types = f"`{self.dst}`.measurementType"
+        self.plain(f"CREATE TABLE {types} (type VARCHAR(20), measuringInstruction VARCHAR(20)) "
+                   "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci")
+        self.plain(f"INSERT INTO {types} VALUES ('TypeA','instruction A'),('TypeB','instruction B')")
 
         src_info = {"measurementMap": {}, "measurementType": {}}
         dst_info = o19etl.introspect_columns(self.plain, self.dst)
@@ -247,8 +246,13 @@ class TestClinicWinsMariaDB(unittest.TestCase):
             return o19etl.measurement_mapping_parity(
                 self.plain, self.dst, self.arch, src_info, dst_info, details)
 
-        # The existing ambiguity (Old/OLD) remains. An added path to the
-        # same type and measuring instruction as an existing one is safe.
+        # The existing ambiguity (Old/OLD) remains. A legacy instruction
+        # added independently by the type merge does not change the map.
+        self.plain(f"INSERT INTO {types} VALUES ('TypeA','legacy instruction')")
+        self.assertEqual(check()[1], [])
+        self.assertEqual(details, [])
+
+        # A second path to the same filing destinations remains safe.
         self.plain(f"INSERT INTO `{self.dst}`.measurementMap VALUES "
                    "('seed','Duplicate','1-1','CLINIC')")
         self.assertEqual(check()[1], [])
@@ -265,7 +269,7 @@ class TestClinicWinsMariaDB(unittest.TestCase):
         self.assertNotIn("seed", bad[0].lower())
 
         # An unreadable seed snapshot must not turn into a passing check.
-        self.plain(f"DROP TABLE `{self.arch}`.measurementType__preseed")
+        self.plain(f"DROP TABLE `{self.arch}`.measurementMap__preseed")
         self.assertIn("could not be verified", check()[1][0])
 
 
