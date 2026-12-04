@@ -3655,7 +3655,7 @@ def check_appointment_statuses(c):
         "{0} appointment status code(s) need a decision: {1}".format(
             len(named), ", ".join(named)),
         "The import keeps the clinic's own status names, colours and "
-        "settings, since every booked appointment carries the code. "
+        "settings because appointments can carry a status code. "
         "These codes are not just labels. CARLOS adds `f` (Customized 6) "
         "and `h` (Confirmed, which the schedule follows with `H`, Here) "
         "to the OSCAR 19 set; a clinic row on one of them with its own "

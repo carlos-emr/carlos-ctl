@@ -2335,10 +2335,10 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
     # stale. verify-details.txt and documents-details.txt are truncated
     # per pass for the same reason.
     if details:
-        body = ("content verification findings by row key or registry code (at most "
-                "{0} per check)\n".format(o19etl.DETAIL_ROWS)
+        body = ("content verification findings (at most {0} entries per check)\n"
+                .format(o19etl.DETAIL_ROWS)
                 + "\n".join(details) + "\n")
-    elif content_bad or copy_read_errors or dx_bad:
+    elif content_bad or copy_read_errors or dx_bad or mapping_bad:
         # a check can FAIL without naming rows: the count query itself
         # errored, or the check is a whole-table digest with no keys to
         # give. Writing "clean" beside a FAILED verification would say
@@ -2357,7 +2357,7 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
     # to say carries no pointer: "clean" is nothing to send a reviewer to
     # open, but a failure with no keys still needs explaining.
     ctx.pop("content_details", None)
-    if details or content_bad or copy_read_errors or dx_bad:
+    if details or content_bad or copy_read_errors or dx_bad or mapping_bad:
         ctx["content_details"] = path
     if content_bad and "content-migration" in (ctx.get("accepted") or ()):
         # a recorded sign-off: the operator was shown the mismatches and

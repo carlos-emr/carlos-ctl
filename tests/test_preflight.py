@@ -19,10 +19,12 @@ import shutil
 import tempfile
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from carlos_ctl import o19_preflight as pf
 from carlos_ctl import o19etl
 
+from . import MANIFEST_FIXTURES
 from .carlos_src import carlos_path, requires_carlos_src
 
 
@@ -788,6 +790,12 @@ class TestAppointmentStatusCodes(unittest.TestCase):
     CARLOS's, but a code CARLOS gives a meaning of its own (`f`, `h`) or
     a code differing from a CARLOS code only by case is a decision."""
 
+    def setUp(self):
+        if not pf.APPOINTMENT_STATUS_RULES:
+            fixture = Path(MANIFEST_FIXTURES) / "o19_preflight.json"
+            rules = json.loads(fixture.read_text(encoding="utf-8"))["APPOINTMENT_STATUS_RULES"]
+            self.enterContext(patch.object(pf, "APPOINTMENT_STATUS_RULES", rules))
+
     def stock(self, code):
         return [list(r) for r in pf.APPOINTMENT_STATUS_RULES["stock"]
                 if r[0] == code][0]
@@ -806,7 +814,8 @@ class TestAppointmentStatusCodes(unittest.TestCase):
         renamed = self.stock("a")
         renamed[1] = "Telephone visit"
         report = pf.run_checks(status_db([self.stock("B"), renamed,
-                                          self.stock("f")]),
+                                          self.stock("f"), self.stock("T"),
+                                          self.stock("t")]),
                                properties=clean_props())
         self.assertNotIn("appointment-status-codes", self.ids(report))
         self.assertEqual(report["verdict"], "go")

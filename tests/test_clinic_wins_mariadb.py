@@ -16,6 +16,7 @@ Set CARLOS_TEST_MARIADB_SOCKET to enable. Temporary ledger files follow
 TMPDIR.
 """
 
+import json
 import os
 import shutil
 import stat
@@ -24,8 +25,11 @@ import tempfile
 import unittest
 import uuid
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from carlos_ctl import o19etl, o19import, o19map_schema
+
+from . import MANIFEST_FIXTURES
 
 STATUS_DDL = (
     "CREATE TABLE `{0}`.appointment_status (id INT NOT NULL AUTO_INCREMENT "
@@ -61,6 +65,13 @@ CLINIC_STATUSES = (
 class TestClinicWinsMariaDB(unittest.TestCase):
 
     def setUp(self):
+        if not o19map_schema.APPOINTMENT_STATUS_RULES:
+            # The live feature cases use the newer mapping even when the
+            # cross-repo suite runs against an older installed manifest.
+            with open(os.path.join(MANIFEST_FIXTURES, "o19map_schema.json"), encoding="utf-8") as fixture:
+                mapped = json.load(fixture)["TABLES"]
+            names = ("appointment_status", "measurementMap", "measurementType")
+            self.enterContext(patch.dict(o19map_schema.TABLES, {name: mapped[name] for name in names}))
         self.base = ["mariadb", "--no-defaults", "--protocol=socket",
                      "--user=root",
                      "--socket=" + os.environ["CARLOS_TEST_MARIADB_SOCKET"]]
@@ -264,6 +275,10 @@ class TestClinicWinsMariaDB(unittest.TestCase):
 class TestRegistryCodesMariaDB(unittest.TestCase):
 
     def setUp(self):
+        if not o19map_schema.DX_CODE_TABLES:
+            with open(os.path.join(MANIFEST_FIXTURES, "o19map_schema.json"), encoding="utf-8") as fixture:
+                tables = json.load(fixture)["DX_CODE_TABLES"]
+            self.enterContext(patch.object(o19map_schema, "DX_CODE_TABLES", tables))
         self.base = ["mariadb", "--no-defaults", "--protocol=socket",
                      "--user=root",
                      "--socket=" + os.environ["CARLOS_TEST_MARIADB_SOCKET"]]
@@ -311,12 +326,13 @@ class TestRegistryCodesMariaDB(unittest.TestCase):
     def test_should_fail_for_registry_entries_whose_code_has_no_row(self):
         _ok, bad, details = self.check()
         self.assertEqual(len(bad), 2, bad)
+        lookup, registry = sorted(bad, reverse=True)
         self.assertIn("dxresearch (ichppccode): 1 registry entr(ies) have no "
-                      "lookup table ichppccode", bad[0])
-        self.assertIn("dxresearch (icd9): 3 registry entr(ies)", bad[1])
-        self.assertIn("1 had one in OSCAR 19, 2 did not", bad[1])
+                      "lookup table ichppccode", lookup)
+        self.assertIn("dxresearch (icd9): 3 registry entr(ies)", registry)
+        self.assertIn("1 had one in OSCAR 19, 2 did not", registry)
         # The deleted entry and the codes CARLOS has are not counted.
-        self.assertEqual(details, [
+        self.assertCountEqual(details, [
             "dxresearch (ichppccode): codes with no row in ichppccode: "
             "250.0 (1 entr(ies))",
             "dxresearch (icd9): codes with no row in icd9: "

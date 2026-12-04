@@ -22,7 +22,7 @@ import re
 import unittest
 from pathlib import Path
 
-from carlos_ctl import cdsruntime, o19_preflight, o19import
+from carlos_ctl import cdsruntime, o19_preflight, o19import, o19map_schema
 
 from .carlos_src import carlos_path
 
@@ -30,6 +30,9 @@ MAN_PAGE = Path(__file__).resolve().parents[1] / "man" / "carlos-ctl.8"
 # the operator runbook lives with the schema and the generator, in
 # carlos-emr/carlos (CARLOS_SRC); the contracts over it skip without one
 GUIDE = Path(carlos_path("docs", "o19-import-deb.md"))
+GUIDE_ACCEPT_IDS = tuple(
+    name for name in o19_preflight.ACCEPT_IDS
+    if o19map_schema.APPOINTMENT_STATUS_RULES or name != o19_preflight.APPOINTMENT_STATUS_ACCEPT)
 
 #: man-page markup a plain-text search has to see through: `.B x`,
 #: `.BR x " y"`, hyphens escaped as `\-`, and line breaks inside a list
@@ -92,7 +95,7 @@ class TestAcceptClassesAreDocumented(unittest.TestCase):
         if not GUIDE.is_file():
             self.skipTest("guide not present in this checkout")
         text = GUIDE.read_text(encoding="utf-8")
-        for name in o19_preflight.ACCEPT_IDS:
+        for name in GUIDE_ACCEPT_IDS:
             self.assertIn("`{0}`".format(name), text)
 
     def test_the_guide_counts_the_assessment_classes_it_lists(self):
@@ -102,7 +105,7 @@ class TestAcceptClassesAreDocumented(unittest.TestCase):
         text = GUIDE.read_text(encoding="utf-8")
         words = {2: "two", 3: "three", 4: "four", 5: "five", 6: "six",
                  7: "seven", 8: "eight", 9: "nine"}
-        n = len(o19_preflight.ACCEPT_IDS)
+        n = len(GUIDE_ACCEPT_IDS)
         self.assertIn("only {0} of them".format(words[n]), text,
                       "the guide does not say the assessment evaluates "
                       "{0} classes".format(words[n]))

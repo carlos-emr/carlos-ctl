@@ -28,6 +28,8 @@ from unittest import mock
 
 from carlos_ctl import o19_preflight, o19manifest, o19map_props, o19map_schema
 
+from . import MANIFEST_FIXTURES
+
 
 def _write(directory, file_kind, **overrides):
     """A minimal manifest file of `kind` under `directory`, with the
@@ -93,9 +95,7 @@ class TestEnvelope(unittest.TestCase):
         # the fixtures are the generator's output: every required key is
         # there, and every data key is required (the two lists move together)
         for kind, filename in o19manifest.MANIFEST_FILES.items():
-            fixtures = os.path.join(os.path.dirname(__file__), "fixtures",
-                                    "o19-manifest")
-            with open(os.path.join(fixtures, filename), encoding="utf-8") as fh:
+            with open(os.path.join(MANIFEST_FIXTURES, filename), encoding="utf-8") as fh:
                 keys = {k for k in json.load(fh)
                         if k not in ("format", "kind", "generator")}
             self.assertEqual(keys, set(o19manifest.REQUIRED_KEYS[kind]), kind)
@@ -238,6 +238,11 @@ class TestPreflightManifest(unittest.TestCase):
         # a stale block is the drift --write-standalone exists to cure,
         # and here it would mean the assessment and the import disagree
         data = o19manifest.load("o19-preflight")
+        if not data["APPOINTMENT_STATUS_RULES"]:
+            # The source script's bundled rules reflect the new schema.
+            # Installed legacy rules are checked by the writer test below.
+            with mock.patch.dict(os.environ, {o19manifest.MANIFEST_DIR_ENV: MANIFEST_FIXTURES}):
+                data = o19manifest.load("o19-preflight")
         source = open(o19_preflight.__file__, encoding="utf-8").read()
         b = source.index(o19manifest.MARKER_BEGIN)
         e = source.index(o19manifest.MARKER_END) + len(o19manifest.MARKER_END)

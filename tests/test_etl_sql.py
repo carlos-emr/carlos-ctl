@@ -178,12 +178,12 @@ class TestMergeStatement(unittest.TestCase):
         doc = o19map_schema.TABLES["document"]
         sql = o19etl.copy_statement("document", doc, "src", "dst",
                                     {c: col() for c in doc["cols"]})
-        # bound to the TARGET column, not merely present somewhere in the
-        # select list (observationdate is copied as itself too). Older
-        # CARLOS manifests supply observationdate; newer ones map NULL.
-        received = doc["value_exprs"]["receivedDate"]
-        self.assertIn(received, ("NULL", "s.`observationdate`"))
-        self.assertEqual(selected_expr(sql, "receivedDate"), received)
+        # Earlier manifests supply observationdate. Newer manifests omit
+        # receivedDate so the target retains its NULL default.
+        if "receivedDate" in doc["cols"]:
+            self.assertEqual(selected_expr(sql, "receivedDate"), "s.`observationdate`")
+        else:
+            self.assertNotIn("`receivedDate`", sql)
         tick = o19map_schema.TABLES["tickler"]
         sql = o19etl.copy_statement("tickler", tick, "src", "dst",
                                     {c: col() for c in tick["cols"]})
