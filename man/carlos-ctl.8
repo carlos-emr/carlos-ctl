@@ -921,6 +921,9 @@ not a migration decision),
 .B no-content-digests
 (the transfer's content could not be fully verified, usually because no
 digest document was shipped; row counts still are),
+.B review-consent
+(approve the decisions in the private consent-review.tsv before copying Consent;
+Consent_migration_audit retains their original flags and reasons),
 .B content-migration
 (a preserved copy, a copied row's twin in the live schema, a merge
 table's CARLOS seed rows, its appended rows or its archived backfill

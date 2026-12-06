@@ -1,3 +1,13 @@
+carlos-ctl (1.3.9) resolute; urgency=medium
+
+  * Hold dormant administrative grants for review and require an explicit
+    template before assigning administrative objects to an imported role.
+  * Preserve ambiguous vaccination codes and the original of each renamed row.
+  * Require clinic review of changes to imported consent decisions. Keep their
+    previous flags and reasons in the EMR audit table.
+
+ -- CARLOS EMR Maintainers <michael@maplecreekmedical.ca>  Sun, 06 Dec 2026 12:20:00 -0500
+
 carlos-ctl (1.3.8) resolute; urgency=medium
 
   * Check OSCAR 19 document signatures and dispensing units when those

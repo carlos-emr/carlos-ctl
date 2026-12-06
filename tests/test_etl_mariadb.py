@@ -47,6 +47,45 @@ class TestCopyMariaDB(unittest.TestCase):
         self.entry = {"class": "copy", "cols": ["id", "name"]}
         self.columns = o19etl.introspect_columns(self.plain, self.dst)["sample"]
 
+    def test_rehearsed_consent_can_be_reviewed_and_audited_on_resume(self):
+        from carlos_ctl import o19etl
+        self.plain(f"CREATE TABLE `{self.src}`.Consent (id INT PRIMARY KEY, demographic_no INT, consent_type_id INT)")
+        self.plain(f"INSERT INTO `{self.src}`.Consent VALUES (7,101,2),(8,101,2)")
+        self.plain(f"CREATE TABLE `{self.dst}`.Consent (id INT PRIMARY KEY, demographic_no INT, consent_type_id INT, deleted INT)")
+        self.plain(f"INSERT INTO `{self.dst}`.Consent VALUES (7,101,2,0),(8,101,2,1)")
+        self.plain(f"CREATE TABLE `{self.dst}`.Consent__live (id INT PRIMARY KEY, prior_explicit INT, "
+                   "prior_optout INT, prior_deleted INT, deleted INT, reason VARCHAR(32))")
+        self.plain(f"INSERT INTO `{self.dst}`.Consent__live VALUES (7,1,0,0,0,NULL),(8,NULL,1,0,1,'duplicate_retired')")
+        self.plain(f"CREATE TABLE `{self.dst}`.Consent_migration_audit (consent_id INT, migration VARCHAR(64), "
+                   "reason VARCHAR(32), prior_explicit INT, prior_optout INT, prior_deleted INT, "
+                   "UNIQUE(consent_id,migration,reason))")
+        self.run.accepted = set()
+        with self.assertRaises(SystemExit):
+            o19etl.etl_consent_check(self.run)
+        with open(os.path.join(self.run.state_dir, o19etl.CONSENT_REVIEW), encoding="utf-8") as review:
+            self.assertIn("8\t101\t2\tNULL\t1\t0\t1\tduplicate_retired", review.read())
+        self.assertEqual(self.plain(f"SELECT COUNT(*) FROM `{self.dst}`.Consent_migration_audit"), [["0"]])
+        self.run.accepted.add(o19etl.CONSENT_ACCEPT)
+        for _ in range(2):
+            o19etl.etl_consent_check(self.run)
+        self.assertEqual(self.plain(f"SELECT consent_id,prior_explicit,prior_optout,prior_deleted,reason "
+                                    f"FROM `{self.dst}`.Consent_migration_audit"),
+                         [["8", "NULL", "1", "0", "duplicate_retired"]])
+
+    def test_preserve_clinic_prevention_codes_and_originals_on_retry(self):
+        from carlos_ctl import o19roles
+        self.plain(f"CREATE TABLE `{self.dst}`.preventions (id INT PRIMARY KEY, prevention_type VARCHAR(64))")
+        self.plain(f"INSERT INTO `{self.dst}`.preventions VALUES (1,'Flu'),(2,'Pneumococcus'),(3,'DTaP')")
+        state = SimpleNamespace(query=self.plain, plain=self.plain, dst=self.dst, arch=self.src,
+                                report=lambda text: None, ledger={}, n=lambda sql: int(self.plain(sql)[0][0]),
+                                mark=lambda *args: None, plan=lambda key, build: build())
+        for _ in range(2):
+            o19roles.roles_prevention_types(state)
+        self.assertEqual(self.plain(f"SELECT prevention_type FROM `{self.dst}`.preventions ORDER BY id"),
+                         [["Inf"], ["Pneumococcus"], ["DTaP"]])
+        self.assertEqual(self.plain(f"SELECT * FROM `{self.src}`.prevention_type_original"),
+                         [["1", "Flu", "Inf"]])
+
     def plain(self, sql):
         cp = subprocess.run(self.base + ["--batch", "--skip-column-names"],
                             input=sql, text=True, capture_output=True, check=True,

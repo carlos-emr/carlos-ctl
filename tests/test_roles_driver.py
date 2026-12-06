@@ -350,8 +350,8 @@ class TestCleanRun(RunRolesBase):
                                                                      ARCH))
         self.assertIn(o19roles.provider_facility_statement(DST), w)
         self.assertIn(o19roles.activeyn_update_statement(DST), w)
-        self.assertNotIn("'admin'", o19roles.activeyn_update_statement(DST)
-                         .replace("<> 'admin'", ""))
+        self.assertIn("AND NOT " + o19roles._administrative_assignment(DST),
+                      o19roles.activeyn_update_statement(DST))
         self.assertIn(o19roles.oscar_program_statement(DST), w)
         for sql in o19roles.membership_statements(DST):
             self.assertIn(sql, w)

@@ -88,7 +88,7 @@ ACCEPT_CLASSES = (
     # which is about the dump and the restore -- this one is about what
     # the ETL did afterwards, and an operator who accepted one has not
     # seen the other.
-    "content-migration",
+    "content-migration", o19etl.CONSENT_ACCEPT,
 )
 
 #: the run's own copy of the clinic's content digests: P2 measures the

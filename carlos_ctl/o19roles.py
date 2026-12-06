@@ -425,39 +425,30 @@ def _live_account_predicate(dst_schema: str, alias: str = "ur") -> str:
             "= {1}.provider_no)".format(dst_schema, alias, SYSTEM_PROVIDER))
 
 
+def _administrative_assignment(dst_schema: str) -> str:
+    """Include custom roles carrying administrative grants in the clinic."""
+    return ("(LOWER(ur.role_name) = 'admin' OR EXISTS (SELECT 1 FROM `{0}`.secObjPrivilege g "
+            "WHERE g.roleUserGroup = ur.role_name AND (LOWER(g.objectName) = '_admin' OR "
+            "LEFT(LOWER(g.objectName), 7) = '_admin.') AND TRIM(BOTH '|' FROM LOWER(TRIM(g.privilege))) "
+            "NOT IN ('', 'o', '0')))").format(dst_schema)
+
+
 def activeyn_candidates_sql(dst_schema: str) -> str:
-    """(provider_no, role_name) of every NULL-activeyn role row whose
-    account is live (provider status '1' with a security row) — the rows
-    the import activates — except `admin` assignments."""
     return ("SELECT ur.provider_no, ur.role_name FROM `{0}`.secUserRole ur "
-            "WHERE ur.activeyn IS NULL AND {1} AND LOWER(ur.role_name) <> "
-            "'{2}' ORDER BY ur.provider_no, ur.role_name".format(
-                dst_schema, _live_account_predicate(dst_schema),
-                ADMIN_ROLE))
+            "WHERE ur.activeyn IS NULL AND {1} AND NOT {2} ORDER BY ur.provider_no, ur.role_name".format(
+                dst_schema, _live_account_predicate(dst_schema), _administrative_assignment(dst_schema)))
 
 
 def activeyn_admin_left_sql(dst_schema: str) -> str:
-    """provider_no of live accounts whose NULL-activeyn row is an `admin`
-    assignment — left as it is, listed for the review."""
     return ("SELECT DISTINCT ur.provider_no FROM `{0}`.secUserRole ur "
-            "WHERE ur.activeyn IS NULL AND {1} AND LOWER(ur.role_name) = "
-            "'{2}' ORDER BY ur.provider_no".format(
-                dst_schema, _live_account_predicate(dst_schema),
-                ADMIN_ROLE))
+            "WHERE ur.activeyn IS NULL AND {1} AND {2} ORDER BY ur.provider_no".format(
+                dst_schema, _live_account_predicate(dst_schema), _administrative_assignment(dst_schema)))
 
 
 def activeyn_update_statement(dst_schema: str) -> str:
-    """Activates the legacy NULL `activeyn` assignments of live accounts.
-
-    OSCAR 19 left the column NULL where CARLOS reads NULL as inactive,
-    so untouched rows would silently grant nothing. `admin` is
-    deliberately excluded -- a dormant admin assignment stays dormant
-    and is reported for an explicit decision rather than activated by a
-    migration."""
-    return ("UPDATE `{0}`.secUserRole ur SET ur.activeyn = 1 WHERE "
-            "ur.activeyn IS NULL AND {1} AND LOWER(ur.role_name) <> '{2}'"
-            .format(dst_schema, _live_account_predicate(dst_schema),
-                    ADMIN_ROLE))
+    return ("UPDATE `{0}`.secUserRole ur SET ur.activeyn = 1 WHERE ur.activeyn IS NULL "
+            "AND {1} AND NOT {2}".format(dst_schema, _live_account_predicate(dst_schema),
+                                          _administrative_assignment(dst_schema)))
 
 
 def dangling_role_assignments_sql(dst_schema: str,
@@ -848,6 +839,14 @@ def property_prune_statements(dst_schema: str, prefixes: Sequence[str],
             "DELETE FROM `{0}`.property WHERE name = {1}".format(
                 dst_schema, literal)))
     return out
+
+
+EQUIVALENT_PREVENTION_CODES = {
+    "CHOLERA": "Chol-O", "dTap": "Tdap", "DTaP-HBV-IPV-Hib": "DTaP-HB-IPV-Hib",
+    "Flu": "Inf", "HepA": "HA", "HepAB": "HAHB", "HepB": "HB", "HPV Vaccine": "HPV",
+    "MenC-C": "Men-C-C", "MMRV": "MMR-Var", "Pneumovax": "Pneu-P-23", "Rabies": "Rab",
+    "Typhoid": "Typh-I", "VZ": "Var", "Zostavax": "LZV",
+}
 
 
 def prevention_type_statements(dst_schema: str,
@@ -1746,8 +1745,7 @@ def roles_backfill_custom_grants(run: 'RolesRun', overrides: Dict[str, str],
                         o19map_schema.ROLE_TEMPLATE_MIN_JACCARD, stock)
                     if template is None:
                         skipped[custom] = score
-                    elif (template.lower() == ADMIN_ROLE
-                          and score < ADMIN_TEMPLATE_MIN_JACCARD):
+                    elif template.lower() == ADMIN_ROLE:
                         # administrator sub-grants are not handed out on
                         # a weak resemblance: the operator names it
                         admin_held[custom] = score
@@ -1761,15 +1759,18 @@ def roles_backfill_custom_grants(run: 'RolesRun', overrides: Dict[str, str],
                     "admin_held": admin_held, "pending": pending}
 
         decided = plan("backfill", decide)
+        for custom, (template, score) in list(decided["templates"].items()):
+            if template.lower() == ADMIN_ROLE and custom not in overrides:
+                decided.setdefault("admin_held", {})[custom] = score
+                del decided["templates"][custom]
         for custom in customs:
             if custom in decided.get("admin_held", {}):
                 lines.append("custom role {0!r}: closest stock role is "
-                             "'admin' (similarity {1:.2f} < {2}) — not "
+                             "'admin' (similarity {1:.2f}) — not "
                              "applied automatically; pass --role-template "
                              "'{0}=admin' to grant the administrator "
                              "objects, or grant them by hand"
-                             .format(custom, decided["admin_held"][custom],
-                                     ADMIN_TEMPLATE_MIN_JACCARD))
+                             .format(custom, decided["admin_held"][custom]))
                 continue
             if custom in decided["skipped"]:
                 lines.append("custom role {0!r}: no stock role resembles it "
@@ -2235,7 +2236,8 @@ def roles_prevention_types(run: 'RolesRun') -> None:
     #    prevention_type_statements)
     if not ledger.get("prevention_types"):
         stmts = prevention_type_statements(
-            dst, o19map_schema.PREVENTION_TYPE_MAP)
+            dst, {old: new for old, new in o19map_schema.PREVENTION_TYPE_MAP.items()
+                  if EQUIVALENT_PREVENTION_CODES.get(old) == new})
 
         def plan_prevention():
             out = []
@@ -2247,9 +2249,20 @@ def roles_prevention_types(run: 'RolesRun') -> None:
 
         applied = plan("prevention_types", plan_prevention)
         due = {legacy for legacy, _c, _n in applied}
-        for legacy, _canonical, _count_sql, update_sql in stmts:
-            if legacy in due:
-                query(update_sql)
+        if due:
+            archive = "`{0}`.`prevention_type_original`".format(run.arch)
+            query("CREATE TABLE IF NOT EXISTS " + archive + " (prevention_id INT PRIMARY KEY, "
+                  "original_type VARCHAR(255) NOT NULL, canonical_type VARCHAR(255) NOT NULL) ENGINE=InnoDB")
+            for legacy, canonical, _count_sql, update_sql in stmts:
+                if legacy in due:
+                    query("INSERT INTO {0} (prevention_id, original_type, canonical_type) "
+                          "SELECT p.id, p.prevention_type, '{1}' FROM `{2}`.preventions p "
+                          "WHERE BINARY p.prevention_type = '{3}' AND NOT EXISTS "
+                          "(SELECT 1 FROM {0} a WHERE a.prevention_id = p.id)".format(
+                              archive, _sql_str(canonical), dst, _sql_str(legacy)))
+                    query(update_sql + " AND id IN (SELECT prevention_id FROM {0} WHERE "
+                          "BINARY original_type = '{1}' AND BINARY canonical_type = '{2}')".format(
+                              archive, _sql_str(legacy), _sql_str(canonical)))
         unknown = plain(unknown_prevention_types_sql(
             dst, o19map_schema.KNOWN_PREVENTION_TYPES))
         report("roles: prevention types normalised: {0}{1}".format(

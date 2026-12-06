@@ -424,11 +424,14 @@ class TestStatementShapes(unittest.TestCase):
                       o19roles.activeyn_candidates_sql("carlos"))
         # admin assignments are never activated automatically: CARLOS
         # treats a NULL admin row as inactive on purpose
-        self.assertIn("LOWER(ur.role_name) <> 'admin'", sql)
-        self.assertIn("LOWER(ur.role_name) <> 'admin'",
+        self.assertIn("NOT (LOWER(ur.role_name) = 'admin'", sql)
+        self.assertIn("NOT (LOWER(ur.role_name) = 'admin'",
                       o19roles.activeyn_candidates_sql("carlos"))
         self.assertIn("LOWER(ur.role_name) = 'admin'",
                       o19roles.activeyn_admin_left_sql("carlos"))
+        for lookup in (sql, o19roles.activeyn_candidates_sql("carlos"), o19roles.activeyn_admin_left_sql("carlos")):
+            self.assertIn("g.roleUserGroup = ur.role_name", lookup)
+            self.assertIn("LEFT(LOWER(g.objectName), 7) = '_admin.'", lookup)
         dangling = o19roles.dangling_role_assignments_sql(
             "carlos", ["HRMAdmin", "Site Manager"])
         self.assertIn("ur.role_name IN ('HRMAdmin', 'Site Manager')",

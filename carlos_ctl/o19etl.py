@@ -3699,6 +3699,7 @@ class EtlRun(object):
         self.dst = ctx["target_db"]
         self.arch = ctx["archive_schema"]
         self.state_dir = ctx["state_dir"]
+        self.accepted = ctx["accepted"]
         self.report = ctx["report"]
         self.progress = progress
         self.src_info = src_info
@@ -4228,6 +4229,27 @@ def etl_copy_table(run: 'EtlRun', table: str, entry: dict, tstate: dict,
     counts["copy"] += 1
 
 
+CONSENT_ACCEPT = "review-consent"
+CONSENT_REVIEW = "consent-review.tsv"
+
+
+def review_consent_changes(run: 'EtlRun') -> None:
+    """Give the clinic its private, patient-level review before applying changed decisions."""
+    from .o19import import write_private
+    from .util import die
+    rows = run.plain(
+        "SELECT s.id, s.demographic_no, s.consent_type_id, r.prior_explicit, r.prior_optout, "
+        "r.prior_deleted, r.deleted, r.reason FROM `{0}`.`Consent` s "
+        "JOIN `{1}`.`{2}` r ON r.id = s.id WHERE r.reason IS NOT NULL ORDER BY s.id"
+        .format(run.src, run.arch, consent_live_table()))
+    header = "consent_id\tpatient_id\tsource_consent_type_id\tprior_explicit\tprior_optout\tprior_deleted\tstored_deleted\treason"
+    detail = [header] + ["\t".join(str(value) if value is not None else "NULL" for value in row) for row in rows]
+    write_private(os.path.join(run.state_dir, CONSENT_REVIEW), "\n".join(detail) + "\n")
+    if CONSENT_ACCEPT not in run.accepted:
+        die("Consent decisions require clinic privacy review. Inspect {0} in the private import state directory "
+            "and resume with --accept {1} after the responsible reviewer approves.".format(CONSENT_REVIEW, CONSENT_ACCEPT))
+
+
 def etl_consent_live(run: 'EtlRun', entry: dict, tstate: dict,
                      dcols: Dict[str, dict]) -> None:
     """Decide which Consent rows arrive live, before the copy reads the
@@ -4289,6 +4311,8 @@ def etl_consent_live(run: 'EtlRun', entry: dict, tstate: dict,
     # `explicit` filled as implied, which no line above counts. A row
     # that only stays deleted has no reason and is not a change.
     if counted.get("changed"):
+        review_consent_changes(run)
+        run.consent_lines.append("Consent: clinic review accepted; patient-level decisions are in " + CONSENT_REVIEW)
         run.consent_lines.append(
             "{0}: what each changed row held before, and why it was "
             "changed, is kept in {1}.{2} (prior_explicit, prior_optout, "
@@ -4310,6 +4334,25 @@ def etl_consent_check(run: 'EtlRun') -> None:
             "the import, not in the clinic's data -- restore the "
             "pre-import snapshot and report it."
             .format(CONSENT_TABLE, n))
+
+    audit = "`{0}`.`Consent_migration_audit`".format(run.dst)
+    helper = "`{0}`.`{1}`".format(run.arch, consent_live_table())
+    # A resume may have completed the Consent table using a previous importer.
+    changed = int(run.query("SELECT COUNT(*) FROM " + helper + " WHERE `reason` IS NOT NULL")[0][0])
+    if changed:
+        review_consent_changes(run)
+        run.query("INSERT INTO {0} (consent_id, migration, reason, prior_explicit, prior_optout, prior_deleted) "
+                  "SELECT r.id, 'o19-import', r.reason, r.prior_explicit, r.prior_optout, r.prior_deleted "
+                  "FROM {1} r JOIN `{2}`.`Consent` c ON c.id = r.id WHERE r.reason IS NOT NULL "
+                  "AND NOT EXISTS (SELECT 1 FROM {0} a WHERE a.consent_id = r.id "
+                  "AND a.migration = 'o19-import' AND a.reason = r.reason)".format(audit, helper, run.dst))
+        missing = int(run.query("SELECT COUNT(*) FROM {1} r WHERE r.reason IS NOT NULL AND NOT EXISTS "
+                                "(SELECT 1 FROM {0} a WHERE a.consent_id = r.id AND a.migration = 'o19-import' "
+                                "AND a.reason = r.reason AND a.prior_explicit <=> r.prior_explicit "
+                                "AND a.prior_optout <=> r.prior_optout AND a.prior_deleted <=> r.prior_deleted)"
+                                .format(audit, helper))[0][0])
+        if missing:
+            die("Consent: the EMR audit does not match the reviewed source for {0} row(s).".format(missing))
 
 
 def etl_post_copy(run: 'EtlRun', table: str, entry: dict, base_entry: dict,

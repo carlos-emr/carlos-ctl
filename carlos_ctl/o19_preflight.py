@@ -3543,13 +3543,20 @@ def check_prevention_types(c):
         n = count_live("preventions",
                        "BINARY prevention_type IN ({0})".format(legacy))
         if n:
+            per_code = []
+            for code in LEGACY_PREVENTION_TYPES:
+                count = count_live("preventions",
+                                   "BINARY prevention_type = '{0}'".format(_sql_literal(code)))
+                if count:
+                    per_code.append("{0} ({1})".format(code, count))
             findings.append(finding(
                 "prevention-legacy-types", ADVISORY,
                 "{0} prevention(s) use legacy type codes".format(n),
                 "CARLOS renders Health Canada codes (Flu -> Inf, VZ -> Var, "
                 "...); the import normalises the codes it knows (exact, "
                 "case-sensitive match) and reports every other code it "
-                "cannot render, which stays as it is for review."))
+                "cannot render, which stays as it is for review. Counts by code: "
+                + ", ".join(per_code)))
 
 
 #: an absent value in check_appointment_statuses' rows (HEX never
