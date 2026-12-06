@@ -1096,6 +1096,11 @@ the root\-only
 .I merge-differences.txt
 (for each merge table, the keys of the clinic rows that differ from the
 row live on the same key, for the clinic to review),
+the private
+.I consent-review.tsv
+(patient-level decisions awaiting clinic approval) and any partial
+.I consent-review.tsv.tmp
+left by an interrupted write, both archived at cleanup,
 .I roles-details.txt
 and
 .IR privilege-diff.txt ,
