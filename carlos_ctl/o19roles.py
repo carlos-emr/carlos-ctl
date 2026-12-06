@@ -41,6 +41,7 @@ files written with `o19import.write_private`.
 """
 
 import os
+from collections import Counter
 import re
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -434,21 +435,22 @@ def _administrative_assignment(dst_schema: str) -> str:
 
 
 def activeyn_candidates_sql(dst_schema: str) -> str:
-    return ("SELECT ur.provider_no, ur.role_name FROM `{0}`.secUserRole ur "
-            "WHERE ur.activeyn IS NULL AND {1} AND NOT {2} ORDER BY ur.provider_no, ur.role_name".format(
+    return ("SELECT ur.provider_no, ur.role_name, ur.id FROM `{0}`.secUserRole ur "
+            "WHERE ur.activeyn IS NULL AND {1} AND NOT {2} ORDER BY ur.provider_no, ur.role_name, ur.id".format(
                 dst_schema, _live_account_predicate(dst_schema), _administrative_assignment(dst_schema)))
 
 
 def activeyn_admin_left_sql(dst_schema: str) -> str:
-    return ("SELECT DISTINCT ur.provider_no FROM `{0}`.secUserRole ur "
-            "WHERE ur.activeyn IS NULL AND {1} AND {2} ORDER BY ur.provider_no".format(
+    return ("SELECT ur.provider_no, ur.role_name FROM `{0}`.secUserRole ur "
+            "WHERE ur.activeyn IS NULL AND {1} AND {2} ORDER BY ur.provider_no, ur.role_name, ur.id".format(
                 dst_schema, _live_account_predicate(dst_schema), _administrative_assignment(dst_schema)))
 
 
-def activeyn_update_statement(dst_schema: str) -> str:
+def activeyn_update_statement(dst_schema: str, ids: Sequence[int]) -> str:
     return ("UPDATE `{0}`.secUserRole ur SET ur.activeyn = 1 WHERE ur.activeyn IS NULL "
-            "AND {1} AND NOT {2}".format(dst_schema, _live_account_predicate(dst_schema),
-                                          _administrative_assignment(dst_schema)))
+            "AND {1} AND NOT {2} AND ur.id IN ({3})".format(
+                dst_schema, _live_account_predicate(dst_schema), _administrative_assignment(dst_schema),
+                ", ".join(str(int(i)) for i in ids)))
 
 
 def dangling_role_assignments_sql(dst_schema: str,
@@ -1532,51 +1534,56 @@ def roles_facility_links(run: 'RolesRun') -> None:
 def roles_normalise_activeyn(run: 'RolesRun') -> None:
     """Activate secUserRole rows of live accounts, and report every one.
 
-    Admin assignments are the deliberate exception: CARLOS treats a NULL
-    admin row as inactive on purpose. The lists are decided and written
-    to the private file BEFORE the UPDATE, so a crash in between cannot
-    lose the record of what changed."""
-    query = run.query
-    plain = run.plain
-    dst = run.dst
-    report = run.report
-    ledger = run.ledger
-    n = run.n
-    mark = run.mark
-    plan = run.plan
-    append_private = run.append_private
-    # 3. activeyn normalisation (user decision: activate rows of live
-    #    accounts, report every one) — except admin assignments, which
-    #    CARLOS deliberately treats as inactive when NULL. The lists are
-    #    decided and written to the private file BEFORE the UPDATE.
+    Persist candidate row IDs before the guarded update. Record assignments
+    from the stored flags afterwards so a newly administrative role is held
+    and counted correctly, including when an interrupted run resumes."""
+    dst, ledger = run.dst, run.ledger
     if not ledger.get("activeyn"):
-        decided = plan("activeyn", lambda: {
-            "activated": [[r[0], r[1]] for r in
-                          plain(activeyn_candidates_sql(dst))],
-            "admin_left": [r[0] for r in plain(activeyn_admin_left_sql(dst))],
-        })
-        candidates = decided["activated"]
-        admin_left = decided["admin_left"]
-        if (candidates or admin_left) and not ledger.get("activeyn_listed"):
-            lines = []
+        def target_ids():
+            if "activeyn_plan" not in ledger:
+                return [int(row[2]) for row in run.plain(activeyn_candidates_sql(dst))]
+            # Older ledgers saved provider/role pairs before the UPDATE. Recover
+            # their multiplicities, including rows already activated before a crash.
+            pending = Counter(tuple(pair) for pair in ledger["activeyn_plan"]["activated"])
+            rows = run.plain(f"SELECT provider_no, role_name, id FROM `{dst}`.secUserRole "
+                             "WHERE activeyn IS NULL OR activeyn = 1 ORDER BY activeyn IS NOT NULL, id")
+            ids = []
+            for provider, role, row_id in rows:
+                if pending[provider, role] > 0:
+                    ids.append(int(row_id))
+                    pending[provider, role] -= 1
+            return ids
+
+        targets = run.plan("activeyn_ids", target_ids)
+
+        def apply_and_read():
+            active = []
+            for offset in range(0, len(targets), 500):
+                ids = targets[offset:offset + 500]
+                run.query(activeyn_update_statement(dst, ids))
+                id_list = ", ".join(str(int(i)) for i in ids)
+                active.extend(run.plain(f"SELECT provider_no, role_name FROM `{dst}`.secUserRole "
+                                        f"WHERE activeyn = 1 AND id IN ({id_list}) ORDER BY id"))
+            return {"activated": sorted(active), "admin_left": run.plain(activeyn_admin_left_sql(dst)),
+                    "remaining": run.n(activeyn_null_remaining_sql(dst))}
+
+        result = run.plan("activeyn_result", apply_and_read)
+        candidates, admin_left, remaining = result["activated"], result["admin_left"], result["remaining"]
+        if (candidates or admin_left or ledger.get("activeyn_listed")) and not ledger.get("activeyn_result_listed"):
+            lines = ["Verified secUserRole assignments after normalisation:"]
             if candidates:
-                lines.append("secUserRole.activeyn set to 1 for active "
-                             "accounts (provider=role): " + ", ".join(
-                                 "{0}={1}".format(p, r)
-                                 for p, r in candidates))
+                lines.append("secUserRole.activeyn set to 1 for active accounts (provider=role): "
+                             + ", ".join("{0}={1}".format(*row) for row in candidates))
             if admin_left:
-                lines.append("admin assignments with activeyn NULL left "
-                             "inactive (activate in Administration if "
-                             "intended): " + ", ".join(admin_left))
-            append_private(lines)
-            mark("activeyn_listed")
-        if candidates:
-            query(activeyn_update_statement(dst))
-        remaining = n(activeyn_null_remaining_sql(dst))
+                lines.append("admin assignments with activeyn NULL left inactive "
+                             "(provider=role, activate in Administration if intended): "
+                             + ", ".join("{0}={1}".format(*row) for row in admin_left))
+            run.append_private(lines)
+            run.mark("activeyn_result_listed")
         by_role: Dict[str, int] = {}
         for _p, role in candidates:
             by_role[role] = by_role.get(role, 0) + 1
-        report("roles: secUserRole.activeyn was NULL for {0} assignment(s) "
+        run.report("roles: secUserRole.activeyn was NULL for {0} assignment(s) "
                "of active accounts — set to 1 (CARLOS counts only "
                "activeyn = 1){1}; {2} NULL admin assignment(s) of active "
                "accounts left inactive (CARLOS treats a NULL admin row as "
@@ -1587,7 +1594,7 @@ def roles_normalise_activeyn(run: 'RolesRun') -> None:
                                      sorted(by_role.items())))
                    if by_role else "",
                    len(admin_left), remaining))
-        mark("activeyn", {"activated_assignments": len(candidates),
+        run.mark("activeyn", {"activated_assignments": len(candidates),
                           "admin_left_inactive": len(admin_left),
                           "null_rows_left": remaining})
 
@@ -1767,9 +1774,9 @@ def roles_backfill_custom_grants(run: 'RolesRun', overrides: Dict[str, str],
             if custom in decided.get("admin_held", {}):
                 lines.append("custom role {0!r}: closest stock role is "
                              "'admin' (similarity {1:.2f}) — not "
-                             "applied automatically; pass --role-template "
-                             "'{0}=admin' to grant the administrator "
-                             "objects, or grant them by hand"
+                             "applied automatically. For this import, review and grant "
+                             "the required objects in Administration. On a new import, "
+                             "pass --role-template '{0}=admin' before backfill is planned"
                              .format(custom, decided["admin_held"][custom]))
                 continue
             if custom in decided["skipped"]:

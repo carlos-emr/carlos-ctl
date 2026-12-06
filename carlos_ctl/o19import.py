@@ -36,6 +36,7 @@ report, spot checks, UI smoke — before clinical use.
 """
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -187,11 +188,18 @@ def durable_json(path: str, payload) -> None:
     against a loss of power: without the fsyncs the rename can land
     before the data, leaving a ledger of zeroes describing writes that
     did happen."""
+    with durable_private_file(path) as fh:
+        json.dump(payload, fh, indent=1, sort_keys=True)
+
+
+@contextmanager
+def durable_private_file(path: str):
+    """Replace a private file only after its complete contents reach disk."""
     tmp = path + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     os.fchmod(fd, 0o600)  # a stale .tmp keeps its old mode otherwise
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=1, sort_keys=True)
+        yield fh
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, path)
@@ -3531,7 +3539,7 @@ RUN_FILES = ("report.txt", "import-report.txt", "import-report.json", o19debug.F
              "verify-details.txt", "verify-documents-details.txt", PRISTINE_DETAILS,
              "documents-details.txt", o19docs.DOCUMENT_PREFLIGHT_DETAILS, "billing-files-details.txt",
              CONTENT_DETAILS, VERIFY_PROBLEMS, "preflight.txt",
-             o19etl.MERGE_DIFFERENCES_FILE,
+             o19etl.MERGE_DIFFERENCES_FILE, o19etl.CONSENT_REVIEW, o19etl.CONSENT_REVIEW + ".tmp",
              "preflight.json", "etl-progress.json",
              "content-transfer.json", "o19-digests.json",
              "source-set.json", "staging-diagnostics.txt",
@@ -4153,9 +4161,13 @@ def merged_acknowledgements(cli_accept, state: Dict,
     consequential as `no-pre-backup` (which skips the rollback snapshot)
     or `charset-repair` (given for a different dump) apply to a run
     nobody acknowledged. Pure, for the state tests."""
-    if not resume:
-        return sorted(set(cli_accept or ()))
-    return sorted(set(cli_accept or ()) | set(state.get("accepted", [])))
+    accepted = set(cli_accept or ())
+    if resume:
+        accepted.update(state.get("accepted", []))
+    # Patient-level consent approval belongs to the exact review in the ETL
+    # ledger. Even a legacy run's general flag cannot attest to that file.
+    accepted.discard(o19etl.CONSENT_ACCEPT)
+    return sorted(accepted)
 
 
 def assessment_refusal(state: Dict, state_dir: str) -> Optional[str]:
@@ -4510,6 +4522,7 @@ def _make_ctx(args, import_mode: bool,
         "province": province,
         "tool_version": package_version(),
         "accepted": accepted,
+        "review_consent_now": o19etl.CONSENT_ACCEPT in (args.accept or ()),
         "dev_target": dev_target,
         "dump": inputs["dump"],
         "documents": inputs["documents"],

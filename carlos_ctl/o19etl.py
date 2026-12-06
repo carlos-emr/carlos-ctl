@@ -29,6 +29,7 @@ absent from the manifest are archived whole (unknown-as-archive), and
 columns the manifest does not map on known tables are shadow-captured.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -3699,7 +3700,7 @@ class EtlRun(object):
         self.dst = ctx["target_db"]
         self.arch = ctx["archive_schema"]
         self.state_dir = ctx["state_dir"]
-        self.accepted = ctx["accepted"]
+        self.review_consent_now = ctx.get("review_consent_now", False)
         self.report = ctx["report"]
         self.progress = progress
         self.src_info = src_info
@@ -4235,19 +4236,35 @@ CONSENT_REVIEW = "consent-review.tsv"
 
 def review_consent_changes(run: 'EtlRun') -> None:
     """Give the clinic its private, patient-level review before applying changed decisions."""
-    from .o19import import write_private
+    from .o19import import durable_private_file, sha256_file
     from .util import die
+    columns = run.src_info[CONSENT_TABLE]
+    patient = consent_source_col(columns, "demographic_no") or "NULL"
+    consent_type = consent_source_col(columns, "consent_type_id") or "NULL"
     rows = run.plain(
-        "SELECT s.id, s.demographic_no, s.consent_type_id, r.prior_explicit, r.prior_optout, "
-        "r.prior_deleted, r.deleted, r.reason FROM `{0}`.`Consent` s "
-        "JOIN `{1}`.`{2}` r ON r.id = s.id WHERE r.reason IS NOT NULL ORDER BY s.id"
-        .format(run.src, run.arch, consent_live_table()))
+        f"SELECT s.id, {patient}, {consent_type}, r.prior_explicit, r.prior_optout, "
+        f"r.prior_deleted, r.deleted, r.reason FROM `{run.src}`.`Consent` s "
+        f"JOIN `{run.arch}`.`{consent_live_table()}` r ON r.id = s.id WHERE r.reason IS NOT NULL ORDER BY s.id")
     header = "consent_id\tpatient_id\tsource_consent_type_id\tprior_explicit\tprior_optout\tprior_deleted\tstored_deleted\treason"
     detail = [header] + ["\t".join(str(value) if value is not None else "NULL" for value in row) for row in rows]
-    write_private(os.path.join(run.state_dir, CONSENT_REVIEW), "\n".join(detail) + "\n")
-    if CONSENT_ACCEPT not in run.accepted:
-        die("Consent decisions require clinic privacy review. Inspect {0} in the private import state directory "
-            "and resume with --accept {1} after the responsible reviewer approves.".format(CONSENT_REVIEW, CONSENT_ACCEPT))
+    content = "\n".join(detail) + "\n"
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    path = os.path.join(run.state_dir, CONSENT_REVIEW)
+    review = run.progress.get("consent_review", {})
+    presented = review.get("sha256") == digest and os.path.isfile(path) and sha256_file(path) == digest
+    if not presented:
+        with durable_private_file(path) as stream:
+            stream.write(content)
+        run.progress["consent_review"] = {"sha256": digest, "approved": False}
+        save_progress(run.state_dir, run.progress)
+    elif review.get("approved"):
+        return
+    elif run.review_consent_now:
+        review["approved"] = True
+        save_progress(run.state_dir, run.progress)
+        return
+    die("Consent decisions require clinic privacy review. Inspect {0} in the private import state directory "
+        "and resume with --accept {1} after the responsible reviewer approves.".format(CONSENT_REVIEW, CONSENT_ACCEPT))
 
 
 def etl_consent_live(run: 'EtlRun', entry: dict, tstate: dict,

@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
-from carlos_ctl import o19debug, o19etl, o19import
+from carlos_ctl import o19debug, o19etl, o19import, o19roles
 
 
 @unittest.skipUnless(os.environ.get("CARLOS_TEST_MARIADB_SOCKET")
@@ -52,25 +52,61 @@ class TestCopyMariaDB(unittest.TestCase):
         self.plain(f"CREATE TABLE `{self.src}`.Consent (id INT PRIMARY KEY, demographic_no INT, consent_type_id INT)")
         self.plain(f"INSERT INTO `{self.src}`.Consent VALUES (7,101,2),(8,101,2)")
         self.plain(f"CREATE TABLE `{self.dst}`.Consent (id INT PRIMARY KEY, demographic_no INT, consent_type_id INT, deleted INT)")
-        self.plain(f"INSERT INTO `{self.dst}`.Consent VALUES (7,101,2,0),(8,101,2,1)")
+        self.plain(f"INSERT INTO `{self.dst}`.Consent VALUES (7,101,77,0),(8,101,77,1)")
         self.plain(f"CREATE TABLE `{self.dst}`.Consent__live (id INT PRIMARY KEY, prior_explicit INT, "
                    "prior_optout INT, prior_deleted INT, deleted INT, reason VARCHAR(32))")
         self.plain(f"INSERT INTO `{self.dst}`.Consent__live VALUES (7,1,0,0,0,NULL),(8,NULL,1,0,1,'duplicate_retired')")
         self.plain(f"CREATE TABLE `{self.dst}`.Consent_migration_audit (consent_id INT, migration VARCHAR(64), "
                    "reason VARCHAR(32), prior_explicit INT, prior_optout INT, prior_deleted INT, "
                    "UNIQUE(consent_id,migration,reason))")
-        self.run.accepted = set()
+        self.run.src_info = o19etl.introspect_columns(self.plain, self.src)
+        self.run.review_consent_now = True  # An initial flag cannot approve a new review.
         with self.assertRaises(SystemExit):
             o19etl.etl_consent_check(self.run)
         with open(os.path.join(self.run.state_dir, o19etl.CONSENT_REVIEW), encoding="utf-8") as review:
             self.assertIn("8\t101\t2\tNULL\t1\t0\t1\tduplicate_retired", review.read())
         self.assertEqual(self.plain(f"SELECT COUNT(*) FROM `{self.dst}`.Consent_migration_audit"), [["0"]])
-        self.run.accepted.add(o19etl.CONSENT_ACCEPT)
+        self.run.review_consent_now = False
+        with self.assertRaises(SystemExit):
+            o19etl.etl_consent_check(self.run)
+        self.run.review_consent_now = True
+        o19etl.etl_consent_check(self.run)
+        self.run.review_consent_now = False
         for _ in range(2):
             o19etl.etl_consent_check(self.run)
         self.assertEqual(self.plain(f"SELECT consent_id,prior_explicit,prior_optout,prior_deleted,reason "
                                     f"FROM `{self.dst}`.Consent_migration_audit"),
                          [["8", "NULL", "1", "0", "duplicate_retired"]])
+
+        # A changed or missing presentation invalidates even a prior approval.
+        self.plain(f"ALTER TABLE `{self.src}`.Consent DROP COLUMN demographic_no, DROP COLUMN consent_type_id")
+        self.run.src_info = o19etl.introspect_columns(self.plain, self.src)
+        self.run.review_consent_now = True
+        with self.assertRaises(SystemExit):
+            o19etl.review_consent_changes(self.run)
+        path = os.path.join(self.run.state_dir, o19etl.CONSENT_REVIEW)
+        with open(path, encoding="utf-8") as review:
+            self.assertIn("8\tNULL\tNULL\tNULL\t1\t0\t1\tduplicate_retired", review.read())
+        os.unlink(path)
+        with self.assertRaises(SystemExit):
+            o19etl.review_consent_changes(self.run)
+        o19etl.review_consent_changes(self.run)
+
+    def test_role_granted_admin_after_planning_stays_held_with_its_assignment(self):
+        ds = f"`{self.dst}`."
+        self.plain(f"CREATE TABLE {ds}provider (provider_no VARCHAR(6), status VARCHAR(1))")
+        self.plain(f"CREATE TABLE {ds}security (provider_no VARCHAR(6))")
+        self.plain(f"CREATE TABLE {ds}secObjPrivilege (roleUserGroup VARCHAR(60), objectName VARCHAR(60), privilege VARCHAR(8))")
+        self.plain(f"CREATE TABLE {ds}secUserRole (id INT PRIMARY KEY, provider_no VARCHAR(6), role_name VARCHAR(60), activeyn INT)")
+        self.plain(f"INSERT INTO {ds}provider VALUES ('1','1')")
+        self.plain(f"INSERT INTO {ds}security VALUES ('1')")
+        self.plain(f"INSERT INTO {ds}secUserRole VALUES (1,'1','admin',NULL),(2,'1','clinic',NULL),(3,'1','nurse',NULL)")
+        candidates = self.plain(o19roles.activeyn_candidates_sql(self.dst))
+        self.assertEqual(candidates, [["1", "clinic", "2"], ["1", "nurse", "3"]])
+        self.plain(f"INSERT INTO {ds}secObjPrivilege VALUES ('clinic','_admin.users','|r|')")
+        self.plain(o19roles.activeyn_update_statement(self.dst, [int(row[2]) for row in candidates]))
+        self.assertEqual(self.plain(o19roles.activeyn_admin_left_sql(self.dst)), [["1", "admin"], ["1", "clinic"]])
+        self.assertEqual(self.plain(f"SELECT role_name FROM {ds}secUserRole WHERE activeyn = 1"), [["nurse"]])
 
     def test_preserve_clinic_prevention_codes_and_originals_on_retry(self):
         from carlos_ctl import o19roles

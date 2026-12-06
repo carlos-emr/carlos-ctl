@@ -411,7 +411,7 @@ class TestStatementShapes(unittest.TestCase):
         self.assertIn("NOT EXISTS", sql)
 
     def test_activeyn_update_is_scoped_to_live_accounts(self):
-        sql = o19roles.activeyn_update_statement("carlos")
+        sql = o19roles.activeyn_update_statement("carlos", [31])
         self.assertIn("SET ur.activeyn = 1", sql)
         self.assertIn("ur.activeyn IS NULL", sql)
         self.assertIn("p.status = '1'", sql)
@@ -468,7 +468,7 @@ class TestStatementShapes(unittest.TestCase):
                   + [o19roles.carlos_role_append_statement("c", "a"),
                      o19roles.provider_facility_statement("c"),
                      o19roles.oscar_program_statement("c"),
-                     o19roles.activeyn_update_statement("c"),
+                     o19roles.activeyn_update_statement("c", [31]),
                      o19roles.backfill_statement("c", "a", "x", "nurse",
                                                  ["_fax"]),
                      o19roles.rtl_disable_statement("c", "7")]
