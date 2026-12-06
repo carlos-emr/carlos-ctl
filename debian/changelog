@@ -5,6 +5,8 @@ carlos-ctl (1.3.9) resolute; urgency=medium
   * Preserve ambiguous vaccination codes and the original of each renamed row.
   * Require clinic review of changes to imported consent decisions. Keep their
     previous flags and reasons in the EMR audit table.
+  * Report byte-different clinic merge keys when a seed row wins. Retain
+    completed capacity measurements when a later preflight scan fails.
 
  -- CARLOS EMR Maintainers <michael@maplecreekmedical.ca>  Sun, 06 Dec 2026 12:20:00 -0500
 

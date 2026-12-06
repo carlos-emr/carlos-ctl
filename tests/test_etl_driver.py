@@ -631,7 +631,7 @@ class TestTheCopyPath(EtlDriverBase):
         resumed.merged.add("HL7Map")       # the first run's insert landed
         self.run_etl(db=resumed)
         self.assertEqual(
-            [w for w in resumed.log if "__preseed" in w], [])
+            [w for w in resumed.writes if "__preseed" in w], [])
 
     def test_a_replace_seed_table_is_emptied_before_the_copy(self):
         # `log` carries the deploy's own audit rows and the copy is

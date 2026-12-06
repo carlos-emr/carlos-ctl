@@ -1797,6 +1797,8 @@ def preflight_width_problems(ctx, staged_names, findings, verified, overflows=No
     repaired = next((f["data"] for f in findings if f["id"] == "charset-mojibake"), {})
     deferred = set()
     problems = []
+    if overflows is None:
+        overflows = []
     for table, manifest in sorted(mapped.items()):
         actual = table if table in src else staged_names[table.lower()]
         if actual not in src or table not in dst:
@@ -1812,13 +1814,10 @@ def preflight_width_problems(ctx, staged_names, findings, verified, overflows=No
             if repaired.get(table + "." + col):
                 targets.update(o19etl.repair_targets(table, col, entry))
         try:
-            measured = o19etl.width_problems(ctx["query_etl"], actual, entry, STAGING_SCHEMA,
-                                             dst[table], src[actual], targets, verified=verified,
-                                             deferred=deferred, diagnostics=ctx.get("diagnostics"), phase="P2",
-                                             target_schema=ctx["target_db"], target_table=table)
-            problems.extend(measured)
-            if overflows is not None:
-                overflows.extend(measured)
+            o19etl.width_problems(ctx["query_etl"], actual, entry, STAGING_SCHEMA,
+                                  dst[table], src[actual], targets, verified=verified,
+                                  deferred=deferred, diagnostics=ctx.get("diagnostics"), phase="P2",
+                                  target_schema=ctx["target_db"], target_table=table, completed=overflows)
         except o19etl.QueryError as exc:
             problems.append(str(exc))
     if deferred:
@@ -1827,7 +1826,7 @@ def preflight_width_problems(ctx, staged_names, findings, verified, overflows=No
             "some identifier widths depend on the IDs assigned during the import",
             "The importer checks these values after building the ID map and before writing the dependent rows.",
             data=sorted(deferred)))
-    return problems
+    return [*overflows, *problems]
 
 
 def run_p2(ctx) -> Dict:
@@ -1925,7 +1924,7 @@ def run_p2(ctx) -> Dict:
     try:
         widths = preflight_width_problems(ctx, staged_names, report["findings"], verified, overflows)
     except (RuntimeError, ValueError) as exc:
-        widths = ["Could not read column metadata: " + o19etl._query_reason(exc)]
+        widths = [*overflows, "Could not read column metadata: " + o19etl._query_reason(exc)]
     if widths:
         title = ("staged values exceed target column capacity" if overflows
                  else "target column capacity could not be verified")
@@ -1955,7 +1954,7 @@ def run_p2(ctx) -> Dict:
     if overflows:
         # Also reach operators who redirect stdout or only see the last
         # message. These lines contain counts and lengths, never row values.
-        warn("Import blocked by target column capacity:\n  " + "\n  ".join(overflows) +
+        warn("Import blocked by target column capacity:\n  " + "\n  ".join(widths) +
              "\nUse a CARLOS package with sufficient target capacity, then rerun preflight "
              "with the original export. See " + os.path.join(ctx["state_dir"], "preflight.txt"))
     if ctx.get("dry_run"):
