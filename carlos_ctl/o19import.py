@@ -1782,7 +1782,7 @@ def run_p1(ctx) -> None:
 # P2 — preflight (import mode)
 # --------------------------------------------------------------------------
 
-def preflight_width_problems(ctx, staged_names, findings, verified):
+def preflight_width_problems(ctx, staged_names, findings, verified, overflows=None):
     """Assess the same effective columns and repair expressions as the copy,
     using the restored table names before P4 normalizes their case."""
     mapped = {table: entry for table, entry in o19map_schema.TABLES.items()
@@ -1812,10 +1812,13 @@ def preflight_width_problems(ctx, staged_names, findings, verified):
             if repaired.get(table + "." + col):
                 targets.update(o19etl.repair_targets(table, col, entry))
         try:
-            problems.extend(o19etl.width_problems(ctx["query_etl"], actual, entry, STAGING_SCHEMA,
-                                                  dst[table], src[actual], targets, verified=verified,
-                                                  deferred=deferred, diagnostics=ctx.get("diagnostics"), phase="P2",
-                                                  target_schema=ctx["target_db"], target_table=table))
+            measured = o19etl.width_problems(ctx["query_etl"], actual, entry, STAGING_SCHEMA,
+                                             dst[table], src[actual], targets, verified=verified,
+                                             deferred=deferred, diagnostics=ctx.get("diagnostics"), phase="P2",
+                                             target_schema=ctx["target_db"], target_table=table)
+            problems.extend(measured)
+            if overflows is not None:
+                overflows.extend(measured)
         except o19etl.QueryError as exc:
             problems.append(str(exc))
     if deferred:
@@ -1918,14 +1921,17 @@ def run_p2(ctx) -> Dict:
             "Install the compatible fixed carlos-emr/carlos-ctl pair. "
             "Unmodified older package files can carry this incompatible mapping."))
     verified = None if ctx.get("dry_run") else set()
+    overflows = []
     try:
-        widths = preflight_width_problems(ctx, staged_names, report["findings"], verified)
+        widths = preflight_width_problems(ctx, staged_names, report["findings"], verified, overflows)
     except (RuntimeError, ValueError) as exc:
         widths = ["Could not read column metadata: " + o19etl._query_reason(exc)]
     if widths:
+        title = ("staged values exceed target column capacity" if overflows
+                 else "target column capacity could not be verified")
         report["findings"].append(o19_preflight.finding(
             "target-column-width", o19_preflight.BLOCKER,
-            "target column capacity could not be verified", "\n".join(widths)))
+            title, "\n".join(widths)))
     elif verified:
         ctx["verified_width_sql"] = verified
     verdict, code, acknowledged, outstanding = o19_preflight.preflight_verdict(
@@ -1946,6 +1952,12 @@ def run_p2(ctx) -> Dict:
                   "verdict: {0}; acknowledged: {1}".format(
                       report["verdict"],
                       ", ".join(report["acknowledged"]) or "none"))
+    if overflows:
+        # Also reach operators who redirect stdout or only see the last
+        # message. These lines contain counts and lengths, never row values.
+        warn("Import blocked by target column capacity:\n  " + "\n  ".join(overflows) +
+             "\nUse a CARLOS package with sufficient target capacity, then rerun preflight "
+             "with the original export. See " + os.path.join(ctx["state_dir"], "preflight.txt"))
     if ctx.get("dry_run"):
         # a dry run IS the assessment: report the verdict, never error out,
         # and do not mark the phase done — a real run re-checks. The

@@ -60,6 +60,16 @@ class TestWideningTransition(unittest.TestCase):
         self.assertEqual(schema_contract.widening_columns(
             metadata("varchar(65535)"), metadata("text")), [])
 
+    def test_beta10_fixed_billing_fields_can_recover_only_the_exact_transition(self):
+        for table, col, old_type in (("billing_on_cheader1", "hin", "char(10)"),
+                                     ("billing_on_header", "specialty", "char(2)")):
+            before, after = metadata(old_type), metadata("varchar(255)")
+            for schema in (before, after):
+                schema["columns"][0][:2] = [table, col]
+            self.assertEqual(schema_contract.widening_columns(after, before), [table + "." + col])
+            after["columns"][0][7] = "utf8mb4_bin"
+            self.assertEqual(schema_contract.widening_columns(after, before), [])
+
 
 class TestPreCopyRecovery(unittest.TestCase):
     def setUp(self):

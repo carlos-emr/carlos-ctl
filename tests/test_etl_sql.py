@@ -2483,13 +2483,13 @@ class TestOverlengthByteCapacity(unittest.TestCase):
         target = {"data": dict(source["data"], charset="utf8mb4")}
         entry = {"cols": ["data"]}
         verified = set()
-        query = Mock(return_value=[["0"]])
+        query = Mock(return_value=[["0", "0"]])
         for table, columns, measured in (("log", entry, 1), ("log", entry, 1), ("LOG", entry, 2),
                 ("log", dict(entry, value_exprs={"data": "UPPER(s.`data`)"}), 3)):
             self.assertEqual(o19etl.width_problems(query, table, columns, "stage", target, source,
                                                   verified=verified), [])
             self.assertEqual(query.call_count, measured)
-        query.return_value = [["1"]]
+        query.return_value = [["1", "65536"]]
         for _ in range(2):
             self.assertTrue(o19etl.width_problems(query, "log", entry, "stage",
                             {"data": dict(col("text", char_len=65535), charset="utf8mb4")}, source, verified=verified))
@@ -2499,12 +2499,13 @@ class TestOverlengthByteCapacity(unittest.TestCase):
         entry = {"cols": ["data"], "chunk_by": "id"}
         dst = {"data": dict(col("mediumtext", char_len=16777215), charset="utf8mb4")}
         src = {"id": col("bigint", nullable=False), "data": dict(dst["data"], charset="latin1")}
-        for last in ([["3"]], [], [["NULL"]], o19etl.QueryError("ERROR 1030: Got error 168 from InnoDB")):
-            query = Mock(side_effect=[[["id"]], [["-1", "50000"]], [["2"]], last])
+        for last in ([["3", "18000000"]], [], [["1", "NULL"]], o19etl.QueryError("ERROR 1030: Got error 168 from InnoDB")):
+            query = Mock(side_effect=[[["id"]], [["-1", "50000"]], [["2", "20000000"]], last])
             with self.subTest(last=last):
-                if last == [["3"]]:
+                if last == [["3", "18000000"]]:
                     problems = o19etl.width_problems(query, "log", entry, "src", dst, src)
                     self.assertIn("5 value(s)", problems[0])
+                    self.assertIn("16777215 bytes (longest 20000000 bytes)", problems[0])
                 else:
                     with self.assertRaisesRegex(o19etl.QueryError, r"log\.data \(id 49999\.\.50000\)") as error:
                         o19etl.width_problems(query, "log", entry, "src", dst, src)
@@ -2517,7 +2518,7 @@ class TestOverlengthByteCapacity(unittest.TestCase):
     def test_nullable_or_unindexed_keys_do_not_omit_rows_from_width_checks(self):
         for key, metadata in ((col("int", nullable=True), []), (col("varchar"), []),
                               (col("int", nullable=False), [[]])):
-            query = Mock(side_effect=metadata + [[["1"]]])
+            query = Mock(side_effect=metadata + [[["1", "65536"]]])
             problems = o19etl.width_problems(query, "log", {"cols": ["data"], "chunk_by": "id"}, "src",
                 {"data": col("text", char_len=65535)}, {"data": col("mediumtext", char_len=16777215), "id": key})
             self.assertIn("1 value(s)", problems[0])

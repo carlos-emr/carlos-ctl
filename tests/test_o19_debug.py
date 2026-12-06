@@ -33,7 +33,7 @@ class TestImportDiagnostics(unittest.TestCase):
         error = ("--------------\nSELECT 'private SQL value\nERROR 1146 (42S02): quoted text'\n"
                  "--------------\n\nERROR 1030 (HY000) at line 1: Got error 168 "
                  "\"Unknown (generic) error from engine\" from storage engine InnoDB\n")
-        query = Mock(side_effect=[[["id"]], [["-1", "50000"]], [["0"]],
+        query = Mock(side_effect=[[["id"]], [["-1", "50000"]], [["0", "0"]],
                                   o19etl.QueryError("private SQL prefix", error)])
         with self.assertRaises(o19etl.QueryError):
             o19etl.width_problems(query, "Audit`Log", entry, "Oscar19", {"password": dst_col}, source,
@@ -60,7 +60,7 @@ class TestImportDiagnostics(unittest.TestCase):
         source = {"Note": {"type": "text", "charset": "utf8mb4", "char_len": 65535}, "decoy": {}}
         target = {"note": {"type": "varchar", "nullable": True, "char_len": 20, "default": "private default"}}
         for verbose in (False, True):
-            query = Mock(return_value=[["0"]])
+            query = Mock(return_value=[["0", "0"]])
             self.assertEqual(o19etl.width_problems(query, "Note", entry, "stage", target, source,
                                                    diagnostics=self.trace(verbose), target_schema="carlos"), [])
             self.assertIn("private prescription", query.call_args.args[0])

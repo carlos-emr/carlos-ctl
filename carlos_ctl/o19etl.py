@@ -2726,6 +2726,12 @@ def direct_bytes_fit(source: dict, target: dict) -> bool:
     return chars * 4 <= capacity
 
 
+def target_width(dest):
+    if dest["type"] in BYTE_CAPACITY_TYPES:
+        return dest.get("octet_len") or LOB_BYTE_CAPACITY[dest["type"]], "bytes"
+    return dest["char_len"], "characters"
+
+
 def overlength_precheck_sql(table: str, entry: dict, src_schema: str,
                             dst_cols: Dict[str, dict],
                             src_cols: Dict[str, dict],
@@ -2770,8 +2776,8 @@ def overlength_precheck_sql(table: str, entry: dict, src_schema: str,
                 continue
         expr = source_expr(entry, c, repaired, archive_schema, d["nullable"])
         direct = expr == "s." + ident(source) and s is not None
-        if d["type"] in BYTE_CAPACITY_TYPES:
-            cap = d.get("octet_len") or LOB_BYTE_CAPACITY[d["type"]]
+        cap, unit = target_width(d)
+        if unit == "bytes":
             if direct and direct_bytes_fit(s, d):
                 if proven is not None:
                     proven.append(c)
@@ -2788,13 +2794,12 @@ def overlength_precheck_sql(table: str, entry: dict, src_schema: str,
                     raise QueryError("{0}.{1}: missing or invalid target text encoding".format(table, c))
                 measure = "LENGTH(CONVERT({0} USING {1}))".format(expr, charset)
         else:
-            cap = d["char_len"]
             chars = (s or {}).get("char_len") or 0
             needs_measurement = d["type"] in ("char", "varchar") and (not direct or not chars)
             if not cap or (not needs_measurement and chars <= cap):
                 continue
             measure = "CHAR_LENGTH({0})".format(expr)
-        sql = ("SELECT COUNT(*) FROM {0}.{1} s WHERE {2} > {3}"
+        sql = ("SELECT COUNT(*), COALESCE(MAX({2}), 0) FROM {0}.{1} s WHERE {2} > {3}"
                .format(ident(src_schema), ident(table), measure, cap))
         if direct and direct_counts is not None:
             # This COUNT uses only identifiers, a validated charset and numeric bounds.
@@ -2852,13 +2857,13 @@ def window_label(key, window):
     return " ({0} {1}..{2})".format(key, window[0] + 1, window[1]) if window else ""
 
 
-def window_count(query, sql, label, key, window):
+def window_aggregates(query, sql, label, key, window, size):
     try:
-        ((value,),) = query(sql + window_filter(key, window))
-        count = int(value)
-        if count < 0:
-            raise ValueError("invalid negative count")
-        return count
+        (row,) = query(sql + window_filter(key, window))
+        values = tuple(map(int, row))
+        if len(values) != size or any(v < 0 for v in values):
+            raise ValueError("invalid aggregate result")
+        return values
     except Exception as exc:
         raise range_error(label + window_label(key, window) + " could not be checked", exc) from exc
 
@@ -2884,10 +2889,8 @@ def _width_diagnostic(context, column, src_cols, dest):
     for role, definition in (("source", src_cols.get(source, {})), ("target", dest)):
         fields[role + "_definition"] = {k: definition[k] for k in ("type", "charset", "char_len", "octet_len")
                                         if definition.get(k) is not None}
-    if dest["type"] in BYTE_CAPACITY_TYPES:
-        fields["limit_bytes"] = dest.get("octet_len") or LOB_BYTE_CAPACITY[dest["type"]]
-    else:
-        fields["limit_characters"] = dest["char_len"]
+    limit, unit = target_width(dest)
+    fields["limit_" + unit] = limit
     return fields
 
 
@@ -2921,22 +2924,24 @@ def width_problems(query, table, entry, schema, dst_cols, src_cols, repaired=Non
     problems = []
     for column, sql in checks:
         label = table + "." + column
-        total, first = 0, ""
+        total, longest, first = 0, 0, ""
         width = _width_diagnostic(context, column, src_cols, dst_cols[column]) if diagnostics else {}
         for window in windows:
             if direct_counts and column in direct_counts:
                 width["width_count_sql"] = sql + window_filter(key, window)
             with o19debug.operation(diagnostics, phase, "measure column width", width, key, window,
                                     scope="whole table") as observed:
-                count = window_count(query, sql, label, key, window)
+                count, maximum = window_aggregates(query, sql, label, key, window, 2)
                 if observed is not None:
                     observed["over_limit_rows"] = count
             if count and not total and window:
                 first = ". First affected range" + window_label(key, window)
             total += count
+            longest = max(longest, maximum)
         if total:
-            problems.append("{0}: {1} value(s) longer than the target column — refusing to truncate{2}"
-                            .format(label, total, first))
+            limit, unit = target_width(dst_cols[column])
+            problems.append(f"{label}: {total} value(s) exceed the target limit of {limit} {unit} "
+                            f"(longest {longest} {unit}) — refusing to truncate{first}")
         elif (verified is not None and column not in (repaired or ())
               and column not in entry.get("value_exprs", {}) and column not in entry.get("fk_remap", {})):
             verified.add(sql)
@@ -5428,7 +5433,7 @@ def copy_content_parity(plain_query, src_schema: str, dst_schema: str,
             for window in windows:
                 with o19debug.operation(diagnostics, phase, "compare copied values", context, chunk, window,
                                         scope="whole table") as observed:
-                    count = window_count(plain_query, sql, table + " values", chunk, window)
+                    count, = window_aggregates(plain_query, sql, table + " values", chunk, window, 1)
                     if observed is not None:
                         observed["mismatched_rows"] = count
                 if count and details is not None and n < DETAIL_ROWS:

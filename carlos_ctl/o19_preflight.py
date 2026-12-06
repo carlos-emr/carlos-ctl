@@ -73,7 +73,7 @@ import subprocess
 import sys
 
 # === BEGIN GENERATED DATA (generate_manifests.py) ===
-SCHEMA_MAP_VERSION = 'o19map-9+dcd84a5b'
+SCHEMA_MAP_VERSION = 'o19map-9+78696d04'
 O19_PROFILE = 'on'
 SUPPORTED_PROVINCES = ['on', 'bc']
 REQUIRED_TABLES = [
@@ -982,7 +982,7 @@ APPOINTMENT_STATUS_RULES = {
     'carlos_added': ['f', 'h'],
 }
 PROFILE_BC = {
-    'SCHEMA_MAP_VERSION': 'o19map-9+2655ba86',
+    'SCHEMA_MAP_VERSION': 'o19map-9+dc1f3b31',
     'O19_PROFILE': 'bc',
     'PATIENT_DATA_TABLES': [
         'DrugDispensing',
@@ -3072,7 +3072,15 @@ def check_dropped_column_data(c):
     for t, cols in B3_FLAGGED_COLUMNS.items():
         if t not in tables:
             continue
+        live = c.columns.get(tables[t], ())
+        if not live:
+            c.query_errors[t + " column inventory"] = (
+                "No columns visible for this listed base table.")
+            continue
+        present = set(name.lower() for name in live)
         for col, predicate in cols.items():
+            if col.lower() not in present:
+                continue
             n = count_live(t, predicate)
             if n > 0:
                 b3_hits["{0}.{1}".format(t, col)] = n
@@ -3192,6 +3200,27 @@ def check_digital_signatures(c):
                 "Resolve it in the source; no --accept flag exists."))
 
 
+def live_column_inventory(c):
+    """Read the source once for optional, unknown and unsafe columns."""
+    try:
+        rows = c.query(
+            "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = {0}".format(c.schema_expr))
+    except Exception as exc:
+        text = str(exc).strip()
+        c.query_errors["information_schema.COLUMNS"] = (
+            text.splitlines()[-1] if text else "metadata read failed")
+        return {}
+    # COLUMNS includes views. Match the BASE TABLE spelling exactly on
+    # servers that permit a table and a view differing only by case.
+    tables = set(c.live_names)
+    columns = {}
+    for row in rows:
+        if len(row) == 2 and row[0] in tables and row[1]:
+            columns.setdefault(row[0], set()).add(row[1])
+    return columns
+
+
 def check_identifier_class(c):
     """Table AND column names outside the identifier class the ETL
     accepts.
@@ -3210,10 +3239,8 @@ def check_identifier_class(c):
     `vendorlabs`.`result-value` gave verdict `go`, exit 0 and no
     identifier finding, while o19etl.unsafe_identifiers over the same
     schema returned ['vendorlabs.result-value']."""
-    query = c.query
     findings = c.findings
     live_names = c.live_names
-    schema_expr = c.schema_expr
     # --- identifier class -------------------------------------------------
     # the ETL refuses any table or column name outside [A-Za-z0-9_$]
     # before its first write, and no flag clears it; an assessment that
@@ -3221,38 +3248,12 @@ def check_identifier_class(c):
     # operator to a refusal the sign-off cannot reach
     odd_names = sorted(n for n in live_names if not IDENTIFIER_RE.match(n))
     odd = dict((n, "outside [A-Za-z0-9_$]") for n in odd_names)
-    # a failure here must not read as "no odd columns": it is a check
-    # that could not run, which report_query_diagnostics turns into the
-    # same no-go the count closures produce
-    try:
-        rows = query(
-            "SELECT TABLE_NAME, COLUMN_NAME FROM "
-            "information_schema.COLUMNS WHERE TABLE_SCHEMA = {0}"
-            .format(schema_expr))
-    except Exception as exc:                               # noqa: BLE001
-        text = str(exc).strip()
-        c.query_errors["information_schema.COLUMNS [identifier class]"] = (
-            text.splitlines()[-1] if text else "")
-        rows = []
-    # COLUMNS spans VIEWS too, while `live_names` -- and the dump the
-    # operator is told to take, and the ETL's own introspection -- is
-    # BASE TABLE only. A view's odd column name is not an identifier the
-    # import will ever meet, and this finding is a no-go no --accept
-    # clears, so it must not be raised on one. (A view in the schema is
-    # separately a blocker of its own: see check_views.)
-    # EXACTLY, not case-folded: both sides of this comparison come from
-    # the same information_schema on the same schema, so the spellings
-    # already agree -- and where MySQL allows `Foo` (a table) beside
-    # `foo` (a view), folding would hand the view's columns to the table
-    # and raise the blocker this filter exists to prevent.
-    base_tables = set(live_names)
-    for row in rows:
-        if len(row) < 2 or not row[0] or row[0] in odd:
+    for table, columns in c.columns.items():
+        if table in odd:
             continue
-        if row[0] not in base_tables:
-            continue
-        if not IDENTIFIER_RE.match(row[1] or ""):
-            odd["{0}.{1}".format(row[0], row[1])] = "outside [A-Za-z0-9_$]"
+        for col in columns:
+            if not IDENTIFIER_RE.match(col):
+                odd[table + "." + col] = "outside [A-Za-z0-9_$]"
     if odd:
         findings.append(finding(
             "identifier-class", BLOCKER,
@@ -4054,27 +4055,14 @@ def check_unknown_columns(c, schema_map):
 
     Needs the schema manifest, so the standalone assessment says so
     rather than reporting a clean column inventory it never took."""
-    query = c.query
     findings = c.findings
-    live_to_manifest = c.live_to_manifest
-    schema_expr = c.schema_expr
     # --- column-level unknowns (import mode only) -------------------------
     if schema_map is not None:
-        col_map = {}
-        for row in query(
-                "SELECT TABLE_NAME, COLUMN_NAME FROM "
-                "information_schema.COLUMNS WHERE TABLE_SCHEMA = {0}"
-                .format(schema_expr)):
-            if len(row) == 2:
-                # keyed by the manifest spelling, through the same
-                # live->manifest mapping the table inventory uses
-                col_map.setdefault(live_to_manifest.get(row[0], row[0]),
-                                   set()).add(row[1])
         unknown_cols = {}
         for t, entry in schema_map.TABLES.items():
-            if entry.get("class") not in ("copy", "merge") or t not in col_map:
+            if entry.get("class") not in ("copy", "merge"):
                 continue
-            extra = unknown_columns(entry, col_map[t])
+            extra = unknown_columns(entry, c.columns.get(c.tables.get(t), ()))
             if extra:
                 unknown_cols[t] = extra
         if unknown_cols:
@@ -4290,6 +4278,7 @@ def run_checks(query, properties=None, province="on", accepted=(),
     # first: everything below reads `tables`, and `tables` is only as
     # complete as this account's privileges make it
     check_account_reach(c)
+    c.columns = live_column_inventory(c)
     check_carried_credentials(c)
     check_oauth_grants(c)
     locked_notes = check_locked_notes(c)

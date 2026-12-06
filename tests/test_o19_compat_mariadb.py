@@ -9,6 +9,8 @@ Example in an Ubuntu 26.04 test container after installing carlos-ctl:
   export CARLOS_TEST_MARIADB_SOCKET=/run/mysqld/mysqld.sock
   python3 -m unittest -v test_o19_compat_mariadb.py
 """
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -78,6 +80,28 @@ class TestO19Compatibility(unittest.TestCase):
     def events(self):
         return [json.loads(line) for line in Path(self.temp.name, o19debug.FILENAME).read_text().splitlines()]
 
+    def test_optional_dropped_columns_on_older_and_patched_sources(self):
+        for table in ("document", "drugs", "favorites"):
+            self.q(f"CREATE TABLE {self.src}.{table} (id INT PRIMARY KEY)")
+
+        def assess():
+            return pf.run_checks(lambda sql: self.q(f"USE {self.src}; " + sql), db_name=self.src)["findings"]
+
+        # The other OSCAR tables are intentionally absent from this fixture.
+        missing = assess()
+        self.assertFalse(any(f["id"] == "B3-dropped-columns" for f in missing))
+        self.assertNotIn("fileSignature", json.dumps(missing))
+        self.assertNotIn("dispensingUnits", json.dumps(missing))
+
+        for table, column, size in (("document", "fileSignature", 255),
+                                    ("drugs", "dispensingUnits", 20), ("favorites", "dispensingUnits", 20)):
+            self.q(f"ALTER TABLE {self.src}.{table} ADD `{column}` VARCHAR({size}); "
+                   f"INSERT INTO {self.src}.{table} VALUES (1, NULL), (2, ''), (3, 'synthetic')")
+        flagged, = [f for f in assess() if f["id"] == "B3-dropped-columns"]
+        self.assertEqual(flagged["data"], {
+            "document.fileSignature": 1, "drugs.dispensingUnits": 1, "favorites.dispensingUnits": 1})
+        self.assertEqual(flagged["accept"], "dropped-columns")
+
     def test_audit_log_width_on_the_host_dry_run_and_before_copy(self):
         self.q("CREATE TABLE {0}.Log (id BIGINT PRIMARY KEY, data TEXT CHARACTER SET latin1); "
                "INSERT INTO {0}.Log VALUES (0, REPEAT(0x80, 65535)), (50001, 'last'); "
@@ -105,11 +129,16 @@ class TestO19Compatibility(unittest.TestCase):
                                 .format(self.src)), [["196605"]])
         self.q("ALTER TABLE {0}.Log MODIFY data MEDIUMTEXT CHARACTER SET latin1; "
                "UPDATE {0}.Log SET data=REPEAT(0x80, 6000000) WHERE id=50001".format(self.src))
-        report = assess()
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            report = assess()
         self.assertEqual((report["verdict"], report["exit_code"]), ("no-go", 2))
         finding, = report["findings"]
         self.assertNotIn("accept", finding)
         self.assertIn("Log.data: 1 value(s)", finding["detail"])
+        self.assertIn("16777215 bytes (longest 18000000 bytes)", finding["detail"])
+        self.assertIn(finding["detail"], errors.getvalue())
+        self.assertIn("preflight.txt", errors.getvalue())
         self.assertIn("id 50000..50001", finding["detail"])
         counts = [q for q in queries if "LENGTH(CONVERT(" in q]
         self.assertEqual(len(counts), 2)
@@ -129,7 +158,7 @@ class TestO19Compatibility(unittest.TestCase):
         self.assertEqual((failed["phase"], failed["source_table"], failed["target_table"],
                           failed["first_id"], failed["last_id"]), ("P2", "Log", "log", 50000, 50001))
         self.assertEqual((failed["sqlstate"], failed["engine_errno"]), ("HY000", 168))
-        self.assertEqual(self.q(failed["width_count_sql"]), [["1"]])
+        self.assertEqual(self.q(failed["width_count_sql"]), [["1", "18000000"]])
 
         o19etl.normalize_table_case(self.q, self.src, ["Log"])
         src = o19etl.introspect_columns(self.q, self.src)
