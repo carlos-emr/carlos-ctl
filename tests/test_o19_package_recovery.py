@@ -24,6 +24,35 @@ def metadata(kind="varchar(30)"):
 
 
 class TestWideningTransition(unittest.TestCase):
+    def test_packaged_transition_binds_ledger_physical_source_and_destination(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "contracts").mkdir()
+            path = root / "contracts" / "o19-pre-copy-transitions.json"
+            for province in ("on", "bc"):
+                with self.subTest(province=province):
+                    old = {"format": schema_contract.FORMAT, "province": province,
+                           "migration_sha256": "b" * 64, "schema": metadata()}
+                    new = copy.deepcopy(old)
+                    new["migration_sha256"] = "c" * 64
+                    new["schema"]["indexes"] = [["favorites", "example", "1", "1", "BN", "A", None, "BTREE", "NO"]]
+                    old_sha = schema_contract.contract_sha256(old)
+                    entry = {"province": province, "from_contract_sha256": old_sha,
+                             "from_migrations_sha256": old["migration_sha256"],
+                             "to_contract_sha256": schema_contract.contract_sha256(new)}
+                    path.write_text(json.dumps([entry]))
+                    self.assertEqual(schema_contract.pre_copy_transition(root, old_sha, new, old["schema"]), old)
+                    for stored, ledger, candidate, physical in [
+                            (entry, "different ledger", new, old["schema"]),
+                            (entry, old_sha, new, metadata("text")),
+                            (entry, old_sha, dict(new, migration_sha256="d" * 64), old["schema"]),
+                            (dict(entry, province="other"), old_sha, new, old["schema"]),
+                            (dict(entry, from_migrations_sha256="e" * 64), old_sha, new, old["schema"])]:
+                        path.write_text(json.dumps([stored]))
+                        self.assertIsNone(schema_contract.pre_copy_transition(root, ledger, candidate, physical))
+            path.unlink()
+            self.assertIsNone(schema_contract.pre_copy_transition(root, old_sha, new, old["schema"]))
+
     def test_character_to_byte_capacity_uses_the_existing_character_set(self):
         """Admit only transitions large enough for that charset's worst case."""
         for charset, accepted in (("ascii", True), ("latin1", True),

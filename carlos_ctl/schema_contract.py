@@ -85,6 +85,33 @@ def migration_digest(root, province, exclude=()):
     return digest.hexdigest()
 
 
+def contract_sha256(document):
+    """Hash a physical contract using the representation recorded in the import ledger."""
+    return hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()
+
+
+def pre_copy_transition(schema_root, previous_sha, current, actual):
+    """Reconstruct a reviewed predecessor only when the complete physical schema matches its ledger."""
+    path = Path(schema_root) / "contracts" / "o19-pre-copy-transitions.json"
+    try:
+        transitions = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    if not isinstance(transitions, list):
+        raise ValueError("invalid packaged pre-copy transitions")
+    current_sha = contract_sha256(current)
+    for entry in transitions:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid packaged pre-copy transition")
+        if (entry.get("province") == current.get("province")
+                and entry.get("from_contract_sha256") == previous_sha
+                and entry.get("to_contract_sha256") == current_sha):
+            previous = dict(current, migration_sha256=entry.get("from_migrations_sha256"), schema=actual)
+            if contract_sha256(previous) == previous_sha:
+                return previous
+    return None
+
+
 def pre_billing_contract(schema_root, province):
     """The exact preceding contract for the additive billing audit migration.
 

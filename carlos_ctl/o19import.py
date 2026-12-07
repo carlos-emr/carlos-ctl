@@ -1064,14 +1064,15 @@ def prepare_pre_copy_upgrade(ctx, actual):
     changed = schema_contract.widening_columns(expected, actual)
     if not changed:
         try:
-            legacy = HOST.pre_copy_schema_contract(ctx.get("province", "on"))
-            legacy_sha = hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest() if legacy else None
+            legacy = (HOST.pre_copy_transition(ctx.get("previous_contract_sha256"), ctx["schema_contract"], actual)
+                      or HOST.pre_copy_schema_contract(ctx.get("province", "on")))
+            legacy_sha = schema_contract.contract_sha256(legacy) if legacy else None
             if (not legacy or legacy_sha != ctx.get("previous_contract_sha256")
                     or schema_contract.differences(legacy["schema"], actual)):
                 legacy = HOST.pre_billing_schema_contract(ctx.get("province", "on"))
         except (OSError, ValueError) as exc:
             die("cannot verify the packaged pre-copy recovery contract: " + str(exc))
-        legacy_sha = hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest() if legacy else None
+        legacy_sha = schema_contract.contract_sha256(legacy) if legacy else None
         if (not legacy or legacy_sha != ctx.get("previous_contract_sha256")
                 or schema_contract.differences(legacy["schema"], actual)):
             return
@@ -4444,7 +4445,7 @@ def _make_ctx(args, import_mode: bool,
             contract = HOST.schema_contract(province)
         except (ValueError, OSError) as exc:
             die("cannot load this application's physical schema contract ({0}); install matching carlos-emr and carlos-ctl packages".format(exc))
-    contract_sha = hashlib.sha256(json.dumps(contract, sort_keys=True).encode()).hexdigest() if contract else None
+    contract_sha = schema_contract.contract_sha256(contract) if contract else None
     previous_contract = state.get("inputs", {}).get("target_contract_sha256")
     contract_refresh = bool(previous_contract and previous_contract != contract_sha)
     if real_run and contract_refresh and (not getattr(args, "resume", False)
