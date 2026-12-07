@@ -2,6 +2,9 @@ carlos-ctl (1.3.9) resolute; urgency=medium
 
   * Recognize reviewed pre-copy transitions that add an index. Require the
     retained ledger, physical source and packaged destination contracts to match.
+  * Require ETL contract 7 before continuing a partial copy with the new
+    consent and role rules. Reuse a verified recovery backup when the ledger
+    proves Flyway has yet to be dispatched.
   * Hold dormant administrative grants for review and require an explicit
     template before assigning administrative objects to an imported role.
   * Preserve ambiguous vaccination codes and the original of each renamed row.

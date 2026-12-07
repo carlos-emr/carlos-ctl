@@ -1060,6 +1060,11 @@ def prepare_pre_copy_upgrade(ctx, actual):
     """
     if not ctx.get("resume") or ctx.get("dry_run") or etl_started(ctx["state_dir"]):
         return
+    recovery = ctx["state"].get("phases", {}).get("package-recovery", {})
+    prepared = recovery.get("status") == "in-progress" and recovery.get("migration_dispatched") is False
+    if prepared and (recovery.get("source_schema_sha256") != schema_contract.contract_sha256(actual)
+                     or recovery.get("destination_contract_sha256") != ctx.get("target_contract_sha256")):
+        refuse_pre_copy_recovery(ctx, "The schema changed after the recovery backup.", recovery["backup_requested_at"])
     expected = ctx["schema_contract"]["schema"]
     changed = schema_contract.widening_columns(expected, actual)
     if not changed:
@@ -1090,16 +1095,22 @@ def prepare_pre_copy_upgrade(ctx, actual):
     if not HOST.backup_configured():
         die("configure backups before recovering this package upgrade; "
             "the original pre-import backup remains unchanged")
-    backup_requested_at = time.strftime("%Y-%m-%d %H:%M:%S %z")
-    ok, diagnosis = HOST.pre_import_backup()
-    if not ok:
-        die("recovery backup failed; no schema upgrade was attempted: " + diagnosis)
-    mark_started(ctx["state_dir"], ctx["state"], "package-recovery",
-                 backup_requested_at=backup_requested_at)
+    if prepared:
+        backup_requested_at = recovery["backup_requested_at"]
+    else:
+        backup_requested_at = time.strftime("%Y-%m-%d %H:%M:%S %z")
+        ok, diagnosis = HOST.pre_import_backup()
+        if not ok:
+            die("recovery backup failed; no schema upgrade was attempted: " + diagnosis)
+        mark_started(ctx["state_dir"], ctx["state"], "package-recovery",
+                     backup_requested_at=backup_requested_at, migration_dispatched=False,
+                     source_schema_sha256=schema_contract.contract_sha256(actual),
+                     destination_contract_sha256=ctx["target_contract_sha256"])
     report_append(ctx["state_dir"], "Pre-copy package recovery",
                   f"Additional recovery backup requested at {backup_requested_at} completed. "
                   "See `journalctl -u carlos-emr-backup.service` for its snapshot IDs.\n"
                   f"Applying packaged migrations for {', '.join(changed)}.")
+    mark_started(ctx["state_dir"], ctx["state"], "package-recovery", migration_dispatched=True)
     if HOST.import_schema_upgrade() != 0:
         refuse_pre_copy_recovery(ctx, "The packaged schema upgrade failed.", backup_requested_at)
 
@@ -1201,7 +1212,7 @@ def run_p0(ctx) -> None:
     # Validate that attempt in place without taking another recovery backup.
     recovery = ctx["state"].get("phases", {}).get("package-recovery", {})
     if (ctx.get("schema_contract") and ctx.get("contract_refresh")
-            and recovery.get("status") != "in-progress"):
+            and (recovery.get("status") != "in-progress" or recovery.get("migration_dispatched") is False)):
         prepare_pre_copy_upgrade(ctx, schema_contract.capture(query, ctx["target_db"]))
         recovery = ctx["state"].get("phases", {}).get("package-recovery", {})
     recovery_pending = recovery.get("status") == "in-progress"
@@ -4415,8 +4426,11 @@ def _make_ctx(args, import_mode: bool,
             die(refusal)
     elif state.get("cleanup") == "in-progress":
         die("a previous --cleanup was interrupted — run --cleanup again")
-    if real_run and etl_started(state_dir) and state.get("inputs", {}).get("etl_contract") != ETL_CONTRACT_VERSION:
-        die("this partial import was written by an older ETL contract. Finish it with the original carlos-ctl package or restore the pre-import snapshot; conversion and comparison rules cannot change mid-import")
+    if (real_run and (etl_started(state_dir) or phase_done(state, "etl"))
+            and state.get("inputs", {}).get("etl_contract") != ETL_CONTRACT_VERSION):
+        die("this partial import was written by a different ETL contract. Finish it with the original "
+            "carlos-ctl package or restore the pre-import snapshot. Consent approval and role-grant "
+            "rules must be in effect before copying begins.")
 
     from . import o19roles
     try:

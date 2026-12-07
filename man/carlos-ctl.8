@@ -627,6 +627,11 @@ and independently checks their original patient and module values.
 Known stock eForm collisions are reconciled with private receipts.
 A beta7 partial copy must be restored to its pre\-import
 backup before an upgrade and fresh import; see the application runbook.
+.PP
+Beta 11 uses ETL contract 7 to require consent approval before copying and
+explicit administrative role grants. If an older import has copied any rows,
+finish it with its original CLI or restore the pre\-import backup and start
+again. An import stopped before copying can retain its staging and backup.
 .TP
 .B import-o19 (experimental)
 Import an OSCAR 19 clinic backup into a STOCK initial deploy (a fresh

@@ -1768,6 +1768,11 @@ def roles_backfill_custom_grants(run: 'RolesRun', overrides: Dict[str, str],
         decided = plan("backfill", decide)
         for custom, (template, score) in list(decided["templates"].items()):
             if template.lower() == ADMIN_ROLE and custom not in overrides:
+                if plain(backfilled_custom_grants_sql(src, dst, [custom])):
+                    die("The interrupted inferred admin plan for role {0!r} already has grants "
+                        "absent from the staged clinic role. Review those grants in Administration. "
+                        "Finish with the original carlos-ctl or restore the pre-import snapshot "
+                        "before starting a new import.".format(custom))
                 decided.setdefault("admin_held", {})[custom] = score
                 del decided["templates"][custom]
         for custom in customs:

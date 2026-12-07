@@ -40,7 +40,8 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from . import o19billing, o19debug, o19digest, o19map_schema, o19_preflight, schema_contract
 from .util import sql_escape, warn
 
-ETL_CONTRACT_VERSION = 6
+# Version 7 requires consent approval before copy and explicit administrative role grants.
+ETL_CONTRACT_VERSION = 7
 PROTECT_CHARSET_RESIDUALS = "protect_charset_residuals"
 
 # a copy is windowed over the id RANGE, so a sparse id space costs

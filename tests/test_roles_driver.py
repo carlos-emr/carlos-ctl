@@ -719,6 +719,23 @@ class TestRoleTemplateBinding(RunRolesBase):
         self.assertEqual(progress["roles"]["backfill"]["templates"],
                          {"Triage Nurse": "doctor"})
 
+    def test_interrupted_inferred_admin_plan_checks_live_grants_before_reporting_a_hold(self):
+        db = FakeDb()
+        progress, _ = self.run_roles(db)
+        del progress["roles"]["backfill"]
+        plan = progress["roles"]["backfill_plan"]
+        plan["templates"]["Triage Nurse"] = ["admin", 0.5]
+        before = list(db.writes)
+        with self.assertRaises(SystemExit):
+            self.run_roles(db, progress)
+        self.assertEqual(db.writes, before)
+        self.assertNotIn("backfill", progress["roles"])
+
+        db.answers["backfilled"] = []
+        self.run_roles(db, progress)
+        self.assertNotIn("Triage Nurse", progress["roles"]["backfill"]["templates"])
+        self.assertIn("not applied automatically", "\n".join(self.reports))
+
     def test_resume_with_a_different_mapping_is_refused_once_decided(self):
         db = FakeDb()
         progress, _ = self.run_roles(
