@@ -1587,6 +1587,15 @@ class TestAViewStopsTheRestoreBeforeTheCutover(unittest.TestCase):
         self.assertIn("export-medication-floats.py --complete-dump --db <db> | gzip > o19.sql.gz.tmp", text)
         self.assertIn("mv o19.sql.gz.tmp o19.sql.gz", text)
 
+    def test_the_bundling_recipe_tells_the_helper_how_to_connect(self):
+        """The medication helper opens its own client connections, so
+        credentials given only to mysqldump leave it unable to query
+        and the export stops part-way."""
+        text = pf.render_text(self.report([]))
+        self.assertIn("give it mysqldump's connection options as well", text)
+        self.assertIn("--mysql-arg=--defaults-extra-file=", text)
+        self.assertIn("(-p and --password are refused)", text)
+
     def test_a_hostile_view_name_cannot_break_out_of_the_recipe(self):
         """The recipe is copied into a shell by an operator.
 

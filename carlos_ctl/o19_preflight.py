@@ -4395,6 +4395,15 @@ def render_text(report):
         view_flags = " " + " ".join(ignore_table_flags(views[0]["data"]))
     lines.append("  # Copy /usr/share/carlos-emr/o19-manifest/export-medication-floats.py "
                  "from the matching CARLOS package into this private directory.")
+    # The helper opens its own client connections. Operators who give
+    # mysqldump explicit credentials must give the helper the same ones,
+    # or it stops with "source database query failed" mid-export. Its
+    # refusal of -p/--password mirrors this tool's.
+    lines.append("  # The helper runs its own mysql queries: give it mysqldump's "
+                 "connection options as well,")
+    lines.append("  # each as --mysql-arg=OPTION, e.g. "
+                 "--mysql-arg=--defaults-extra-file=/root/.o19.cnf "
+                 "(-p and --password are refused).")
     lines.append("  mysqldump --single-transaction --quick --skip-triggers "
                  "{0}<db> |".format(view_flags.strip() + " " if view_flags else ""))
     lines.append("    python3 export-medication-floats.py --complete-dump "
