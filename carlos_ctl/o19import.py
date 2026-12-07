@@ -1089,15 +1089,31 @@ def prepare_pre_copy_upgrade(ctx, actual):
     if not HOST.backup_configured():
         die("configure backups before recovering this package upgrade; "
             "the original pre-import backup remains unchanged")
+    backup_requested_at = time.strftime("%Y-%m-%d %H:%M:%S %z")
     ok, diagnosis = HOST.pre_import_backup()
     if not ok:
         die("recovery backup failed; no schema upgrade was attempted: " + diagnosis)
+    mark_started(ctx["state_dir"], ctx["state"], "package-recovery",
+                 backup_requested_at=backup_requested_at)
     report_append(ctx["state_dir"], "Pre-copy package recovery",
-                  "additional recovery backup taken; applying packaged "
-                  "widening for " + ", ".join(changed))
+                  f"Additional recovery backup requested at {backup_requested_at} completed. "
+                  "See `journalctl -u carlos-emr-backup.service` for its snapshot IDs.\n"
+                  f"Applying packaged migrations for {', '.join(changed)}.")
     if HOST.import_schema_upgrade() != 0:
-        die("packaged schema upgrade failed; the application remains stopped "
-            "and staging is retained. Resolve the migration failure before --resume")
+        refuse_pre_copy_recovery(ctx, "The packaged schema upgrade failed.", backup_requested_at)
+
+
+def refuse_pre_copy_recovery(ctx, reason, backup_requested_at=None):
+    journal = "`journalctl -u carlos-emr-backup.service`"
+    if backup_requested_at:
+        backup = f"Find the snapshot IDs for the recovery backup requested at {backup_requested_at} in {journal}."
+    else:
+        backup = f"If a previous recovery was interrupted, use report.txt and {journal} to identify its backup."
+    message = (f"{reason} Keep the application stopped. {backup} "
+               "Before retrying with --resume, repair the Flyway migration or restore the database "
+               "and import workspace from the recovery backup.")
+    report_append(ctx["state_dir"], "Pre-copy package recovery", message)
+    die(message)
 
 
 def commit_pre_copy_contract(ctx):
@@ -1180,11 +1196,20 @@ def run_p0(ctx) -> None:
     # A retained pre-copy target can have the newly packaged migrations
     # pending. migrate validates the applied history itself; a standalone
     # validate before this recovery would refuse those pending versions.
-    if ctx.get("schema_contract") and ctx.get("contract_refresh"):
+    # An earlier attempt can leave DDL applied before Flyway records success.
+    # Validate that attempt in place without taking another recovery backup.
+    recovery = ctx["state"].get("phases", {}).get("package-recovery", {})
+    if (ctx.get("schema_contract") and ctx.get("contract_refresh")
+            and recovery.get("status") != "in-progress"):
         prepare_pre_copy_upgrade(ctx, schema_contract.capture(query, ctx["target_db"]))
+        recovery = ctx["state"].get("phases", {}).get("package-recovery", {})
+    recovery_pending = recovery.get("status") == "in-progress"
     if not dev:
         rc = HOST.flyway_validate()
         if rc != 0:
+            if recovery_pending or (ctx.get("resume") and ctx.get("contract_refresh")):
+                refuse_pre_copy_recovery(ctx, "Flyway validation failed during pre-copy package recovery.",
+                                         recovery["backup_requested_at"] if recovery_pending else None)
             die("flyway validate failed — the carlos schema does not match "
                 "the deployed application (run carlos-ctl db-migrate first)")
     if ctx.get("schema_contract"):
@@ -1192,6 +1217,9 @@ def run_p0(ctx) -> None:
         drift = schema_contract.differences(ctx["schema_contract"]["schema"], actual)
         if drift:
             report_append(ctx["state_dir"], "Physical schema mismatch", "\n".join(drift))
+            if recovery_pending:
+                refuse_pre_copy_recovery(ctx, "The recovery schema differs from the packaged schema.",
+                                         recovery["backup_requested_at"])
             die("the target's columns, collations, indexes or constraints differ from the packaged CARLOS schema; run the supported schema upgrade and resolve the definitions listed in report.txt before importing")
 
     recorded = set(ctx["state"].get("phases", {})) - {"stage"}
@@ -1298,6 +1326,9 @@ def run_p0(ctx) -> None:
         mark_done(ctx["state_dir"], ctx["state"], "check-pristine",
                   pristine=not violations, dev_target=dev)
         commit_pre_copy_contract(ctx)
+        if recovery_pending and not dev:
+            mark_done(ctx["state_dir"], ctx["state"], "package-recovery",
+                      backup_requested_at=recovery["backup_requested_at"])
 
 
 # --------------------------------------------------------------------------

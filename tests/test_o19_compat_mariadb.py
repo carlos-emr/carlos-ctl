@@ -135,11 +135,13 @@ class TestO19Compatibility(unittest.TestCase):
         self.assertEqual((report["verdict"], report["exit_code"]), ("no-go", 2))
         finding, = report["findings"]
         self.assertNotIn("accept", finding)
-        self.assertIn("Log.data: 1 value(s)", finding["detail"])
-        self.assertIn("16777215 bytes (longest 18000000 bytes)", finding["detail"])
-        self.assertIn(finding["detail"], errors.getvalue())
+        overflow = ("Log.data: 1 value(s) exceed the target limit of 16777215 bytes "
+                    "(longest 18000000 bytes) — refusing to truncate. "
+                    "First affected range (id 50000..50001)")
+        self.assertEqual(finding["detail"], overflow)
+        self.assertIn(overflow, errors.getvalue())
+        self.assertIn(overflow, Path(self.temp.name, "preflight.txt").read_text(encoding="utf-8"))
         self.assertIn("preflight.txt", errors.getvalue())
-        self.assertIn("id 50000..50001", finding["detail"])
         counts = [q for q in queries if "LENGTH(CONVERT(" in q]
         self.assertEqual(len(counts), 2)
         self.assertTrue(all(" AND s.`id` > " in q for q in counts))
@@ -193,6 +195,37 @@ class TestO19Compatibility(unittest.TestCase):
                           "(longest 270 characters)", output)
             self.assertIn("billing_on_header.specialty could not be checked", output)
         self.assertNotIn("verified_width_sql", ctx)
+
+    def test_width_report_keeps_an_overflow_after_a_later_column_read_fails(self):
+        self.q(f"CREATE TABLE {self.src}.log (id INT PRIMARY KEY, data VARCHAR(20), details VARCHAR(20)); "
+               f"INSERT INTO {self.src}.log VALUES (7, 'abcde', 'fghij'); "
+               f"CREATE TABLE {self.dst}.log (id INT PRIMARY KEY, data VARCHAR(3), details VARCHAR(3))")
+        query = o19import.make_etl_query(self.base)
+
+        def failed_read(sql):
+            if "CHAR_LENGTH(s.`details`)" in sql:
+                raise o19etl.QueryError("ERROR 1030 (HY000): Got error 168 from InnoDB")
+            return query(sql)
+
+        ctx = {"state_dir": self.temp.name, "state": {}, "target_db": self.dst, "query": self.q,
+               "query_etl": failed_read, "dry_run": True, "accepted": ["content-migration"], "province": "on"}
+        entry = {"class": "copy", "cols": ["id", "data", "details"], "chunk_by": "id"}
+        errors = io.StringIO()
+        with patch.object(pf, "run_checks", return_value={"schema_map_version": "test", "findings": []}), \
+                patch.object(o19import, "STAGING_SCHEMA", self.src), \
+                patch.object(o19import.o19map_schema, "TABLES", {"log": entry}), \
+                contextlib.redirect_stderr(errors):
+            report = o19import.run_p2(ctx)
+        self.assertEqual((report["verdict"], report["exit_code"]), ("no-go", 2))
+        finding, = report["findings"]
+        lines = finding["detail"].splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith("log.data: 1 value(s)"), lines)
+        self.assertRegex(lines[1], r"^log\.details \(id 7\.\.7\).*1030.*168")
+        saved = Path(self.temp.name, "preflight.txt").read_text(encoding="utf-8")
+        for line in lines:
+            self.assertIn(line, saved)
+            self.assertIn(line, errors.getvalue())
 
     def test_text_foreign_key_width_is_checked_when_its_parent_map_exists(self):
         for db in (self.src, self.dst):

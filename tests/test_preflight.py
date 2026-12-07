@@ -482,12 +482,14 @@ class TestVerdicts(unittest.TestCase):
                     columns={"drugs": ["dispensingunits"], "document": ["fileSignature"],
                              "favorites": ["DISPENSINGUNITS"]},
                     where_counts={("drugs", "`dispensingUnits`"): 5,
-                                  ("document", "`fileSignature`"): 1})
+                                  ("document", "`fileSignature`"): 1,
+                                  ("favorites", "`dispensingUnits`"): 1})
         report = pf.run_checks(db, properties=clean_props())
         self.assertIn("dropped-columns", report["required_accepts"])
         f = [x for x in report["findings"]
              if x["id"] == "B3-dropped-columns"][0]
-        self.assertEqual(f["data"], {"drugs.dispensingUnits": 5, "document.fileSignature": 1})
+        self.assertEqual(f["data"], {
+            "drugs.dispensingUnits": 5, "document.fileSignature": 1, "favorites.dispensingUnits": 1})
 
     def test_missing_optional_columns_are_never_queried(self):
         db = FakeDb(base_tables(favorites=2))

@@ -2,8 +2,10 @@
 # Copyright (C) 2026 CARLOS Contributors
 """Only an untouched import may adopt a lossless schema widening."""
 
+from contextlib import redirect_stderr
 import copy
 import hashlib
+from io import StringIO
 import json
 from pathlib import Path
 import tempfile
@@ -129,6 +131,7 @@ class TestPreCopyRecovery(unittest.TestCase):
             o19import.prepare_pre_copy_upgrade(self.ctx, metadata())
         migrate.assert_not_called()
         self.assertEqual(self.ctx["state"]["inputs"]["target_contract_sha256"], "old")
+        self.assertNotIn("package-recovery", self.ctx["state"].get("phases", {}))
 
     def test_source_set_is_updated_and_invalid_source_set_cannot_rebind(self):
         path = Path(self.directory.name) / "source-set.json"
@@ -160,6 +163,63 @@ class TestPreCopyRecovery(unittest.TestCase):
         o19import.commit_pre_copy_contract(self.ctx)
         self.assertEqual(self.ctx["state"]["inputs"]["target_contract_sha256"], "new")
         self.assertEqual(len(self.ctx["state"]["package_recoveries"]), 1)
+
+    def test_interrupted_upgrade_requires_both_history_and_physical_schema_to_pass_on_resume(self):
+        self.ctx.update(province="on", dev_target=False)
+        expected = self.ctx["schema_contract"]["schema"]
+        with mock.patch.object(o19import, "run_p0_capacity"), \
+                mock.patch.object(schema_contract, "capture", return_value=metadata()) as capture, \
+                mock.patch.object(o19import, "gather_copy_counts", return_value={}), \
+                mock.patch.object(o19import, "startup_row_counts", return_value={}), \
+                mock.patch.object(o19import, "pristine_violations", return_value=[]), \
+                mock.patch.object(o19import.HOST, "backup_configured", return_value=True), \
+                mock.patch.object(o19import.HOST, "pre_import_backup", return_value=(True, "")) as backup, \
+                mock.patch.object(o19import.HOST, "import_schema_upgrade", side_effect=KeyboardInterrupt) as migrate, \
+                mock.patch.object(o19import.HOST, "flyway_validate", side_effect=[1, 0, 0]):
+            with self.assertRaises(KeyboardInterrupt):
+                o19import.run_p0(self.ctx)
+
+            self.ctx["state"] = o19import.load_state(self.directory.name)
+            recovery = self.ctx["state"]["phases"]["package-recovery"]
+            self.assertEqual(recovery["status"], "in-progress")
+
+            for actual, refusal in ((expected, "Flyway validation failed"),
+                                    (metadata(), "The recovery schema differs")):
+                capture.return_value = actual
+                errors = StringIO()
+                with redirect_stderr(errors), self.assertRaises(SystemExit):
+                    o19import.run_p0(self.ctx)
+                self.assertIn(refusal, errors.getvalue())
+                self.assertIn("journalctl -u carlos-emr-backup.service", errors.getvalue())
+                self.assertIn(recovery["backup_requested_at"], errors.getvalue())
+                self.assertIn("repair the Flyway migration or restore the database and import workspace",
+                              errors.getvalue())
+                self.assertEqual(o19import.load_state(self.directory.name)["inputs"]["target_contract_sha256"], "old")
+
+            capture.return_value = expected
+            o19import.run_p0(self.ctx)
+
+        backup.assert_called_once_with()
+        migrate.assert_called_once_with()
+        state = o19import.load_state(self.directory.name)
+        self.assertTrue(o19import.phase_done(state, "package-recovery"))
+        self.assertEqual(state["inputs"]["target_contract_sha256"], "new")
+
+    def test_older_recovery_without_a_marker_still_explains_a_flyway_refusal(self):
+        self.ctx.update(province="on", dev_target=False)
+        errors = StringIO()
+        with mock.patch.object(o19import, "run_p0_capacity"), \
+                mock.patch.object(schema_contract, "capture", return_value=self.ctx["schema_contract"]["schema"]), \
+                mock.patch.object(o19import.HOST, "pre_copy_schema_contract", return_value=None), \
+                mock.patch.object(o19import.HOST, "pre_billing_schema_contract", return_value=None), \
+                mock.patch.object(o19import.HOST, "flyway_validate", return_value=1), \
+                mock.patch.object(o19import.HOST, "import_schema_upgrade") as migrate, \
+                redirect_stderr(errors), self.assertRaises(SystemExit):
+            o19import.run_p0(self.ctx)
+        migrate.assert_not_called()
+        self.assertIn("Flyway validation failed", errors.getvalue())
+        self.assertIn("use report.txt and `journalctl -u carlos-emr-backup.service`", errors.getvalue())
+        self.assertEqual(self.ctx["state"]["inputs"]["target_contract_sha256"], "old")
 
     def test_partial_copy_never_runs_schema_upgrade(self):
         o19etl.save_progress(self.directory.name,
