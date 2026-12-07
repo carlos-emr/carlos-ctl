@@ -2504,7 +2504,7 @@ class TestOverlengthByteCapacity(unittest.TestCase):
             with self.subTest(last=last):
                 if last == [["3", "18000000"]]:
                     problems = o19etl.width_problems(query, "log", entry, "src", dst, src)
-                    self.assertIn("5 value(s)", problems[0])
+                    self.assertTrue(problems[0].startswith("log.data: 5 value(s)"), problems)
                     self.assertIn("16777215 bytes (longest 20000000 bytes)", problems[0])
                 else:
                     with self.assertRaisesRegex(o19etl.QueryError, r"log\.data \(id 49999\.\.50000\)") as error:

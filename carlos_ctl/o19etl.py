@@ -2896,10 +2896,13 @@ def _width_diagnostic(context, column, src_cols, dest):
 
 def width_problems(query, table, entry, schema, dst_cols, src_cols, repaired=None, archive_schema=None,
                    verified=None, deferred=None, *, diagnostics=None, phase="P4", target_schema=None,
-                   target_table=None):
+                   target_table=None, completed=None):
     """Measure each unresolved width. Within one locked import, P4 can reuse a
     successful P2 count for identical SQL reading an unchanged staged column.
-    Derived expressions are rechecked and no result survives a resume."""
+    Derived expressions are rechecked and no result survives a resume.
+    P2 supplies a list so a later query error cannot discard completed
+    column measurements. A partially scanned column is never added."""
+    problems = [] if completed is None else completed
     direct_counts = set() if diagnostics else None
     proven = [] if diagnostics and diagnostics.verbose else None
     checks = overlength_precheck_sql(table, entry, schema, dst_cols, src_cols, repaired, archive_schema, deferred,
@@ -2914,14 +2917,13 @@ def width_problems(query, table, entry, schema, dst_cols, src_cols, repaired=Non
             diagnostics.record("width_proven", phase=phase, operation="verify width from column definitions",
                                **_width_diagnostic(context, column, src_cols, dst_cols[column]))
     if not checks:
-        return []
+        return problems
     key = entry.get("chunk_by")
     with o19debug.operation(diagnostics, phase, "find width check ranges", {"source_schema": schema,
                             "source_table": table}, key, scope="range discovery") as observed:
         windows = check_windows(query, schema, table, entry, src_cols)
         if observed is not None:
             observed["selected_scope"] = "whole table" if windows == (None,) else "ID ranges"
-    problems = []
     for column, sql in checks:
         label = table + "." + column
         total, longest, first = 0, 0, ""
