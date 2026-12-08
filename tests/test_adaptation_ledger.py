@@ -8,6 +8,8 @@ Run (from the repository root):
     python3 -m unittest tests.test_adaptation_ledger -v
 """
 
+import contextlib
+import io
 import json
 import os
 import stat
@@ -449,6 +451,73 @@ class TestTheLedgerIsWrittenAtP2(unittest.TestCase):
             self.assertFalse(os.path.exists(
                 os.path.join(d, o19ledger.TEXT_FILE)))
 
+    @staticmethod
+    def cannot_start(sql, db=None):
+        """ctx["query"] when the database client cannot be started at all:
+        util.run starts it with subprocess, so the failure is an OSError,
+        which no query wrapper turns into a RuntimeError."""
+        raise FileNotFoundError(2, "No such file or directory", "mariadb")
+
+    def test_a_client_that_cannot_start_is_logged_not_fatal(self):
+        with tempfile.TemporaryDirectory() as d:
+            # an earlier run's pair must not stand in for this run's
+            for name in (o19ledger.TEXT_FILE, o19ledger.JSON_FILE):
+                with open(os.path.join(d, name), "w") as fh:
+                    fh.write("stale")
+            ctx = {"query": self.cannot_start, "state_dir": d,
+                   "province": "on", "diagnostics": self.trace(d, False)}
+            with mock.patch.object(o19debug, "warn"), \
+                    mock.patch.object(o19import, "log") as log:
+                self.assertIsNone(o19import.write_adaptation_ledger(
+                    ctx, {"findings": []}))
+            self.assertEqual(
+                log.call_args[0][0],
+                "adaptation ledger not written: could not read the staged "
+                "column definitions ([Errno 2] No such file or directory: "
+                "'mariadb')")
+            for name in (o19ledger.TEXT_FILE, o19ledger.JSON_FILE):
+                self.assertFalse(os.path.exists(os.path.join(d, name)))
+            failed = [e for e in self.events(d) if e["event"] == "failed"]
+            self.assertEqual([(e["operation"], e["exception"]) for e in failed],
+                             [("read staged column definitions for the "
+                               "adaptation ledger", "FileNotFoundError")])
+            with open(os.path.join(d, "report.txt")) as fh:
+                self.assertIn("== P2 adaptation ledger ==\nnot written: the "
+                              "staged column definitions could not be read",
+                              fh.read())
+
+    def test_p2_records_its_verdict_when_the_ledger_cannot_be_read(self):
+        # the ledger explains the plan and decides nothing: a client that
+        # fails to start for its one read must not cost the run its verdict
+        report = {"verdict": "go", "exit_code": 0, "acknowledged": [],
+                  "required_accepts": [], "findings": []}
+        with tempfile.TemporaryDirectory() as d:
+            ctx = {"state_dir": d, "state": {"phases": {}},
+                   "query": lambda sql, db=None: [], "province": "on",
+                   "accepted": [], "properties": None, "dry_run": True}
+            out = io.StringIO()
+            with mock.patch.object(o19import.o19_preflight, "run_checks",
+                                   lambda *a, **k: report), \
+                    mock.patch.object(o19import.o19_preflight, "render_text",
+                                      lambda r: "PREFLIGHT TEXT\n"), \
+                    mock.patch.object(o19import, "preflight_width_problems",
+                                      return_value=[]), \
+                    mock.patch.object(o19etl, "introspect_columns",
+                                      side_effect=lambda query, schema:
+                                      self.cannot_start("")), \
+                    mock.patch.object(o19import, "content_transfer_check",
+                                      lambda ctx: {"summary": "clean"}), \
+                    mock.patch.object(o19import, "report_content_transfer",
+                                      lambda ctx, content: None), \
+                    mock.patch.object(o19import, "log"), \
+                    contextlib.redirect_stdout(out):
+                returned = o19import.run_p2(ctx)
+            self.assertEqual(returned["verdict"], "go")
+            self.assertEqual(out.getvalue(), "PREFLIGHT TEXT\n")
+            with open(os.path.join(d, "report.txt")) as fh:
+                text = fh.read()
+            self.assertIn("== P2 adaptation ledger ==\nnot written", text)
+            self.assertIn("== P2 preflight ==\nverdict: go;", text)
 
     def test_a_ledger_that_cannot_be_built_is_logged_not_fatal(self):
         with tempfile.TemporaryDirectory() as d:

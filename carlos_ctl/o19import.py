@@ -1893,8 +1893,9 @@ def write_adaptation_ledger(ctx, report: Dict) -> Optional[Dict]:
     record like any other P2 database operation.
 
     Never fatal. The ledger explains the plan; it decides nothing, and a
-    run must not die for want of an explanation. A metadata read, a build
-    or a write that fails is logged, and the run goes on without one."""
+    run must not die for want of an explanation. A metadata read (the
+    client failing to start included), a build or a write that fails is
+    logged, and the run goes on without one."""
     paths = [os.path.join(ctx["state_dir"], name)
              for name in (o19ledger.JSON_FILE, o19ledger.TEXT_FILE)]
     diagnostics = ctx.get("diagnostics")
@@ -1919,7 +1920,10 @@ def write_adaptation_ledger(ctx, report: Dict) -> Optional[Dict]:
         with o19debug.operation(diagnostics, "P2", "read staged column definitions for the adaptation ledger",
                                 {"source_schema": STAGING_SCHEMA}):
             staged = o19etl.introspect_columns(ctx["query"], STAGING_SCHEMA)
-    except (RuntimeError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
+        # OSError: the database client could not be started at all
+        # (util.run's subprocess), which the query wrapper does not turn
+        # into a RuntimeError
         discard()
         log("adaptation ledger not written: could not read the staged "
             "column definitions ({0})".format(o19etl._query_reason(exc)))

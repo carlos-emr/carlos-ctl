@@ -19,10 +19,14 @@ and what becomes of it in one place, rather than piece it together from
 the preflight, the ETL's report lines and the manifest.
 
 Decisions, never data: the ledger names tables, columns, declared types
-and dated OSCAR scripts. It reads no row and holds no value, so it can be
-shared with whoever has to rule on a column. Its text shows each of those
-through o19etl.printable, since a dump's names and ENUM members can carry
-any character.
+and dated OSCAR scripts, and reads no row. The text is the one to share
+with whoever has to rule on a column: it shows every name through
+o19etl.printable, since a dump's names can carry any character, and every
+declared type through o19etl._shown_type, which gives an ENUM or SET by
+its kind and member count, never its members -- a member can be a value.
+The JSON records each adaptive and refused column's declarations as the
+server reports them, members included, for diagnosis. Both are written
+private to root, like every file of the import's state directory.
 
 Everything here is computed by the functions the copy itself uses
 (o19etl.effective_entry, adaptive_columns, unknown_columns), so the
@@ -80,9 +84,11 @@ def _preserved_as(table: str, entry: dict, col: str, shadow: str,
 
 def _typed(decision: dict, row: dict) -> dict:
     """An adaptive decision's two declarations on its ledger row -- each
-    side's type and nullability (None where it does not say), and whether
-    CARLOS reads the column as a Java primitive -- and the source's
-    character set where it has one (it decides a TEXT column)."""
+    side's type, as the server reports it (an ENUM's or SET's members
+    included, for the JSON alone: the text shows the row's reason), and
+    nullability (None where it does not say), and whether CARLOS reads
+    the column as a Java primitive -- and the source's character set
+    where it has one (it decides a TEXT column)."""
     row.update(source_type=decision["source_type"],
                source_nullable=decision.get("source_nullable"),
                carlos_type=decision["carlos_type"],

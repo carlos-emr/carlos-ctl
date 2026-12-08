@@ -734,10 +734,14 @@ and completion of these operations. Follow a long-running check with
 Each attempt has its own ID and records the installed carlos-ctl and
 carlos-emr versions. Records include UTC time, elapsed seconds,
 schema, table and column names, and the inclusive key range when applicable.
-A resumed copy reports its last recorded checkpoint. Records of an
-operation on a table with columns filled by the adaptive rule name those
-columns with their source column, declarations, character set and the
-dated OSCAR script CARLOS has them from;
+A resumed copy reports its last recorded checkpoint. Records of the
+operations that read or write the column values of a table with columns
+filled by the adaptive rule (its copy and its copied\-value checks) name
+every such column with its source column, declarations (an ENUM or SET
+by its kind alone), character set and the dated OSCAR script CARLOS has
+it from; a width check's record names only its own column, if that
+column is adaptive, and an operation on schema metadata, row counts or a
+range's bounds names none;
 .B \-\-debug
 also records the adaptation ledger's decisions at P2
 .RB ( adaptation_planned ).
@@ -899,7 +903,10 @@ ENUM or SET only with the same members, each spelled exactly; so the
 width check can never refuse it) and the copy changes none of them (a
 nullable source never goes into a column CARLOS declares NOT NULL or
 reads as a Java primitive, and a date never into a nullable one, where
-a zero date would become NULL); the
+a zero date would become NULL); P4 refuses, before its first write, a
+target that declares such a column so that a value would change, as a
+development or hand\-altered database can (another type or
+nullability, or text not in utf8mb4); the
 preflight lists those
 .RB ( adaptive-columns )
 and the same\-named columns it leaves to this sign-off
@@ -1098,7 +1105,8 @@ continues from),
 .I report.txt
 (the running phase log, with the adaptation ledger's summary at P2,
 the adaptive columns P4 plans to fill or archive, and any of those the
-target declares otherwise than the manifest the plan was decided from),
+target declares otherwise than the manifest the plan was decided from
+while still taking every value unchanged),
 .I import-debug.jsonl
 (database diagnostics from the run and its attempts),
 .I preflight.txt
@@ -1113,7 +1121,11 @@ for each table copied or merged, for every column of it that is not a
 routine copy, with the decision
 and why \(em copied into CARLOS's same\-named column, needing a ruling,
 archived, dropped or absent \(em and the source's OSCAR patch level;
-names, types and dated scripts, never a row value),
+names, types and dated scripts, never a row value; the text gives a
+declared ENUM or SET by its kind and member count, as the console,
+.I report.txt
+and the preflight report do, and the JSON its members, which can be
+values),
 .I preflight-documents-details.txt
 (the root\-only list of missing source files found during preflight),
 .I o19-digests.json

@@ -577,6 +577,11 @@ class TestTheAdaptiveRuleIsTheSameRule(unittest.TestCase):
                              o19etl._shown_type(text), repr(text))
             self.assertEqual(o19_preflight.printable(text),
                              o19etl.printable(text), repr(text))
+            if str(text).strip().lower().startswith(("enum", "set")):
+                # by kind and member count: a member can be a value
+                for quote in ("'", '"'):
+                    self.assertNotIn(quote, o19etl._shown_type(text),
+                                     repr(text))
 
     def test_both_sides_copy_and_call_unknown_the_same_columns(self):
         for entry in self.ENTRIES:

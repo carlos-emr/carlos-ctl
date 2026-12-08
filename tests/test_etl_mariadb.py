@@ -297,10 +297,55 @@ class TestCopyMariaDB(unittest.TestCase):
         entry, _notes = o19etl.effective_entry("sample", self.entry, source)
         self.assertEqual(entry["cols"], ["id", "name"])
         self.assertNotIn(o19debug.ADAPTIVE_ENTRY_KEY, entry)
+        # by kind and member count: a member can be a value, and the
+        # report reaches the console and report.txt
         self.assertEqual(o19etl.adaptive_report_lines("sample", self.entry, source), [
-            "sample.kind: not to be filled from the dump's kind (an enum('Not Set','Yes') "
-            "value would be converted to fit CARLOS's enum('NotSet','Yes')); "
+            "sample.kind: not to be filled from the dump's kind (an enum (2 members) "
+            "is copied only into one that lists the same members in the same order, "
+            "each spelled the same, and CARLOS's enum (2 members) does not); "
             "to be archived as an unknown column instead"])
+
+    def test_should_refuse_a_target_that_would_store_a_value_otherwise(self):
+        # the rule decides from the manifest; P4 puts THIS target's own
+        # declaration, as the server reports it, to the same tests
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code VARCHAR(20) NOT NULL "
+                   "DEFAULT '', ADD COLUMN fine VARCHAR(40), ADD COLUMN note "
+                   "VARCHAR(40) CHARACTER SET latin1, ADD COLUMN tag VARCHAR(10), "
+                   "ADD COLUMN wide VARCHAR(80)".format(self.dst))
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code VARCHAR(20), ADD COLUMN "
+                   "fine VARCHAR(40), ADD COLUMN note VARCHAR(40), ADD COLUMN tag "
+                   "VARCHAR(20), ADD COLUMN wide VARCHAR(40)".format(self.src))
+        self.entry["adaptive"] = dict(
+            (c, {"origin": "", "type": t, "nullable": True})
+            for c, t in (("code", "varchar(20)"), ("fine", "varchar(40)"),
+                         ("note", "varchar(40)"), ("tag", "varchar(20)"),
+                         ("wide", "varchar(40)")))
+        source = o19etl.introspect_columns(self.plain, self.src)["sample"]
+        target = o19etl.introspect_columns(self.plain, self.dst)["sample"]
+        entry, _notes = o19etl.effective_entry("sample", self.entry, source)
+        self.assertEqual(entry["cols"], ["id", "name", "code", "fine", "note", "tag", "wide"])
+        where = (". Import into a CARLOS database at the schema the installed "
+                 "manifest describes")
+        self.assertEqual(o19etl.adaptive_target_refusals("sample", entry, target), [
+            "sample.code: the adaptive rule planned to fill it from the dump's code as "
+            "the manifest declares it, varchar(20) NULL, but this target declares it "
+            "varchar(20) NOT NULL: a nullable varchar(20) can hold NULL, and CARLOS's "
+            "varchar(20) NOT NULL cannot" + where,
+            "sample.note: the adaptive rule planned to fill it from the dump's note as "
+            "the manifest declares it, varchar(40) NULL, but this target declares it "
+            "varchar(40) CHARACTER SET latin1 NULL: the adaptive rule copies text only "
+            "into utf8mb4, as CARLOS declares it, which stores any character as it "
+            "was, and this target stores it in latin1" + where,
+            "sample.tag: the adaptive rule planned to fill it from the dump's tag as "
+            "the manifest declares it, varchar(20) NULL, but this target declares it "
+            "varchar(10) NULL: a varchar(20) can hold values CARLOS's varchar(10) "
+            "cannot" + where])
+        # a wider column takes every value as it was: reported, not refused
+        self.assertEqual(o19etl.adaptive_drift_lines("sample", entry, target), [
+            "sample.wide: this target declares it varchar(80) NULL, not the "
+            "manifest's varchar(40) NULL, which the adaptive rule decided from; "
+            "every value still arrives unchanged, and the copy writes it as this "
+            "target declares it"])
 
     def test_should_fill_an_enum_whose_members_are_spelled_the_same(self):
         # the same members, here in latin1 into utf8mb4: every value arrives

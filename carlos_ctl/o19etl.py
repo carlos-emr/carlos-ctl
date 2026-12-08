@@ -2122,6 +2122,13 @@ ADAPTIVE_MAX_CHAR_BYTES = 4
 #: one) is counted at ADAPTIVE_MAX_CHAR_BYTES for each byte it stores: a
 #: latin1 byte can become three in utf8mb4.
 ADAPTIVE_UTF8_CHARSETS = {"utf8mb4": 4, "utf8mb3": 3, "utf8": 3}
+#: the character set CARLOS declares every text column the adaptive rule
+#: fills in (its physical schema contract; CARLOS's manifest integrity
+#: test holds every adaptive text ruling to it). _text_capacity counts a
+#: TEXT's bytes in it, and it stores any character of any source as it
+#: was, so P4 refuses a target that declares such a column in another
+#: (adaptive_target_refusal).
+ADAPTIVE_TARGET_CHARSET = "utf8mb4"
 #: the types whose zero value (`0000-00-00`) the copy stores as NULL when
 #: CARLOS's column is nullable (sanitize_expr), so adaptive_value_refusal
 #: keeps them on the archive path there
@@ -2151,13 +2158,12 @@ def printable(text):
     return "".join(out)
 
 
-def _value_list(text):
-    """The `('a','b')` of an ENUM or SET declaration in one spelling: each
-    member exactly as stored -- case, inner spaces and all -- quoted the
+def _value_members(text):
+    """The members of an ENUM or SET declaration's `('a','b')`, each
+    exactly as stored -- case, inner spaces and all -- whether written the
     way information_schema's COLUMN_TYPE quotes it (`''` for a quote,
-    `\\\\` for a backslash), with nothing between the members. A list
-    written in DDL (`enum('a', "b")`) reads the same. None when the list
-    is not one this can read.
+    `\\\\` for a backslash) or in DDL (`enum('a', "b")`). None when the
+    list is not one this can read.
 
     The members are values: two declarations hold the same ones only when
     every member matches character for character, so nothing here may
@@ -2201,6 +2207,17 @@ def _value_list(text):
         if text[i] != ",":
             return None
         i += 1
+    return members
+
+
+def _value_list(text):
+    """The `('a','b')` of an ENUM or SET declaration in one spelling: its
+    members (_value_members) quoted the way information_schema's
+    COLUMN_TYPE quotes them, with nothing between them. None when the
+    list is not one this can read."""
+    members = _value_members(text)
+    if members is None:
+        return None
     return "(" + ",".join("'" + m.replace("\\", "\\\\").replace("'", "''") + "'"
                           for m in members) + ")"
 
@@ -2228,13 +2245,22 @@ def _type_parts(column_type):
 
 
 def _shown_type(column_type):
-    """A declaration as the refusal reasons show it: on one line with its
-    words single-spaced, except the members of an ENUM or SET, which are
-    shown as declared (`'Not  Set'` keeps both spaces) but for a control
-    character, which is shown as its escape (printable)."""
-    base, rest, _unsigned = _type_parts(column_type)
+    """A declaration as the refusal reasons, the run report and the
+    ledger's text show it: on one line with its words single-spaced, a
+    control character written as its escape (printable). An ENUM or SET
+    is shown by its kind and how many members it lists, never by them:
+    its members can be values (o19debug.declared_type keeps them out of
+    the trace for the same reason), and this text reaches the console,
+    report.txt and the preflight's printed report. The declarations
+    themselves are recorded in adaptation-ledger.json, which is
+    root-only."""
+    base, _rest, _unsigned = _type_parts(column_type)
     if base in ("enum", "set"):
-        return printable(base + rest)
+        members = _value_members(str(column_type or "").strip()[len(base):])
+        if members is None:
+            return base + " (a member list this cannot read)"
+        return "{0} ({1} member{2})".format(
+            base, len(members), "" if len(members) == 1 else "s")
     return printable(" ".join(str(column_type).split()))
 
 
@@ -2342,6 +2368,12 @@ def adaptive_type_refusal(source_type, carlos_type, source_charset=None):
         return None if fits else wider
     if (s_base, s_rest, s_unsigned) == (t_base, t_rest, t_unsigned):
         return None
+    if s_base in ("enum", "set") and s_base == t_base:
+        # shown by kind and count, never by member (_shown_type), so this
+        # says what the rule asks of the members, not which one differs
+        return ("{0} is copied only into one that lists the same members "
+                "in the same order, each spelled the same, and CARLOS's "
+                "{1} does not".format(_a(source), carlos))
     return "{0} value would be converted to fit CARLOS's {1}".format(
         _a(source), carlos)
 
@@ -2499,9 +2531,10 @@ def adaptive_report_lines(table: str, entry: dict,
     """The run report's account of one table's adaptive columns, written
     before any copy runs and so worded as the plan: each the copy is to
     fill, with both types and the script CARLOS has it from, and each it
-    is to leave to the archive path, with why. Names and types only, each
-    shown through printable: a dump's names and ENUM members reach this
-    report as they were declared."""
+    is to leave to the archive path, with why. Names and types only: a
+    name is shown through printable, a type through _shown_type, which
+    gives an ENUM or SET as its kind and member count, never its members
+    (they can be values)."""
     lines = []
     for d in adaptive_decisions(entry, src_cols):
         if d["refusal"] is None:
@@ -2522,9 +2555,13 @@ def adaptive_report_lines(table: str, entry: dict,
     return lines
 
 
-def _declared(column_type, nullable) -> str:
-    """A CARLOS column's declaration as the drift lines show it."""
+def _declared(column_type, nullable, charset=None) -> str:
+    """A CARLOS column's declaration as the drift lines and the target
+    refusals show it, with the character set when one is given (only
+    when it is what differs)."""
     shown = _shown_type(column_type or "") or "no type"
+    if charset:
+        shown += " CHARACTER SET " + printable(charset)
     if nullable is True:
         return shown + " NULL"
     if nullable is False:
@@ -2532,21 +2569,121 @@ def _declared(column_type, nullable) -> str:
     return shown
 
 
+def adaptive_target_refusal(rule: dict, live: dict) -> Optional[str]:
+    """Why THIS target's declaration of a column the adaptive rule fills
+    would change a value the dump's column can hold; None when every
+    value arrives as it was. `rule` is the column's record in
+    effective_entry's ADAPTIVE_ENTRY_KEY map, `live` the target column as
+    introspect_columns reads it.
+
+    The rule is decided from the manifest, so the preflight and P4 plan
+    the same copy (adaptive_decisions). The copy, though, writes into the
+    target as the target declares it: its type and nullability decide
+    what sanitize_expr does with a NULL or a zero date, and its character
+    set what a character is stored as. A target that is not the schema
+    the manifest describes -- a development one, or one altered by hand
+    -- can declare the column so that a value would change, the one
+    thing the rule exists to rule out. So the target's own declaration
+    is put to the same tests: adaptive_type_refusal, then
+    adaptive_value_refusal with the target's nullability and the
+    manifest's entity mapping (`primitive` is CARLOS's code, not its
+    schema). A text column must also be in ADAPTIVE_TARGET_CHARSET, as
+    CARLOS declares it, since that is what _text_capacity counted in; one
+    whose character set the target does not report is refused too, as a
+    server always reports one."""
+    source_type = rule.get("source_type") or ""
+    live_type = (live.get("column_type") or "").strip()
+    if not _type_parts(live_type)[0]:
+        return "this target does not report its type"
+    reason = adaptive_type_refusal(source_type, live_type,
+                                   rule.get("source_charset"))
+    if reason is not None:
+        return reason
+    live_null = live.get("nullable")
+    if live_null not in (True, False):
+        live_null = rule.get("carlos_nullable")
+    reason = adaptive_value_refusal(
+        source_type, live_type, rule.get("source_nullable"),
+        {"nullable": live_null,
+         "primitive": rule.get("carlos_primitive") is True})
+    if reason is not None:
+        return reason
+    if _type_parts(live_type)[0] in ADAPTIVE_TEXT_TYPES:
+        charset = str(live.get("charset") or "").lower()
+        if charset != ADAPTIVE_TARGET_CHARSET:
+            return ("the adaptive rule copies text only into {0}, as CARLOS "
+                    "declares it, which stores any character as it was, "
+                    "and this target {1}".format(
+                        ADAPTIVE_TARGET_CHARSET,
+                        "stores it in " + printable(charset) if charset
+                        else "does not report its character set"))
+    return None
+
+
+def _target_charset_shown(live: dict) -> Optional[str]:
+    """A text target column's character set when it is not the one the
+    adaptive rule copies into, for _declared; None otherwise."""
+    charset = str(live.get("charset") or "").lower()
+    if (_type_parts(live.get("column_type") or "")[0] in ADAPTIVE_TEXT_TYPES
+            and charset and charset != ADAPTIVE_TARGET_CHARSET):
+        return charset
+    return None
+
+
+def _adaptive_targets(entry: dict, dst_cols: Dict[str, dict]):
+    """(CARLOS column, its ADAPTIVE_ENTRY_KEY record, the target column)
+    for each column the adaptive rule fills that this target has, in
+    column order. One the target lacks is refused by
+    etl_precheck_problems' manifest-column check."""
+    lower = {c.lower(): c for c in dst_cols}
+    for col, rule in sorted((entry.get(o19debug.ADAPTIVE_ENTRY_KEY)
+                             or {}).items()):
+        live = dst_cols.get(lower.get(col.lower(), col))
+        if isinstance(rule, dict) and isinstance(live, dict):
+            yield col, rule, live
+
+
+def adaptive_target_refusals(table: str, entry: dict,
+                             dst_cols: Dict[str, dict]) -> List[str]:
+    """etl_precheck_problems' lines for the columns the adaptive rule
+    fills (effective_entry) that THIS target declares so that a value
+    would change (adaptive_target_refusal). P4 refuses them before its
+    first write rather than copy them otherwise than planned: the
+    preflight told the operator each arrives unchanged, and moving one
+    to the archive path here would archive a column the operator's
+    sign-off never covered."""
+    lines = []
+    for col, rule, live in _adaptive_targets(entry, dst_cols):
+        reason = adaptive_target_refusal(rule, live)
+        if reason is None:
+            continue
+        lines.append(
+            "{0}.{1}: the adaptive rule planned to fill it from the dump's "
+            "{2} as the manifest declares it, {3}, but this target declares "
+            "it {4}: {5}. Import into a CARLOS database at the schema the "
+            "installed manifest describes".format(
+                table, col, printable(rule.get("source_column") or col),
+                _declared(rule.get("carlos_type"),
+                          rule.get("carlos_nullable")),
+                _declared(live.get("column_type"), live.get("nullable"),
+                          _target_charset_shown(live)),
+                reason))
+    return lines
+
+
 def adaptive_drift_lines(table: str, entry: dict,
                          dst_cols: Dict[str, dict]) -> List[str]:
     """One line for each column the adaptive rule fills (effective_entry)
     whose declaration on THIS target is not the one the manifest gave the
-    rule: its type, or a nullability the manifest states. The rule is
-    decided from the manifest, so a rehearsal plans what a packaged import
-    plans, but the copy's sanitizers (sanitize_expr) follow the target: a
-    target that differs, as a development one can, may store a NULL or a
-    zero date otherwise than the rule assumed, and the report says so."""
+    rule, but still takes every value unchanged: its type, or a
+    nullability the manifest states. The rule is decided from the
+    manifest, so a rehearsal plans what a packaged import plans, but the
+    copy's sanitizers (sanitize_expr) follow the target. A difference
+    that would change a value is not one of these: P4 refuses it before
+    its first write (adaptive_target_refusals)."""
     lines = []
-    lower = {c.lower(): c for c in dst_cols}
-    for col, d in sorted((entry.get(o19debug.ADAPTIVE_ENTRY_KEY)
-                          or {}).items()):
-        live = dst_cols.get(lower.get(col.lower(), col))
-        if not isinstance(live, dict):
+    for col, d, live in _adaptive_targets(entry, dst_cols):
+        if adaptive_target_refusal(d, live) is not None:
             continue
         manifest_null = d.get("carlos_nullable")
         live_null = live.get("nullable")
@@ -2563,8 +2700,9 @@ def adaptive_drift_lines(table: str, entry: dict,
         if type_differs or null_differs:
             lines.append(
                 "{0}.{1}: this target declares it {2}, not the manifest's "
-                "{3}, which the adaptive rule decided from; the copy writes "
-                "it as this target declares it".format(
+                "{3}, which the adaptive rule decided from; every value "
+                "still arrives unchanged, and the copy writes it as this "
+                "target declares it".format(
                     table, col, _declared(live_type, live_null),
                     _declared(d.get("carlos_type"), manifest_null)))
     return lines
@@ -3988,6 +4126,10 @@ def etl_precheck_problems(ctx, plain, query, src_schema: str,
             problems.append("{0}: manifest column(s) not in the target "
                             "schema: {1}".format(table, ", ".join(absent)))
             continue
+        # a column the adaptive rule fills, declared on this target so
+        # that a value would change (adaptive_target_refusal)
+        problems.extend(adaptive_target_refusals(table, entry,
+                                                 dst_info[table]))
         gone = missing_merge_keys(entry, src_info[table])
         if gone:
             problems.append(
@@ -5250,6 +5392,8 @@ def run_etl(ctx, make_password_hash: Callable[[], Tuple[str, str, str]]):
                    filled, len(adaptive_lines) - filled)
                + "\n  ".join(adaptive_lines))
     if drift_lines:
+        # differences that change no value; one that would is refused
+        # among the pre-checks below (adaptive_target_refusals)
         report("adaptive columns this target declares otherwise than the "
                "manifest ({0}):\n  ".format(len(drift_lines))
                + "\n  ".join(drift_lines))

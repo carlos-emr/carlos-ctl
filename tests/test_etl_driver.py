@@ -1029,22 +1029,80 @@ class TestTheEtlSummary(EtlDriverBase):
                       self.report_text(lines))
 
 
+class DeclaredDb(FakeDb):
+    """A FakeDb that declares chosen columns otherwise than its default
+    varchar(255): {(schema, table, column): (COLUMN_TYPE, character set)},
+    the character set None for one the server does not report."""
+
+    def __init__(self, declared=None, **over):
+        self.declared = dict(declared or {})
+        super().__init__(**over)
+
+    def _information_schema(self, sql):
+        schema = re.search(r"TABLE_SCHEMA = '([^']+)'", sql).group(1)
+        rows = super()._information_schema(sql)
+        for row in rows:
+            declared = self.declared.get((schema, row[0], row[1]))
+            if declared is None:
+                continue
+            column_type, charset = declared
+            length = re.match(r"\w+\((\d+)\)", column_type)
+            chars = int(length.group(1)) if length else 0
+            row[2:4] = [column_type.split("(")[0].lower(), column_type]
+            row[5], row[8] = chars, chars * 4
+            row.extend([charset or "",
+                        charset + "_general_ci" if charset else ""])
+        return rows
+
+
 class TestAdaptiveColumnsInTheReport(EtlDriverBase):
     """A column of another OSCAR line that CARLOS has by name: the P4
     report says what the copy filled from the dump and what it archived
-    instead, beside the patch-level notes, and the copy writes it."""
+    instead, beside the patch-level notes, and the copy writes it. A
+    target that declares such a column so that a value would change is
+    refused before the first write."""
 
-    def adapted(self, carlos_type, carlos_nullable=True, not_null=()):
-        tables = dict(MANIFEST, AppDefinition={
+    def manifest(self, carlos_type, carlos_nullable=True):
+        return dict(MANIFEST, AppDefinition={
             "class": "copy", "cols": ["id", "name"],
             "adaptive": {"code": {"origin": "update-2018-01-08.sql",
                                   "type": carlos_type,
                                   "nullable": carlos_nullable}}})
+
+    def adaptive_db(self, not_null=(), target_type="varchar(255)",
+                    target_charset="utf8mb4"):
         src = dict(SRC_COLUMNS, AppDefinition=["id", "name", "code"])
         dst = dict(DST_COLUMNS, AppDefinition=["id", "name", "code"])
-        with mock.patch.object(o19map_schema, "TABLES", tables):
-            return self.run_etl(src_columns=src, dst_columns=dst,
-                                not_null=not_null)
+        return DeclaredDb(
+            src_columns=src, dst_columns=dst, not_null=not_null,
+            declared={(DST, "AppDefinition", "code"): (target_type,
+                                                        target_charset)})
+
+    def adapted(self, carlos_type, carlos_nullable=True, not_null=(),
+                **target):
+        db = self.adaptive_db(not_null, **target)
+        with mock.patch.object(o19map_schema, "TABLES",
+                               self.manifest(carlos_type, carlos_nullable)):
+            return self.run_etl(db=db)
+
+    def refused(self, carlos_type, carlos_nullable=True, not_null=(),
+                **target):
+        """What a run that must refuse says, after checking it wrote
+        nothing."""
+        db = self.adaptive_db(not_null, **target)
+        error = io.StringIO()
+        with mock.patch.object(o19map_schema, "TABLES",
+                               self.manifest(carlos_type, carlos_nullable)), \
+                contextlib.redirect_stderr(error), \
+                self.assertRaises(SystemExit):
+            self.run_etl(db=db)
+        # the pre-checks' one statement of that kind, twin_capacity_problems'
+        # probe, is a TEMPORARY table: no other connection or schema sees it
+        self.assertEqual([w for w in db.writes if w.startswith((
+            "INSERT", "DELETE", "UPDATE", "CREATE", "DROP", "TRUNCATE",
+            "RENAME", "ALTER")) and not w.startswith(
+                "CREATE TEMPORARY TABLE")], [], "a pre-check refusal wrote")
+        return error.getvalue()
 
     def copy_of(self, db):
         return self.writes_matching(
@@ -1096,7 +1154,8 @@ class TestAdaptiveColumnsInTheReport(EtlDriverBase):
 
     def test_a_target_that_differs_from_the_manifest_is_reported(self):
         # decided from the manifest (NOT NULL), written to a target that
-        # declares the column nullable: the plan stands, and says so
+        # declares the column nullable: from a source that holds no NULL
+        # no value changes, so the plan stands, and says so
         db, lines, _counts = self.adapted(
             "varchar(255)", carlos_nullable=False,
             not_null={(SRC, "AppDefinition", "code")})
@@ -1105,9 +1164,45 @@ class TestAdaptiveColumnsInTheReport(EtlDriverBase):
             "manifest (1):\n"
             "  AppDefinition.code: this target declares it varchar(255) "
             "NULL, not the manifest's varchar(255) NOT NULL, which the "
-            "adaptive rule decided from; the copy writes it as this target "
-            "declares it", self.report_text(lines))
+            "adaptive rule decided from; every value still arrives "
+            "unchanged, and the copy writes it as this target declares it",
+            self.report_text(lines))
         self.assertEqual(len(self.copy_of(db)), 1, db.writes)
+
+    def test_a_target_too_narrow_is_refused_before_any_write(self):
+        said = self.refused("varchar(255)", target_type="varchar(100)")
+        self.assertIn(
+            "  AppDefinition.code: the adaptive rule planned to fill it "
+            "from the dump's code as the manifest declares it, "
+            "varchar(255) NULL, but this target declares it varchar(100) "
+            "NULL: a varchar(255) can hold values CARLOS's varchar(100) "
+            "cannot. Import into a CARLOS database at the schema the "
+            "installed manifest describes", said)
+
+    def test_a_target_that_would_fill_a_null_is_refused_before_any_write(self):
+        # the dump's column and the manifest's are both nullable; this
+        # target's NOT NULL would store the type's zero in place of NULL
+        said = self.refused("varchar(255)",
+                            not_null={(DST, "AppDefinition", "code")})
+        self.assertIn(
+            "  AppDefinition.code: the adaptive rule planned to fill it "
+            "from the dump's code as the manifest declares it, "
+            "varchar(255) NULL, but this target declares it varchar(255) "
+            "NOT NULL: a nullable varchar(255) can hold NULL, and CARLOS's "
+            "varchar(255) NOT NULL cannot.", said)
+
+    def test_a_target_in_another_character_set_is_refused(self):
+        for charset, what in (("latin1", "stores it in latin1"),
+                              (None, "does not report its character set")):
+            with self.subTest(charset=charset):
+                said = self.refused("varchar(255)", target_charset=charset)
+                self.assertIn(
+                    "the adaptive rule copies text only into utf8mb4, as "
+                    "CARLOS declares it, which stores any character as it "
+                    "was, and this target " + what, said)
+        self.assertIn("this target declares it varchar(255) CHARACTER SET "
+                      "latin1 NULL", self.refused("varchar(255)",
+                                                  target_charset="latin1"))
 
     def test_a_required_source_fills_a_required_column(self):
         db, lines, _counts = self.adapted(

@@ -249,17 +249,36 @@ class TestAdaptiveTypeOk(unittest.TestCase):
         self.assertEqual(why("int(10)  unsigned", "int(11)"),
                          "an int(10) unsigned can hold values CARLOS's "
                          "int(11) cannot")
+        # an ENUM or SET by its kind and member count, never a member:
+        # a member can be a value, and a reason reaches the console, the
+        # run report and the preflight's printed report
         self.assertEqual(why("enum('a')", "enum('b')"),
-                         "an enum('a') value would be converted to fit "
-                         "CARLOS's enum('b')")
-        # the members as they are, so the two lists can be told apart,
-        # in the one spelling whatever the list's own spacing and quotes
+                         "an enum (1 member) is copied only into one that "
+                         "lists the same members in the same order, each "
+                         "spelled the same, and CARLOS's enum (1 member) "
+                         "does not")
         self.assertEqual(why("enum('Not  Set', 'Yes')", "enum('Not Set','Yes')"),
-                         "an enum('Not  Set','Yes') value would be converted "
-                         "to fit CARLOS's enum('Not Set','Yes')")
+                         "an enum (2 members) is copied only into one that "
+                         "lists the same members in the same order, each "
+                         "spelled the same, and CARLOS's enum (2 members) "
+                         "does not")
         self.assertEqual(why('SET("a", "b")', "set('a','c')"),
-                         "a set('a','b') value would be converted to fit "
-                         "CARLOS's set('a','c')")
+                         "a set (2 members) is copied only into one that "
+                         "lists the same members in the same order, each "
+                         "spelled the same, and CARLOS's set (2 members) "
+                         "does not")
+        self.assertEqual(why("set('a','b')", "enum('a','b')"),
+                         "a set (2 members) value would be converted to fit "
+                         "CARLOS's enum (2 members)")
+        self.assertEqual(why("enum('a'", "enum('a')"),
+                         "an enum (a member list this cannot read) is copied "
+                         "only into one that lists the same members in the "
+                         "same order, each spelled the same, and CARLOS's "
+                         "enum (1 member) does not")
+        for member in ("Not  Set", "Not Set", "'a'", '"a"', "'c'"):
+            for pair in (("enum('Not  Set', 'Yes')", "enum('Not Set','Yes')"),
+                         ('SET("a", "b")', "set('a','c')")):
+                self.assertNotIn(member, why(*pair))
         self.assertEqual(why("int(11)   zerofill", "int(11)"),
                          "an int(11) zerofill can hold values CARLOS's "
                          "int(11) cannot")
@@ -390,32 +409,132 @@ class TestTheValueRule(unittest.TestCase):
         self.assertEqual(o19etl.adaptive_columns(entry, required),
                          [("flag", "flag")])
 
-    def test_a_target_that_differs_from_the_manifest_is_named(self):
+    @staticmethod
+    def planned(source_type, carlos_type, source_nullable=True,
+                carlos_nullable=True, source_charset=None, primitive=False):
+        """One column's record in effective_entry's ADAPTIVE_ENTRY_KEY map,
+        as the rule leaves it for a column it fills."""
+        return {"source_column": "c", "source_type": source_type,
+                "source_charset": source_charset,
+                "source_nullable": source_nullable,
+                "carlos_type": carlos_type,
+                "carlos_nullable": carlos_nullable,
+                "carlos_primitive": primitive, "origin": ""}
+
+    @staticmethod
+    def target(column_type, nullable=True, charset="utf8mb4"):
+        """A target column as introspect_columns reads it; text columns in
+        CARLOS's own character set unless a test says otherwise."""
+        live = dict(col(column_type), nullable=nullable)
+        if column_type.split("(")[0].lower() in o19etl.ADAPTIVE_TEXT_TYPES:
+            live["charset"] = charset
+        return live
+
+    def test_a_target_that_differs_but_keeps_every_value_is_named(self):
+        planned, target = self.planned, self.target
         entry = {o19debug.ADAPTIVE_ENTRY_KEY: {
-            "same": {"carlos_type": "varchar(20)", "carlos_nullable": True},
-            "upper": {"carlos_type": "int(10) unsigned",
-                      "carlos_nullable": True},
-            "loose": {"carlos_type": "date", "carlos_nullable": False},
-            "wider": {"carlos_type": "int(11)", "carlos_nullable": None},
-            "kind": {"carlos_type": "enum('Yes','No')",
-                     "carlos_nullable": True},
-            "gone": {"carlos_type": "int(11)", "carlos_nullable": True}}}
-        target = {"same": dict(col("varchar(20)"), nullable=True),
-                  "upper": dict(col("INT(10)  UNSIGNED"), nullable=True),
-                  "LOOSE": dict(col("date"), nullable=True),
-                  "wider": dict(col("bigint(20)"), nullable=False),
-                  "kind": dict(col("ENUM('yes','No')"), nullable=True)}
-        self.assertEqual(o19etl.adaptive_drift_lines("t", entry, target), [
-            "t.kind: this target declares it enum('yes','No') NULL, not "
-            "the manifest's enum('Yes','No') NULL, which the adaptive rule "
-            "decided from; the copy writes it as this target declares it",
-            "t.loose: this target declares it date NULL, not the "
-            "manifest's date NOT NULL, which the adaptive rule decided "
-            "from; the copy writes it as this target declares it",
+            "same": planned("varchar(20)", "varchar(20)"),
+            "upper": planned("int(10) unsigned", "int(10) unsigned"),
+            "wider": planned("int(11)", "int(11)", source_nullable=False,
+                             carlos_nullable=None),
+            "longer": planned("varchar(20)", "varchar(20)",
+                              source_nullable=False, carlos_nullable=False),
+            "kind": planned("enum('Yes','No')", "enum('Yes','No')"),
+            # CARLOS reads it as a primitive, which is its code, not its
+            # schema: from a source that holds no NULL, a target that
+            # could hold one changes nothing
+            "count": planned("int(11)", "int(11)", source_nullable=False,
+                             carlos_nullable=False, primitive=True),
+            "gone": planned("int(11)", "int(11)")}}
+        live = {"same": target("varchar(20)"),
+                "upper": target("INT(10)  UNSIGNED"),
+                "wider": target("bigint(20)", nullable=False),
+                "LONGER": target("varchar(30)"),
+                "kind": target("ENUM('Yes','No')"),
+                "count": target("int(11)")}
+        self.assertEqual(o19etl.adaptive_drift_lines("t", entry, live), [
+            "t.count: this target declares it int(11) NULL, not the "
+            "manifest's int(11) NOT NULL, which the adaptive rule decided "
+            "from; every value still arrives unchanged, and the copy "
+            "writes it as this target declares it",
+            "t.longer: this target declares it varchar(30) NULL, not the "
+            "manifest's varchar(20) NOT NULL, which the adaptive rule "
+            "decided from; every value still arrives unchanged, and the "
+            "copy writes it as this target declares it",
             "t.wider: this target declares it bigint(20) NOT NULL, not the "
-            "manifest's int(11), which the adaptive rule decided from; the "
-            "copy writes it as this target declares it"])
-        self.assertEqual(o19etl.adaptive_drift_lines("t", {}, target), [])
+            "manifest's int(11), which the adaptive rule decided from; "
+            "every value still arrives unchanged, and the copy writes it "
+            "as this target declares it"])
+        self.assertEqual(o19etl.adaptive_target_refusals("t", entry, live), [])
+        self.assertEqual(o19etl.adaptive_drift_lines("t", {}, live), [])
+
+    def test_a_target_that_would_change_a_value_is_refused_not_drift(self):
+        planned, target = self.planned, self.target
+        entry = {o19debug.ADAPTIVE_ENTRY_KEY: {
+            "kind": planned("enum('Yes','No')", "enum('Yes','No')"),
+            "loose": planned("date", "date", source_nullable=False,
+                             carlos_nullable=False),
+            "strict": planned("varchar(20)", "varchar(20)"),
+            "narrow": planned("varchar(20)", "varchar(20)"),
+            "latin": planned("varchar(20)", "varchar(20)",
+                             source_charset="latin1"),
+            "unsaid": planned("text", "text", source_charset="utf8mb4"),
+            "untyped": planned("int(11)", "int(11)")}}
+        live = {"kind": target("ENUM('yes','No')"),
+                "loose": target("date"),
+                "strict": target("varchar(20)", nullable=False),
+                "narrow": target("varchar(10)"),
+                "latin": target("varchar(20)", charset="latin1"),
+                "unsaid": target("text", charset=None),
+                "untyped": dict(target("int(11)"), column_type="")}
+        where = ". Import into a CARLOS database at the schema the " \
+                "installed manifest describes"
+        self.assertEqual(o19etl.adaptive_target_refusals("t", entry, live), [
+            "t.kind: the adaptive rule planned to fill it from the dump's c "
+            "as the manifest declares it, enum (2 members) NULL, but this "
+            "target declares it enum (2 members) NULL: an enum (2 members) "
+            "is copied only into one that lists the same members in the "
+            "same order, each spelled the same, and CARLOS's enum (2 "
+            "members) does not" + where,
+            "t.latin: the adaptive rule planned to fill it from the dump's c "
+            "as the manifest declares it, varchar(20) NULL, but this target "
+            "declares it varchar(20) CHARACTER SET latin1 NULL: the "
+            "adaptive rule copies text only into utf8mb4, as CARLOS "
+            "declares it, which stores any character as it was, and this "
+            "target stores it in latin1" + where,
+            "t.loose: the adaptive rule planned to fill it from the dump's c "
+            "as the manifest declares it, date NOT NULL, but this target "
+            "declares it date NULL: a date can hold a zero date, which the "
+            "copy stores as NULL in CARLOS's nullable date" + where,
+            "t.narrow: the adaptive rule planned to fill it from the dump's "
+            "c as the manifest declares it, varchar(20) NULL, but this "
+            "target declares it varchar(10) NULL: a varchar(20) can hold "
+            "values CARLOS's varchar(10) cannot" + where,
+            "t.strict: the adaptive rule planned to fill it from the dump's "
+            "c as the manifest declares it, varchar(20) NULL, but this "
+            "target declares it varchar(20) NOT NULL: a nullable "
+            "varchar(20) can hold NULL, and CARLOS's varchar(20) NOT NULL "
+            "cannot" + where,
+            "t.unsaid: the adaptive rule planned to fill it from the dump's "
+            "c as the manifest declares it, text NULL, but this target "
+            "declares it text NULL: the adaptive rule copies text only into "
+            "utf8mb4, as CARLOS declares it, which stores any character as "
+            "it was, and this target does not report its character set"
+            + where,
+            "t.untyped: the adaptive rule planned to fill it from the "
+            "dump's c as the manifest declares it, int(11) NULL, but this "
+            "target declares it no type NULL: this target does not report "
+            "its type" + where])
+        # each is the precheck's to refuse, so none is drift as well
+        self.assertEqual(o19etl.adaptive_drift_lines("t", entry, live), [])
+
+    def test_a_refusal_never_shows_an_enum_member(self):
+        entry = {o19debug.ADAPTIVE_ENTRY_KEY: {"kind": self.planned(
+            "enum('Private Note','No')", "enum('Private Note','No')")}}
+        live = {"kind": self.target("enum('Private  Note','No')")}
+        lines = o19etl.adaptive_target_refusals("t", entry, live)
+        self.assertEqual(len(lines), 1)
+        self.assertNotIn("Private", lines[0])
 
 
 class TestTheCopyPlan(unittest.TestCase):

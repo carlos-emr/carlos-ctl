@@ -4981,13 +4981,12 @@ def printable(text):
     return "".join(out)
 
 
-def _value_list(text):
-    """The `('a','b')` of an ENUM or SET declaration in one spelling: each
-    member exactly as stored -- case, inner spaces and all -- quoted the
+def _value_members(text):
+    """The members of an ENUM or SET declaration's `('a','b')`, each
+    exactly as stored -- case, inner spaces and all -- whether written the
     way information_schema's COLUMN_TYPE quotes it (`''` for a quote,
-    `\\\\` for a backslash), with nothing between the members. A list
-    written in DDL (`enum('a', "b")`) reads the same. None when the list
-    is not one this can read.
+    `\\\\` for a backslash) or in DDL (`enum('a', "b")`). None when the
+    list is not one this can read.
 
     The members are values: two declarations hold the same ones only when
     every member matches character for character, so nothing here may
@@ -5031,6 +5030,17 @@ def _value_list(text):
         if text[i] != ",":
             return None
         i += 1
+    return members
+
+
+def _value_list(text):
+    """The `('a','b')` of an ENUM or SET declaration in one spelling: its
+    members (_value_members) quoted the way information_schema's
+    COLUMN_TYPE quotes them, with nothing between them. None when the
+    list is not one this can read."""
+    members = _value_members(text)
+    if members is None:
+        return None
     return "(" + ",".join("'" + m.replace("\\", "\\\\").replace("'", "''") + "'"
                           for m in members) + ")"
 
@@ -5058,13 +5068,22 @@ def _type_parts(column_type):
 
 
 def _shown_type(column_type):
-    """A declaration as the refusal reasons show it: on one line with its
-    words single-spaced, except the members of an ENUM or SET, which are
-    shown as declared (`'Not  Set'` keeps both spaces) but for a control
-    character, which is shown as its escape (printable)."""
-    base, rest, _unsigned = _type_parts(column_type)
+    """A declaration as the refusal reasons, the run report and the
+    ledger's text show it: on one line with its words single-spaced, a
+    control character written as its escape (printable). An ENUM or SET
+    is shown by its kind and how many members it lists, never by them:
+    its members can be values (o19debug.declared_type keeps them out of
+    the trace for the same reason), and this text reaches the console,
+    report.txt and the preflight's printed report. The declarations
+    themselves are recorded in adaptation-ledger.json, which is
+    root-only."""
+    base, _rest, _unsigned = _type_parts(column_type)
     if base in ("enum", "set"):
-        return printable(base + rest)
+        members = _value_members(str(column_type or "").strip()[len(base):])
+        if members is None:
+            return base + " (a member list this cannot read)"
+        return "{0} ({1} member{2})".format(
+            base, len(members), "" if len(members) == 1 else "s")
     return printable(" ".join(str(column_type).split()))
 
 
@@ -5156,6 +5175,12 @@ def adaptive_type_refusal(source_type, carlos_type, source_charset=None):
         return None if fits else wider
     if (s_base, s_rest, s_unsigned) == (t_base, t_rest, t_unsigned):
         return None
+    if s_base in ("enum", "set") and s_base == t_base:
+        # shown by kind and count, never by member (_shown_type), so this
+        # says what the rule asks of the members, not which one differs
+        return ("{0} is copied only into one that lists the same members "
+                "in the same order, each spelled the same, and CARLOS's "
+                "{1} does not".format(_a(source), carlos))
     return "{0} value would be converted to fit CARLOS's {1}".format(
         _a(source), carlos)
 
