@@ -53,6 +53,9 @@ class FakeDb(object):
             self.where_counts[("Facility", "disabled = 0")] = \
                 self.tables["Facility"]
         self.columns = dict(columns or {})
+        for table, key in (("document", "document_no"), ("drugs", "drugid"), ("favorites", "id")):
+            if table in self.tables:
+                self.columns.setdefault(table, [key])
         self.rows = dict(rows or {})
         self.queries = []
 
@@ -321,8 +324,7 @@ class TestVerdicts(unittest.TestCase):
                                properties=clean_props())
         self.assertEqual(report["verdict"], "no-go")
         f = [x for x in report["findings"] if x["id"] == "query-errors"][0]
-        self.assertIn("information_schema.COLUMNS [identifier class]",
-                      f["data"])
+        self.assertIn("information_schema.COLUMNS", f["data"])
 
     def test_an_absent_column_is_reported_not_a_no_go(self):
         # the general policy: a lower patch level simply lacks columns
@@ -476,13 +478,24 @@ class TestVerdicts(unittest.TestCase):
         self.assertEqual(report["verdict"], "go")
 
     def test_dropped_column_usage_blocks(self):
-        db = FakeDb(base_tables(),
-                    where_counts={("drugs", "`dispensingUnits`"): 5})
+        db = FakeDb(base_tables(favorites=1),
+                    columns={"drugs": ["dispensingunits"], "document": ["fileSignature"],
+                             "favorites": ["DISPENSINGUNITS"]},
+                    where_counts={("drugs", "`dispensingUnits`"): 5,
+                                  ("document", "`fileSignature`"): 1,
+                                  ("favorites", "`dispensingUnits`"): 1})
         report = pf.run_checks(db, properties=clean_props())
         self.assertIn("dropped-columns", report["required_accepts"])
         f = [x for x in report["findings"]
              if x["id"] == "B3-dropped-columns"][0]
-        self.assertEqual(f["data"], {"drugs.dispensingUnits": 5})
+        self.assertEqual(f["data"], {
+            "drugs.dispensingUnits": 5, "document.fileSignature": 1, "favorites.dispensingUnits": 1})
+
+    def test_missing_optional_columns_are_never_queried(self):
+        db = FakeDb(base_tables(favorites=2))
+        report = pf.run_checks(db, properties=clean_props())
+        self.assertEqual(report["verdict"], "go")
+        self.assertFalse(any("fileSignature" in q or "dispensingUnits" in q for q in db.queries))
 
     def test_olis_preferences_block_with_olis_gone(self):
         db = FakeDb(base_tables(OLISSystemPreferences=1))

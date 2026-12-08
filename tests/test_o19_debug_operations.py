@@ -43,7 +43,7 @@ class TestOperationMetadata(unittest.TestCase):
         src = {"data": dict(col("longtext", char_len=4294967295), charset="latin1"),
                "id": col("int", nullable=False)}
         dst = {"data": dict(col("text", char_len=65535), charset="utf8mb4")}
-        query = Mock(side_effect=[[], [["0"]]])
+        query = Mock(side_effect=[[], [["0", "0"]]])
         problems = o19etl.width_problems(query, "Log", {"chunk_by": "id", "cols": ["data"]}, "Stage",
                                          dst, src, diagnostics=self.trace, phase="P2", target_schema="Carlos")
         self.assertEqual(problems, [])

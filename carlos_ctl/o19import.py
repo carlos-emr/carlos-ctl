@@ -1081,15 +1081,31 @@ def prepare_pre_copy_upgrade(ctx, actual):
     if not HOST.backup_configured():
         die("configure backups before recovering this package upgrade; "
             "the original pre-import backup remains unchanged")
+    backup_requested_at = time.strftime("%Y-%m-%d %H:%M:%S %z")
     ok, diagnosis = HOST.pre_import_backup()
     if not ok:
         die("recovery backup failed; no schema upgrade was attempted: " + diagnosis)
+    mark_started(ctx["state_dir"], ctx["state"], "package-recovery",
+                 backup_requested_at=backup_requested_at)
     report_append(ctx["state_dir"], "Pre-copy package recovery",
-                  "additional recovery backup taken; applying packaged "
-                  "widening for " + ", ".join(changed))
+                  f"Additional recovery backup requested at {backup_requested_at} completed. "
+                  "See `journalctl -u carlos-emr-backup.service` for its snapshot IDs.\n"
+                  f"Applying packaged migrations for {', '.join(changed)}.")
     if HOST.import_schema_upgrade() != 0:
-        die("packaged schema upgrade failed; the application remains stopped "
-            "and staging is retained. Resolve the migration failure before --resume")
+        refuse_pre_copy_recovery(ctx, "The packaged schema upgrade failed.", backup_requested_at)
+
+
+def refuse_pre_copy_recovery(ctx, reason, backup_requested_at=None):
+    journal = "`journalctl -u carlos-emr-backup.service`"
+    if backup_requested_at:
+        backup = f"Find the snapshot IDs for the recovery backup requested at {backup_requested_at} in {journal}."
+    else:
+        backup = f"If a previous recovery was interrupted, use report.txt and {journal} to identify its backup."
+    message = (f"{reason} Keep the application stopped. {backup} "
+               "Before retrying with --resume, repair the Flyway migration or restore the database "
+               "and import workspace from the recovery backup.")
+    report_append(ctx["state_dir"], "Pre-copy package recovery", message)
+    die(message)
 
 
 def commit_pre_copy_contract(ctx):
@@ -1172,11 +1188,20 @@ def run_p0(ctx) -> None:
     # A retained pre-copy target can have the newly packaged migrations
     # pending. migrate validates the applied history itself; a standalone
     # validate before this recovery would refuse those pending versions.
-    if ctx.get("schema_contract") and ctx.get("contract_refresh"):
+    # An earlier attempt can leave DDL applied before Flyway records success.
+    # Validate that attempt in place without taking another recovery backup.
+    recovery = ctx["state"].get("phases", {}).get("package-recovery", {})
+    if (ctx.get("schema_contract") and ctx.get("contract_refresh")
+            and recovery.get("status") != "in-progress"):
         prepare_pre_copy_upgrade(ctx, schema_contract.capture(query, ctx["target_db"]))
+        recovery = ctx["state"].get("phases", {}).get("package-recovery", {})
+    recovery_pending = recovery.get("status") == "in-progress"
     if not dev:
         rc = HOST.flyway_validate()
         if rc != 0:
+            if recovery_pending or (ctx.get("resume") and ctx.get("contract_refresh")):
+                refuse_pre_copy_recovery(ctx, "Flyway validation failed during pre-copy package recovery.",
+                                         recovery["backup_requested_at"] if recovery_pending else None)
             die("flyway validate failed — the carlos schema does not match "
                 "the deployed application (run carlos-ctl db-migrate first)")
     if ctx.get("schema_contract"):
@@ -1184,6 +1209,9 @@ def run_p0(ctx) -> None:
         drift = schema_contract.differences(ctx["schema_contract"]["schema"], actual)
         if drift:
             report_append(ctx["state_dir"], "Physical schema mismatch", "\n".join(drift))
+            if recovery_pending:
+                refuse_pre_copy_recovery(ctx, "The recovery schema differs from the packaged schema.",
+                                         recovery["backup_requested_at"])
             die("the target's columns, collations, indexes or constraints differ from the packaged CARLOS schema; run the supported schema upgrade and resolve the definitions listed in report.txt before importing")
 
     recorded = set(ctx["state"].get("phases", {})) - {"stage"}
@@ -1290,6 +1318,9 @@ def run_p0(ctx) -> None:
         mark_done(ctx["state_dir"], ctx["state"], "check-pristine",
                   pristine=not violations, dev_target=dev)
         commit_pre_copy_contract(ctx)
+        if recovery_pending and not dev:
+            mark_done(ctx["state_dir"], ctx["state"], "package-recovery",
+                      backup_requested_at=recovery["backup_requested_at"])
 
 
 # --------------------------------------------------------------------------
@@ -1782,7 +1813,7 @@ def run_p1(ctx) -> None:
 # P2 — preflight (import mode)
 # --------------------------------------------------------------------------
 
-def preflight_width_problems(ctx, staged_names, findings, verified):
+def preflight_width_problems(ctx, staged_names, findings, verified, overflows=None):
     """Assess the same effective columns and repair expressions as the copy,
     using the restored table names before P4 normalizes their case."""
     mapped = {table: entry for table, entry in o19map_schema.TABLES.items()
@@ -1797,6 +1828,8 @@ def preflight_width_problems(ctx, staged_names, findings, verified):
     repaired = next((f["data"] for f in findings if f["id"] == "charset-mojibake"), {})
     deferred = set()
     problems = []
+    if overflows is None:
+        overflows = []
     for table, manifest in sorted(mapped.items()):
         actual = table if table in src else staged_names[table.lower()]
         if actual not in src or table not in dst:
@@ -1812,10 +1845,10 @@ def preflight_width_problems(ctx, staged_names, findings, verified):
             if repaired.get(table + "." + col):
                 targets.update(o19etl.repair_targets(table, col, entry))
         try:
-            problems.extend(o19etl.width_problems(ctx["query_etl"], actual, entry, STAGING_SCHEMA,
-                                                  dst[table], src[actual], targets, verified=verified,
-                                                  deferred=deferred, diagnostics=ctx.get("diagnostics"), phase="P2",
-                                                  target_schema=ctx["target_db"], target_table=table))
+            o19etl.width_problems(ctx["query_etl"], actual, entry, STAGING_SCHEMA,
+                                  dst[table], src[actual], targets, verified=verified,
+                                  deferred=deferred, diagnostics=ctx.get("diagnostics"), phase="P2",
+                                  target_schema=ctx["target_db"], target_table=table, completed=overflows)
         except o19etl.QueryError as exc:
             problems.append(str(exc))
     if deferred:
@@ -1824,7 +1857,7 @@ def preflight_width_problems(ctx, staged_names, findings, verified):
             "some identifier widths depend on the IDs assigned during the import",
             "The importer checks these values after building the ID map and before writing the dependent rows.",
             data=sorted(deferred)))
-    return problems
+    return [*overflows, *problems]
 
 
 def run_p2(ctx) -> Dict:
@@ -1918,14 +1951,17 @@ def run_p2(ctx) -> Dict:
             "Install the compatible fixed carlos-emr/carlos-ctl pair. "
             "Unmodified older package files can carry this incompatible mapping."))
     verified = None if ctx.get("dry_run") else set()
+    overflows = []
     try:
-        widths = preflight_width_problems(ctx, staged_names, report["findings"], verified)
+        widths = preflight_width_problems(ctx, staged_names, report["findings"], verified, overflows)
     except (RuntimeError, ValueError) as exc:
-        widths = ["Could not read column metadata: " + o19etl._query_reason(exc)]
+        widths = [*overflows, "Could not read column metadata: " + o19etl._query_reason(exc)]
     if widths:
+        title = ("staged values exceed target column capacity" if overflows
+                 else "target column capacity could not be verified")
         report["findings"].append(o19_preflight.finding(
             "target-column-width", o19_preflight.BLOCKER,
-            "target column capacity could not be verified", "\n".join(widths)))
+            title, "\n".join(widths)))
     elif verified:
         ctx["verified_width_sql"] = verified
     verdict, code, acknowledged, outstanding = o19_preflight.preflight_verdict(
@@ -1946,6 +1982,12 @@ def run_p2(ctx) -> Dict:
                   "verdict: {0}; acknowledged: {1}".format(
                       report["verdict"],
                       ", ".join(report["acknowledged"]) or "none"))
+    if overflows:
+        # Also reach operators who redirect stdout or only see the last
+        # message. These lines contain counts and lengths, never row values.
+        warn("Import blocked by target column capacity:\n  " + "\n  ".join(widths) +
+             "\nUse a CARLOS package with sufficient target capacity, then rerun preflight "
+             "with the original export. See " + os.path.join(ctx["state_dir"], "preflight.txt"))
     if ctx.get("dry_run"):
         # a dry run IS the assessment: report the verdict, never error out,
         # and do not mark the phase done — a real run re-checks. The

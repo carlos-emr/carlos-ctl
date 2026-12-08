@@ -169,7 +169,13 @@ def widening_columns(expected, actual):
             continue
         if (not before[2] and not after[2]
                 and row[2].split("(", 1)[0] != want[2].split("(", 1)[0]):
-            continue  # fixed/variable padding semantics are not a widening
+            # Beta 11 preserves trailing spaces from OSCAR VARCHARs in
+            # these two billing fields. Recovery checks the target is still
+            # pristine before applying this exact published transition.
+            if (row[0], row[1], row[2], want[2]) not in {
+                    ("billing_on_cheader1", "hin", "char(10)", "varchar(255)"),
+                    ("billing_on_header", "specialty", "char(2)", "varchar(255)")}:
+                continue
         required = before[1]
         if after[2] and not before[2] and before[0] == "char":
             width = CHARSET_MAX_BYTES.get((row[6] or "").lower())

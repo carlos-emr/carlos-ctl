@@ -1,3 +1,13 @@
+carlos-ctl (1.3.8) resolute; urgency=medium
+
+  * Check OSCAR 19 document signatures and dispensing units when those
+    columns exist. Preserve and report populated fields for clinic review.
+  * Show blocked import columns on stderr with affected counts, target
+    limits and the longest measured lengths. Support pre-copy recovery
+    across the Beta 11 Ontario billing column changes.
+
+ -- CARLOS EMR Maintainers <michael@maplecreekmedical.ca>  Sun, 06 Dec 2026 07:00:00 -0500
+
 carlos-ctl (1.3.7) resolute; urgency=medium
 
   * Preserve clinic-customised appointment statuses, lab mappings and

@@ -254,6 +254,8 @@ class FakeDb(object):
         return self.counts.get((m.group(1), m.group(2)), 0)
 
     def _scalar(self, sql):
+        if sql.startswith("SELECT COUNT(*), COALESCE(MAX("):
+            return [["0", "0"]]
         for needle, value in self.scalars.items():
             if needle in sql:
                 return [[str(value)]]
