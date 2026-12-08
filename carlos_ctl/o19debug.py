@@ -66,12 +66,18 @@ def declared_type(column_type):
 
 def adaptive_fields(decision):
     """One adaptive column's decision for the trace: the dump's column and
-    both declarations (declared_type), the source's character set and the
-    dated script CARLOS has the column from. Never a value."""
+    both declarations (declared_type), the source's character set, whether
+    each side declares the column nullable (None where it does not say)
+    and whether CARLOS reads it as a Java primitive -- everything the rule
+    decided from -- and the dated script CARLOS has the column from. Never
+    a value."""
     return {"source_column": decision.get("source_column"),
             "source_type": declared_type(decision.get("source_type")),
             "source_charset": decision.get("source_charset"),
+            "source_nullable": decision.get("source_nullable"),
             "carlos_type": declared_type(decision.get("carlos_type")),
+            "carlos_nullable": decision.get("carlos_nullable"),
+            "carlos_primitive": decision.get("carlos_primitive") is True,
             "origin": decision.get("origin") or None}
 
 
@@ -88,9 +94,14 @@ def table_fields(src, table, dst, target_table, entry, src_cols, columns, *, exp
         if helpers:
             fields.setdefault("archive_reads_by_target", {})[col] = helpers
     # a column the OSCAR 19 map does not carry, filled from the dump's own
-    # by the adaptive rule: a failure on it is read against its two types
+    # by the adaptive rule: a failure on it is read against its two types.
+    # Every one the table's copy fills, not only those this operation
+    # names: an operation over some of the columns (a width check) still
+    # runs on a table whose rows carry all of them. Operations given their
+    # own small context instead (schema metadata, row counts, a range's
+    # bounds) read no column value and carry none.
     adaptive = entry.get(ADAPTIVE_ENTRY_KEY) or {}
-    picked = dict((col, adaptive_fields(adaptive[col])) for col in columns if col in adaptive)
+    picked = dict((col, adaptive_fields(adaptive[col])) for col in sorted(adaptive))
     if picked:
         fields["adaptive_columns"] = picked
     return fields

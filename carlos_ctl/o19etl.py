@@ -2122,6 +2122,33 @@ ADAPTIVE_MAX_CHAR_BYTES = 4
 #: one) is counted at ADAPTIVE_MAX_CHAR_BYTES for each byte it stores: a
 #: latin1 byte can become three in utf8mb4.
 ADAPTIVE_UTF8_CHARSETS = {"utf8mb4": 4, "utf8mb3": 3, "utf8": 3}
+#: the types whose zero value (`0000-00-00`) the copy stores as NULL when
+#: CARLOS's column is nullable (sanitize_expr), so adaptive_value_refusal
+#: keeps them on the archive path there
+ADAPTIVE_ZERO_DATE_TYPES = ("date", "datetime", "timestamp")
+
+
+def printable(text):
+    """`text` with every control or format character written as an escape
+    (`\\n`, `\\x1b`, `\\u2028`) and everything else as it is.
+
+    A name or declaration read from a dump reaches the report, the ledger
+    and the terminal through this, so it can neither start a line of its
+    own there nor reach the terminal as a control sequence. An ENUM
+    member may hold any character at all."""
+    out = []
+    for ch in str(text):
+        if ch.isprintable():
+            out.append(ch)
+        elif ch in "\n\r\t":
+            out.append({"\n": "\\n", "\r": "\\r", "\t": "\\t"}[ch])
+        elif ord(ch) < 0x100:
+            out.append("\\x{0:02x}".format(ord(ch)))
+        elif ord(ch) < 0x10000:
+            out.append("\\u{0:04x}".format(ord(ch)))
+        else:
+            out.append("\\U{0:08x}".format(ord(ch)))
+    return "".join(out)
 
 
 def _value_list(text):
@@ -2203,11 +2230,12 @@ def _type_parts(column_type):
 def _shown_type(column_type):
     """A declaration as the refusal reasons show it: on one line with its
     words single-spaced, except the members of an ENUM or SET, which are
-    shown as declared (`'Not  Set'` keeps both spaces)."""
+    shown as declared (`'Not  Set'` keeps both spaces) but for a control
+    character, which is shown as its escape (printable)."""
     base, rest, _unsigned = _type_parts(column_type)
     if base in ("enum", "set"):
-        return base + rest
-    return " ".join(str(column_type).split())
+        return printable(base + rest)
+    return printable(" ".join(str(column_type).split()))
 
 
 def _declared_length(rest):
@@ -2325,6 +2353,58 @@ def adaptive_type_ok(source_type, carlos_type, source_charset=None):
                                  source_charset) is None
 
 
+def adaptive_value_refusal(source_type, carlos_type, source_nullable, rule):
+    """Why the copy itself would change a value the source column can
+    hold, once its type fits (adaptive_type_refusal); None when it changes
+    none. sanitize_expr rewrites two such values:
+
+    * NULL, in a column CARLOS cannot keep one in -- declared NOT NULL, or
+      read by its entity as a Java primitive -- becomes the type's zero
+      (required_fallback). A source declared NOT NULL holds no NULL; one
+      whose nullability the dump does not report is taken to.
+    * a zero date (`0000-00-00`) becomes NULL in a nullable DATE,
+      DATETIME or TIMESTAMP. OSCAR's MySQL stored one in any such column,
+      NOT NULL or not, so no source declaration rules it out.
+
+    Such a column stays on the archive path, where the value is kept as
+    the clinic had it. `rule` is the manifest's ruling on CARLOS's column:
+    `nullable`, its declaration, and `primitive`, its entity mapping. A
+    ruling that does not say is read the way that refuses.
+
+    Copied in o19_preflight.py like adaptive_type_refusal, and held to the
+    same answers by tests/test_sql_escape_contract.py."""
+    rule = rule if isinstance(rule, dict) else {}
+    carlos_nullable = rule.get("nullable")
+    primitive = rule.get("primitive") is True
+    source = _shown_type(source_type)
+    carlos = _shown_type(carlos_type)
+    if source_nullable is not False and (carlos_nullable is not True
+                                         or primitive):
+        held = ("a nullable {0} can hold NULL".format(source)
+                if source_nullable else
+                "the dump does not say whether its {0} can hold NULL"
+                .format(source))
+        if primitive:
+            why = ("CARLOS reads its {0} as a Java primitive, which cannot"
+                   .format(carlos))
+        elif carlos_nullable is False:
+            why = "CARLOS's {0} NOT NULL cannot".format(carlos)
+        else:
+            why = ("the manifest does not say whether CARLOS's {0} can"
+                   .format(carlos))
+        return "{0}, and {1}".format(held, why)
+    if (_type_parts(carlos_type)[0] in ADAPTIVE_ZERO_DATE_TYPES
+            and carlos_nullable is not False):
+        if carlos_nullable:
+            return ("{0} can hold a zero date, which the copy stores as "
+                    "NULL in CARLOS's nullable {1}".format(_a(source),
+                                                          carlos))
+        return ("{0} can hold a zero date, which the copy stores as NULL "
+                "if CARLOS's {1} is nullable, and the manifest does not say"
+                .format(_a(source), carlos))
+    return None
+
+
 def adaptive_decisions(entry: dict, src_cols: Dict[str, dict]
                        ) -> List[dict]:
     """The adaptive rule's decision on every `adaptive` column of one
@@ -2335,19 +2415,25 @@ def adaptive_decisions(entry: dict, src_cols: Dict[str, dict]
       source_column   the dump's spelling of it
       source_type     its declared type (COLUMN_TYPE) in the dump
       source_charset  its character set, for text (None otherwise)
+      source_nullable whether the dump declares it nullable (None when
+                      the dump does not say)
       carlos_type     CARLOS's declared type, from the manifest
+      carlos_nullable whether CARLOS declares its column nullable, from
+                      the manifest (None when it does not say)
+      carlos_primitive whether CARLOS's entity reads it as a primitive
       origin          the dated OSCAR script CARLOS has it from, or ''
       refusal         None when the copy fills CARLOS's column from it;
-                      else why it does not (adaptive_type_refusal), and
-                      it stays an unknown column, archived as before
+                      else why it does not (adaptive_type_refusal, then
+                      adaptive_value_refusal), and it stays an unknown
+                      column, archived as before
 
     The manifest generator rules which CARLOS columns may be filled this
     way (generate_manifests.py, "adaptive column mapping"); this decides
-    only whether THIS dump has the column, in a type whose every value
-    fits. A column the map already reads -- copied, renamed from or
-    dropped -- is never also an adaptive one, whatever the manifest says,
-    and a table that is not a plain copy takes none. Names and declared
-    types only: nothing here reads a row.
+    only whether THIS dump has the column, in a declaration whose every
+    value arrives as it was. A column the map already reads -- copied,
+    renamed from or dropped -- is never also an adaptive one, whatever the
+    manifest says, and a table that is not a plain copy takes none. Names
+    and declarations only: nothing here reads a row.
 
     A deliberate copy lives in o19_preflight.py, held to the same answers
     by tests/test_sql_escape_contract.py: the preflight decides from it
@@ -2370,17 +2456,31 @@ def adaptive_decisions(entry: dict, src_cols: Dict[str, dict]
         if isinstance(info, dict):
             source_type = info.get("column_type") or ""
             charset = info.get("charset") or None
+            nullable = info.get("nullable")
         else:
-            source_type, charset = info or "", None
+            source_type, charset, nullable = info or "", None, None
+        if nullable not in (True, False):
+            nullable = None
         rule = rule if isinstance(rule, dict) else {}
         carlos_type = rule.get("type") or ""
+        carlos_nullable = rule.get("nullable")
+        if not plain_copy:
+            refusal = "the table is not plainly copied"
+        else:
+            refusal = adaptive_type_refusal(source_type, carlos_type,
+                                            charset)
+            if refusal is None:
+                refusal = adaptive_value_refusal(source_type, carlos_type,
+                                                 nullable, rule)
         out.append({
             "column": col, "source_column": real,
             "source_type": source_type, "source_charset": charset,
-            "carlos_type": carlos_type, "origin": rule.get("origin") or "",
-            "refusal": (adaptive_type_refusal(source_type, carlos_type,
-                                              charset)
-                        if plain_copy else "the table is not plainly copied")})
+            "source_nullable": nullable, "carlos_type": carlos_type,
+            "carlos_nullable": (carlos_nullable
+                                if carlos_nullable in (True, False)
+                                else None),
+            "carlos_primitive": rule.get("primitive") is True,
+            "origin": rule.get("origin") or "", "refusal": refusal})
     return out
 
 
@@ -2396,23 +2496,77 @@ def adaptive_columns(entry: dict, src_cols: Dict[str, dict]
 
 def adaptive_report_lines(table: str, entry: dict,
                           src_cols: Dict[str, dict]) -> List[str]:
-    """The run report's account of one table's adaptive columns: each the
-    copy fills, with both types and the script CARLOS has it from, and
-    each it leaves to the archive path, with why. Names and types only."""
+    """The run report's account of one table's adaptive columns, written
+    before any copy runs and so worded as the plan: each the copy is to
+    fill, with both types and the script CARLOS has it from, and each it
+    is to leave to the archive path, with why. Names and types only, each
+    shown through printable: a dump's names and ENUM members reach this
+    report as they were declared."""
     lines = []
     for d in adaptive_decisions(entry, src_cols):
         if d["refusal"] is None:
-            lines.append("{0}.{1}: filled from the dump's {2} ({3} into "
-                         "CARLOS's {4}){5}".format(
-                             table, d["column"], d["source_column"],
-                             d["source_type"], d["carlos_type"],
-                             "; CARLOS has it from {0}".format(d["origin"])
+            lines.append("{0}.{1}: to be filled from the dump's {2} ({3} "
+                         "into CARLOS's {4}){5}".format(
+                             table, d["column"], printable(d["source_column"]),
+                             _shown_type(d["source_type"]),
+                             _shown_type(d["carlos_type"]),
+                             "; CARLOS has it from {0}".format(
+                                 printable(d["origin"]))
                              if d["origin"] else ""))
         else:
-            lines.append("{0}.{1}: not filled from the dump's {2} ({3}); "
-                         "archived as an unknown column instead".format(
-                             table, d["column"], d["source_column"],
-                             d["refusal"]))
+            lines.append("{0}.{1}: not to be filled from the dump's {2} "
+                         "({3}); to be archived as an unknown column "
+                         "instead".format(table, d["column"],
+                                          printable(d["source_column"]),
+                                          d["refusal"]))
+    return lines
+
+
+def _declared(column_type, nullable) -> str:
+    """A CARLOS column's declaration as the drift lines show it."""
+    shown = _shown_type(column_type or "") or "no type"
+    if nullable is True:
+        return shown + " NULL"
+    if nullable is False:
+        return shown + " NOT NULL"
+    return shown
+
+
+def adaptive_drift_lines(table: str, entry: dict,
+                         dst_cols: Dict[str, dict]) -> List[str]:
+    """One line for each column the adaptive rule fills (effective_entry)
+    whose declaration on THIS target is not the one the manifest gave the
+    rule: its type, or a nullability the manifest states. The rule is
+    decided from the manifest, so a rehearsal plans what a packaged import
+    plans, but the copy's sanitizers (sanitize_expr) follow the target: a
+    target that differs, as a development one can, may store a NULL or a
+    zero date otherwise than the rule assumed, and the report says so."""
+    lines = []
+    lower = {c.lower(): c for c in dst_cols}
+    for col, d in sorted((entry.get(o19debug.ADAPTIVE_ENTRY_KEY)
+                          or {}).items()):
+        live = dst_cols.get(lower.get(col.lower(), col))
+        if not isinstance(live, dict):
+            continue
+        manifest_null = d.get("carlos_nullable")
+        live_null = live.get("nullable")
+        live_type = (live.get("column_type") or "").strip()
+        # _type_parts folds the case of the type's words but keeps an
+        # ENUM's or SET's members as spelled: `'Yes'` and `'yes'` are two
+        # values, so a target that spells one otherwise has drifted.
+        type_differs = bool(live_type) and (
+            _type_parts(live_type)
+            != _type_parts(d.get("carlos_type") or ""))
+        null_differs = (manifest_null in (True, False)
+                        and live_null in (True, False)
+                        and manifest_null != live_null)
+        if type_differs or null_differs:
+            lines.append(
+                "{0}.{1}: this target declares it {2}, not the manifest's "
+                "{3}, which the adaptive rule decided from; the copy writes "
+                "it as this target declares it".format(
+                    table, col, _declared(live_type, live_null),
+                    _declared(d.get("carlos_type"), manifest_null)))
     return lines
 
 
@@ -3268,10 +3422,22 @@ def width_problems(query, table, entry, schema, dst_cols, src_cols, repaired=Non
             limit, unit = target_width(dst_cols[column])
             adaptive = (entry.get(o19debug.ADAPTIVE_ENTRY_KEY) or {}).get(column)
             # adaptive_type_refusal admits only a declaration whose every
-            # value fits, so this is a server whose metadata misdescribes
-            # the column; say which rule put the column in the copy
-            origin = (f" (not in the OSCAR 19 map: filled from the dump's {adaptive['source_column']}, "
-                      f"declared {adaptive['source_type']}, by the adaptive rule)") if adaptive else ""
+            # value fits the manifest's record of CARLOS's column, so this
+            # is a target whose column is not the one the manifest records
+            # (a --dev-target database the packaged schema gate never
+            # checks) or a server whose metadata misdescribes it. Say which
+            # rule put the column in the copy and, when the target's own
+            # declaration differs, that it does: the rule decides from the
+            # manifest so a rehearsal plans what a packaged import plans.
+            origin = ""
+            if adaptive:
+                live = (dst_cols[column].get("column_type") or "").strip()
+                drift = ""
+                if live and _type_parts(live) != _type_parts(adaptive["carlos_type"]):
+                    drift = (f"; this target declares it {_shown_type(live)}, not the manifest's "
+                             f"{_shown_type(adaptive['carlos_type'])}, which the rule decided from")
+                origin = (f" (not in the OSCAR 19 map: filled from the dump's {printable(adaptive['source_column'])}, "
+                          f"declared {_shown_type(adaptive['source_type'])}, by the adaptive rule{drift})")
             problems.append(f"{label}{origin}: {total} value(s) exceed the target limit of {limit} {unit} "
                             f"(longest {longest} {unit}) — refusing to truncate{first}")
         elif (verified is not None and column not in (repaired or ())
@@ -3627,7 +3793,8 @@ def effective_entry(table: str, entry: dict,
         adjusted[o19debug.ADAPTIVE_ENTRY_KEY] = dict(
             (d["column"], dict((k, d[k]) for k in (
                 "source_column", "source_type", "source_charset",
-                "carlos_type", "origin")))
+                "source_nullable", "carlos_type", "carlos_nullable",
+                "carlos_primitive", "origin")))
             for d in adapted)
     if remap:
         adjusted["fk_remap"] = remap
@@ -5055,6 +5222,7 @@ def run_etl(ctx, make_password_hash: Callable[[], Tuple[str, str, str]]):
 
     patch_notes: List[str] = []
     adaptive_lines: List[str] = []
+    drift_lines: List[str] = []
     effective: Dict[str, dict] = {}
     for table, entry in o19map_schema.TABLES.items():
         if entry["class"] in ("copy", "merge") and table in src_info:
@@ -5063,18 +5231,28 @@ def run_etl(ctx, make_password_hash: Callable[[], Tuple[str, str, str]]):
             effective[table] = adjusted
             patch_notes.extend(notes)
             adaptive_lines.extend(adaptive_report_lines(table, entry, src_info[table]))
+            drift_lines.extend(adaptive_drift_lines(table, adjusted,
+                                                    dst_info.get(table) or {}))
     if patch_notes:
         report("patch-level variance ({0} note(s)):\n  ".format(
             len(patch_notes)) + "\n  ".join(patch_notes))
     if adaptive_lines:
         # the columns of another OSCAR line that CARLOS has by name: what
-        # the copy fills from them and what it archives instead, and why
-        # (P2 wrote the same decisions to adaptation-ledger.txt)
+        # the copy is to fill from them and what it is to archive instead,
+        # and why (P2 wrote the same decisions to adaptation-ledger.txt).
+        # Written before the prechecks and the copy, so it is the plan:
+        # a refusal below leaves it standing as what was planned, and the
+        # copy's own parity checks say what was written.
         filled = sum(len(e.get(o19debug.ADAPTIVE_ENTRY_KEY) or {})
                      for e in effective.values())
-        report("adaptive columns: {0} filled from the dump, {1} archived "
-               "instead:\n  ".format(filled, len(adaptive_lines) - filled)
+        report("adaptive columns planned: {0} to be filled from the dump, "
+               "{1} to be archived instead:\n  ".format(
+                   filled, len(adaptive_lines) - filled)
                + "\n  ".join(adaptive_lines))
+    if drift_lines:
+        report("adaptive columns this target declares otherwise than the "
+               "manifest ({0}):\n  ".format(len(drift_lines))
+               + "\n  ".join(drift_lines))
 
     # the charset scan first (reads only): the never-truncate pre-check
     # below must measure the text as it will be stored, i.e. repaired

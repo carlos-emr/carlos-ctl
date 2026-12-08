@@ -7,6 +7,7 @@ Run (from the repository root):
 """
 
 import ast
+import itertools
 import unittest
 from pathlib import Path
 
@@ -477,21 +478,54 @@ class TestTheAdaptiveRuleIsTheSameRule(unittest.TestCase):
         {},
         {"cols": ["a"]},
         {"cols": ["a"], "adaptive": {"extra": {"origin": "", "type":
-                                               "varchar(40)"}}},
+                                               "varchar(40)",
+                                               "nullable": True}}},
         {"cols": ["a"], "adaptive": {"Extra": {"origin": "update-x.sql",
-                                               "type": "int(11)"}}},
+                                               "type": "int(11)",
+                                               "nullable": True}}},
         # a merge table never takes an adaptive column, whatever it says
         {"class": "merge", "cols": ["a"],
-         "adaptive": {"extra": {"origin": "", "type": "varchar(40)"}}},
+         "adaptive": {"extra": {"origin": "", "type": "varchar(40)",
+                                "nullable": True}}},
         {"class": "copy", "cols": ["a"],
-         "adaptive": {"extra": {"origin": "", "type": "varchar(40)"},
-                      "other": {"origin": "", "type": "datetime"}}},
+         "adaptive": {"extra": {"origin": "", "type": "varchar(40)",
+                                "nullable": True},
+                      "other": {"origin": "", "type": "datetime",
+                                "nullable": True}}},
+        # CARLOS's column NOT NULL, or read as a primitive, or a ruling
+        # that does not say: a NULL or a zero date would not arrive as it
+        # was
+        {"cols": ["a"], "adaptive": {
+            "extra": {"origin": "", "type": "int(11)", "nullable": False},
+            "other": {"origin": "", "type": "datetime", "nullable": False}}},
+        {"cols": ["a"], "adaptive": {
+            "extra": {"origin": "", "type": "int(11)", "nullable": True,
+                      "primitive": True},
+            "other": {"origin": "", "type": "date", "nullable": "YES"}}},
+        {"cols": ["a"], "adaptive": {"extra": {"origin": "",
+                                               "type": "varchar(255)"}}},
         # malformed rules: no type, or a bare origin string
-        {"cols": ["a"], "adaptive": {"extra": {"origin": ""}}},
+        {"cols": ["a"], "adaptive": {"extra": {"origin": "",
+                                               "nullable": True}}},
         {"cols": ["a"], "adaptive": {"extra": "update-x.sql"}},
         # an adaptive name that is also mapped: mapping wins either way
         {"cols": ["extra"], "adaptive": {"extra": {"origin": "",
-                                                   "type": "text"}}},
+                                                   "type": "text",
+                                                   "nullable": True}}},
+    ]
+
+    #: the dump's declaration of a column's nullability: nullable, NOT
+    #: NULL, and not reported (an inventory without IS_NULLABLE)
+    NULLABLE = [True, False, None]
+
+    #: the manifest's ruling on CARLOS's column, as adaptive_value_refusal
+    #: reads it, malformed ones included
+    RULINGS = [
+        None, "update-x.sql", {}, {"nullable": True}, {"nullable": False},
+        {"nullable": None}, {"nullable": "NO"}, {"nullable": 0},
+        {"nullable": True, "primitive": True},
+        {"nullable": False, "primitive": True},
+        {"nullable": True, "primitive": "yes"},
     ]
 
     #: staged columns: {name: COLUMN_TYPE}, with case twins of the rules
@@ -521,19 +555,45 @@ class TestTheAdaptiveRuleIsTheSameRule(unittest.TestCase):
                     o19etl.adaptive_type_ok(source_type, carlos_type,
                                             charset), label)
 
+    def test_both_sides_rule_the_same_values_alike(self):
+        for source_type, carlos_type in self.TYPES:
+            for nullable in self.NULLABLE:
+                for rule in self.RULINGS:
+                    label = "{0!r} ({1!r}) into {2!r} ruled {3!r}".format(
+                        source_type, nullable, carlos_type, rule)
+                    self.assertEqual(
+                        o19_preflight.adaptive_value_refusal(
+                            source_type, carlos_type, nullable, rule),
+                        o19etl.adaptive_value_refusal(
+                            source_type, carlos_type, nullable, rule),
+                        label)
+
+    def test_both_sides_show_a_declaration_alike(self):
+        shown = [t for pair in self.TYPES for t in pair] + [
+            "varchar(10)\x00", "enum('a\nb')", "set('\x1b[31m')",
+            "int(11)\u2028", "text\U0001f600", "enum('caf\xe9')", 7]
+        for text in shown:
+            self.assertEqual(o19_preflight._shown_type(text),
+                             o19etl._shown_type(text), repr(text))
+            self.assertEqual(o19_preflight.printable(text),
+                             o19etl.printable(text), repr(text))
+
     def test_both_sides_copy_and_call_unknown_the_same_columns(self):
         for entry in self.ENTRIES:
             for source in self.SOURCES:
-                for charset in self.CHARSETS:
+                for charset, nullable in itertools.product(self.CHARSETS,
+                                                           self.NULLABLE):
                     # the preflight's inventory shape, and the ETL's
                     inventory = dict(
-                        (c, {"column_type": t, "charset": charset or None})
+                        (c, {"column_type": t, "charset": charset or None,
+                             "nullable": nullable})
                         for c, t in source.items())
                     etl_cols = dict(
-                        (c, {"column_type": t, "charset": charset or None})
+                        (c, {"column_type": t, "charset": charset or None,
+                             "nullable": nullable})
                         for c, t in source.items())
-                    label = "{0!r} over {1!r} in {2!r}".format(
-                        entry, source, charset)
+                    label = "{0!r} over {1!r} in {2!r} ({3!r})".format(
+                        entry, source, charset, nullable)
                     self.assertEqual(
                         o19_preflight.adaptive_decisions(entry, inventory),
                         o19etl.adaptive_decisions(entry, etl_cols), label)
@@ -558,7 +618,7 @@ class TestTheAdaptiveRuleIsTheSameRule(unittest.TestCase):
         """Without the types neither side can know a column fits, so
         neither copies one: the column stays unknown, archived."""
         entry = {"cols": ["a"], "adaptive": {"extra": {
-            "origin": "", "type": "varchar(255)"}}}
+            "origin": "", "type": "varchar(255)", "nullable": True}}}
         names = ["a", "extra"]
         self.assertEqual(o19_preflight.adaptive_columns(entry, names), [])
         self.assertEqual(o19etl.adaptive_columns(
@@ -587,6 +647,16 @@ class TestTheAdaptiveRuleIsTheSameRule(unittest.TestCase):
                         o19_preflight.unknown_columns(entry, source),
                         o19etl.unknown_columns(entry, etl_cols),
                         "{0}.{1} as {2}".format(table, col, offered))
+                    for nullable in self.NULLABLE:
+                        typed = dict(
+                            (c, {"column_type": t, "charset": "utf8mb4",
+                                 "nullable": nullable})
+                            for c, t in source.items())
+                        self.assertEqual(
+                            o19_preflight.adaptive_decisions(entry, typed),
+                            o19etl.adaptive_decisions(entry, typed),
+                            "{0}.{1} as {2} ({3!r})".format(
+                                table, col, offered, nullable))
                 seen += 1
         self.assertGreater(seen, 20, "the manifest ships no adaptive rules")
 

@@ -73,7 +73,7 @@ import subprocess
 import sys
 
 # === BEGIN GENERATED DATA (generate_manifests.py) ===
-SCHEMA_MAP_VERSION = 'o19map-9+785e465d'
+SCHEMA_MAP_VERSION = 'o19map-9+0d112e86'
 O19_PROFILE = 'on'
 SUPPORTED_PROVINCES = ['on', 'bc']
 REQUIRED_TABLES = [
@@ -982,7 +982,7 @@ APPOINTMENT_STATUS_RULES = {
     'carlos_added': ['f', 'h'],
 }
 PROFILE_BC = {
-    'SCHEMA_MAP_VERSION': 'o19map-9+30d730d2',
+    'SCHEMA_MAP_VERSION': 'o19map-9+a0c2c525',
     'O19_PROFILE': 'bc',
     'PATIENT_DATA_TABLES': [
         'DrugDispensing',
@@ -1732,7 +1732,7 @@ PROFILES = {'bc': PROFILE_BC}
 #: that left nothing visible, or whose objects a later one removed,
 #: is only counted (SCHEMA_PATCH_UNMARKED). Read by
 #: check_source_fingerprint.
-SCHEMA_PATCH_UNMARKED = 271
+SCHEMA_PATCH_UNMARKED = 260
 SCHEMA_PATCHES = (
     ('update-2006-12-05.sql', 'oscar', '', (
         'formrourke2006.p1_signature2w', 'formrourke2006.p1_signature1w',
@@ -1763,6 +1763,7 @@ SCHEMA_PATCHES = (
     ('update-2007-07-13.sql', 'oscar', '', (
         'hl7textinfo', 'hl7textmessage', 'oscarkeys', 'publickeys',
     )),
+    ('update-2007-07-17.sql', 'oscar', '', ('formconsult',)),
     ('update-2007-07-25.sql', 'oscar', '', ('gstcontrol',)),
     ('update-2007-08-01.sql', 'oscar', '', (
         'waitinglist.id', 'waitinglist.is_history', 'waitinglistname.group_no',
@@ -1805,20 +1806,21 @@ SCHEMA_PATCHES = (
     ('update-2008-03-13.sql', 'oscar', '', ('provider_facility.provider_no',)),
     ('update-2008-03-16.sql', 'oscar', '', ('formbchp',)),
     ('update-2008-03-19.sql', 'oscar', '', (
-        'formgrowthchart.date_8', 'formgrowthchart.age_8',
-        'formgrowthchart.stature_8', 'formgrowthchart.weight_8',
-        'formgrowthchart.comment_8', 'formgrowthchart.bmi_8',
+        'formgrowthchart.date_8', 'formgrowthchart.bmi_14',
+        'formgrowthchart.bmi_21', 'formgrowthchart.bmi_28',
+        'formgrowthchart.bmi_35', 'formgrowthchart.bmi_42',
     )),
+    ('update-2008-03-24.sql', 'oscar', '', ('formchf',)),
     ('update-2008-03-31.sql', 'oscar', '', ('user_ds_message_prefs',)),
     ('update-2008-04-04.sql', 'oscar', '', ('hash_audit.pkid',)),
     ('update-2008-04-06.sql', 'oscar', '', (
-        'formbcar2007.ar2_epds1', 'formbcar2007.ar2_epds2',
-        'formbcar2007.ar2_epds3', 'formbcar2007.ar2_epds4',
-        'formbcar2007.ar2_epds5', 'formbcar2007.ar2_epds6',
+        'formbcar2007.ar2_epds1', 'formbcar2007.ar2_epds4',
+        'formbcar2007.ar2_epds7', 'formbcar2007.ar2_epds10',
+        'formbcar2007.ar2_tweakw', 'formbcar2007.ar2_tweakk',
     )),
     ('update-2008-04-07.sql', 'oscar', '', (
-        'lst_orgcd', 'secrole.description', 'secobjectname.description',
-        'secobjectname.orgapplicable',
+        'lst_orgcd', 'secrole.description', 'secuserrole',
+        'secobjectname.description', 'secobjectname.orgapplicable',
     )),
     ('update-2008-04-22.sql', 'oscar', '', (
         'formlabreq07.fobt_nonccc', 'formlabreq07.fobt_ccc',
@@ -1830,6 +1832,7 @@ SCHEMA_PATCHES = (
         'drugs.unitname', 'favorites.unitname',
     )),
     ('update-2008-08-27.sql', 'oscar', '', ('demographic.newsletter',)),
+    ('update-2008-08-28.sql', 'oscar', '', ('icd10',)),
     ('update-2008-09-03.sql', 'oscar', '', ('favoritesprivilege',)),
     ('update-2008-09-07.sql', 'oscar', '', ('provider.practitionerno',)),
     ('update-2008-11-27.sql', 'oscar', '', ('reporttemplates.type',)),
@@ -1837,7 +1840,7 @@ SCHEMA_PATCHES = (
     ('update-2008-12-15.sql', 'oscar', '', (
         'demographic.title', 'drugs.long_term', 'drugs.past_med',
         'drugs.patient_compliance', 'drugs.last_refill_date',
-        'drugs.drug_form',
+        'favorites.drug_form',
     )),
     ('update-2008-12-16.sql', 'oscar', '', ('formbcar2007.ar2_urinecstxt',)),
     ('update-2009-01-14.sql', 'oscar', '', (
@@ -1915,12 +1918,12 @@ SCHEMA_PATCHES = (
         'hl7textmessage.servicename', 'hl7textmessage.created',
         'professionalspecialists.edataurl',
         'professionalspecialists.edataoscarkey',
-        'professionalspecialists.edataservicekey',
-        'professionalspecialists.edataservicename',
+        'professionalspecialists.edataservicekey', 'publickeys.privatekey',
     )),
     ('update-2010-06-29-2.sql', 'oscar', '', (
         'gstcontrol.id', 'billingperclimit.id',
     )),
+    ('update-2010-07-07.sql', 'oscar', '', ('log',)),
     ('update-2010-09-05.sql', 'oscar', '', ('providerpreference',)),
     ('update-2010-10-07.sql', 'oscar', '', (
         'demographic.lastupdateuser', 'demographic.lastupdatedate',
@@ -1948,10 +1951,16 @@ SCHEMA_PATCHES = (
     ('update-2011-01-18.sql', 'oscar', '', ('consultationrequestext',)),
     ('update-2011-02-15.sql', 'oscar', '', ('casemgmt_note.appointmentno',)),
     ('update-2011-02-22.sql', 'oscar', '', ('measurements.appointmentno',)),
+    ('update-2011-03-14.sql', 'oscar', '', ('eyeformconsultationreport',)),
     ('update-2011-03-15.sql', 'oscar', '', (
         'providerpreference.defaultdonotdeletebilling',
         'providerpreference.defaultdxcode',
     )),
+    ('update-2011-03-22.sql', 'oscar', '', (
+        'eyeformfollowup', 'eyeformprocedurebook', 'eyeformtestbook',
+        'eyeform', 'eyeformocularprocedure', 'eyeformmacro',
+    )),
+    ('update-2011-04-01.sql', 'oscar', '', ('demographiccontact', 'contact')),
     ('update-2011-04-11.1.sql', 'oscar', '', ('ctl_billingservice.id',)),
     ('update-2011-04-15.sql', 'oscar', '', (
         'providerpreferenceappointmentscreenquicklink',
@@ -1967,13 +1976,14 @@ SCHEMA_PATCHES = (
     ('update-2011-05-11.sql', 'oscar', '', (
         'pharmacyinfo.servicelocationidentifier',
     )),
+    ('update-2011-05-16.sql', 'oscar', '', ('appointmenttype',)),
     ('update-2011-05-24.sql', 'oscar', '', ('drugreason',)),
     ('update-2011-05-26.sql', 'oscar', '', (
-        'drugs.etreatmenttype', 'formrourke2009.p1_breastfeeding1wokconcerns',
-        'formrourke2009.p1_breastfeeding1wnotdiscussed',
-        'formrourke2009.p1_formulafeeding1wokconcerns',
-        'formrourke2009.p1_formulafeeding1wnotdiscussed',
-        'formrourke2009.p1_stoolurine1wokconcerns',
+        'drugs.etreatmenttype', 'formrourke2009.p2_choking6mnotdiscussed',
+        'formrourke2009.p3_liquids9mokconcerns',
+        'formrourke2009.p3_corneal9mnotdiscussed',
+        'formrourke2009.p4_points2wantnotdiscussed',
+        'formrourke2009.p4_nippisingattained',
     )),
     ('update-2011-05-30.sql', 'oscar', '', (
         'facility.enableencountertime',
@@ -2017,7 +2027,9 @@ SCHEMA_PATCHES = (
     )),
     ('update-2011-06-29.sql', 'oscar', '', ('casemgmt_note_link.other_id',)),
     ('update-2011-07-12.sql', 'oscar', '', ('flowsheetusercreated',)),
-    ('update-2011-07-19.sql', 'oscar', '', ('hrmdocument.hrmcategoryid',)),
+    ('update-2011-07-19.sql', 'oscar', '', (
+        'hrmdocument.hrmcategoryid', 'hrmcategory',
+    )),
     ('update-2011-07-26.sql', 'oscar', '', ('issue.sortorderid',)),
     ('update-2011-07-27.sql', 'oscar', '', (
         'hrmdocument.sourcefacility', 'providerlabroutingfavorites',
@@ -2060,8 +2072,8 @@ SCHEMA_PATCHES = (
     )),
     ('update-2012-01-19.sql', 'oscar', '', ('measurementtype.createdate',)),
     ('update-2012-02-07.sql', 'oscar', '', ('ocanstaffform.consent',)),
-    ('update-2012-02-21.sql', 'oscar', '', (
-        'contact.deleted', 'contact.updatedate',
+    ('update-2012-02-16.sql', 'oscar', '', (
+        'doc_category', 'doc_manager', 'uploadfile_from',
     )),
     ('update-2012-02-23.sql', 'oscar', '', ('remotereferral',)),
     ('update-2012-02-28_on.sql', 'oscar', 'on', (
@@ -2091,7 +2103,7 @@ SCHEMA_PATCHES = (
     )),
     ('update-2012-03-06.1.sql', 'oscar', '', ('hl7textinfo.label',)),
     ('update-2012-03-06.sql', 'oscar', '', (
-        'log.securityid', 'billingservice.sliflag',
+        'log.securityid', 'billingservice.sliflag', 'clinic_nbr',
     )),
     ('update-2012-03-08.sql', 'oscar', '', (
         'cssstyles', 'billingservice.displaystyle',
@@ -2152,40 +2164,45 @@ SCHEMA_PATCHES = (
     )),
     ('update-2012-05-21.1.sql', 'oscar', '', ('formonarenhanced',)),
     ('update-2012-05-29.sql', 'oscar', 'on', (
-        'formonar.pg1_labextra1name', 'formonar.pg1_labextra2name',
-        'formonar.pg1_labextra3name', 'formonar.pg1_labextra1value',
-        'formonar.pg1_labextra2value', 'formonar.pg1_labextra3value',
+        'formonar.pg1_labextra1name', 'formonar.pg1_labextra1value',
+        'formonar.pg2_labextra1name', 'formonar.pg2_labextra1value',
+        'formonar.pg1_commentsar1_2', 'formonar.pg1_lockpage',
+    )),
+    ('update-2012-05-30-hsfo2.sql', 'oscar', '', (
+        'form_hsfo2_visit', 'hsfo2_patient', 'hsfo2_system',
+        'hsfo_recommit_schedule',
     )),
     ('update-2012-06-07.sql', 'oscar', '', ('pagemonitor',)),
     ('update-2012-06-08.sql', 'oscar', '', ('formonarenhanced.episodeid',)),
     ('update-2012-06-13.sql', 'oscar', '', (
         'formonarenhanced.pg1_labcustom1label',
-        'formonarenhanced.pg1_labcustom1result',
-        'formonarenhanced.pg1_labcustom2label',
         'formonarenhanced.pg1_labcustom2result',
-        'formonarenhanced.pg1_labcustom3label',
-        'formonarenhanced.pg1_labcustom3result',
+        'formonarenhanced.pg1_labcustom4label',
+        'formonarenhanced.ar2_labcustom1result',
+        'formonarenhanced.ar2_labcustom3label',
+        'formonarenhanced.ar2_labcustom4result',
     )),
     ('update-2012-06-14.sql', 'oscar', '', (
         'formonarenhanced.pg1_geneticd1', 'formonarenhanced.pg1_geneticd2',
         'episode.notes',
     )),
     ('update-2012-06-19.sql', 'oscar', '', (
-        'formonarenhanced.pg1_year11', 'formonarenhanced.pg1_sex11',
-        'formonarenhanced.pg1_oh_gest11', 'formonarenhanced.pg1_weight11',
-        'formonarenhanced.pg1_length11', 'formonarenhanced.pg1_place11',
+        'formonarenhanced.pg1_year11', 'formonarenhanced.pg1_length11',
+        'formonarenhanced.pg1_ass11', 'formonarenhanced.pg1_oh_gest12',
+        'formonarenhanced.pg1_svb12', 'formonarenhanced.pg1_comments2ar1',
     )),
     ('update-2012-06-22.sql', 'oscar', '', ('borntransmissionlog',)),
     ('update-2012-06-23.sql', 'oscar', '', (
-        'formonarenhanced.pg2_date55', 'formonarenhanced.pg2_gest55',
-        'formonarenhanced.pg2_ht55', 'formonarenhanced.pg2_wt55',
-        'formonarenhanced.pg2_presn55', 'formonarenhanced.pg2_fhr55',
+        'formonarenhanced.pg2_date55', 'formonarenhanced.pg2_gest58',
+        'formonarenhanced.pg2_wt61', 'formonarenhanced.pg2_fhr64',
+        'formonarenhanced.pg2_urinegl67', 'formonarenhanced.pg2_comments70',
     )),
     ('update-2012-06-26.sql', 'oscar', '', (
         'providerpreference.erxenabled', 'providerpreference.erx_sso_url',
         'providerpreference.erxusername', 'providerpreference.erxpassword',
         'providerpreference.erxfacility', 'providerpreference.erxtrainingmode',
     )),
+    ('update-2012-06-29.sql', 'oscar', '', ('vacancy',)),
     ('update-2012-07-06.sql', 'oscar', '', ('mygroup.default_billing_form',)),
     ('update-2012-07-10.sql', 'oscar', '', ('formonarenhanced.sent_to_born',)),
     ('update-2012-07-11.sql', 'oscar', '', ('pagemonitor.pageid',)),
@@ -2236,6 +2253,7 @@ SCHEMA_PATCHES = (
         'vacancy_client_match.proportion',
     )),
     ('update-2013-01-30.sql', 'oscar', '', ('default_issue',)),
+    ('update-2013-02-01.sql', 'oscar', '', ('validations',)),
     ('update-2013-02-02.sql', 'oscar', '', ('formlabreq10.letterhead',)),
     ('update-2013-02-22.sql', 'oscar', '', (
         'facility.assignnewvacancyticklerprovider',
@@ -2291,9 +2309,9 @@ SCHEMA_PATCHES = (
     )),
     ('update-2013-12-17.sql', 'oscar', '', ('preventionslotnrs',)),
     ('update-2014-03-03.sql', 'oscar', '', (
-        'sharing_affinity_domain', 'sharing_actor',
-        'sharing_policy_definition', 'sharing_acl_definition',
-        'sharing_value_set', 'sharing_code_mapping',
+        'sharing_affinity_domain', 'sharing_acl_definition',
+        'sharing_clinic_info', 'sharing_patient_network',
+        'sharing_mapping_eform', 'sharing_exported_doc',
     )),
     ('update-2014-04-08.sql', 'oscar', '', (
         'patientlabrouting.datemodified',
@@ -2308,7 +2326,7 @@ SCHEMA_PATCHES = (
     ('update-2014-06-24.sql', 'oscar', '', ('ornckdscreeningreportlog',)),
     ('update-2014-08-01.sql', 'oscar', '', ('demographiccustarchive',)),
     ('update-2014-08-25.sql', 'oscar', '', ('productlocation',)),
-    ('update-2014-09-05.sql', 'oscar', '', ('fax_config',)),
+    ('update-2014-09-05.sql', 'oscar', '', ('faxes', 'fax_config')),
     ('update-2014-09-29.sql', 'oscar', '', ('reporttemplates.sequence',)),
     ('update-2014-10-10.sql', 'oscar', '', (
         'demographicpharmacy.preferredorder',
@@ -2349,9 +2367,8 @@ SCHEMA_PATCHES = (
     ('update-2015-04-09.bc.sql', 'oscar', 'bc', ('formbpmh',)),
     ('update-2015-04-26.sql', 'oscar', '', (
         'billing_on_item_payment', 'billing_on_transaction',
-        'billing_on_payment.paymenttypeid', 'billing_on_payment.creator',
-        'billing_on_payment.total_payment',
-        'billing_on_payment.total_discount',
+        'billing_on_payment.creator', 'billing_on_payment.total_discount',
+        'billing_on_payment.total_credit', 'site.siteurl',
     )),
     ('update-2015-04-27.1.sql', 'oscar', '', (
         'preventions.restricttoprogram', 'preventions.programno',
@@ -2410,8 +2427,8 @@ SCHEMA_PATCHES = (
     ('update-2016-04-25-bc.sql', 'oscar', 'bc', ('billingperclimit',)),
     ('update-2016-04-28.sql', 'oscar', '', ('reporttemplates.category',)),
     ('update-2016-06-06.sql', 'oscar', '', (
-        'messagetbl.type', 'messagetbl.type_link', 'msgdemomap.id',
-        'provider.supervisor', 'oscar_msg_type',
+        'resident_oscarmsg', 'messagetbl.type', 'messagetbl.type_link',
+        'msgdemomap.id', 'provider.supervisor', 'oscar_msg_type',
     )),
     ('update-2016-06-16.sql', 'oscar', '', ('fax_config.senderemail',)),
     ('update-2016-07-15.sql', 'oscar', '', ('dashboard', 'indicatortemplate')),
@@ -2456,8 +2473,9 @@ SCHEMA_PATCHES = (
     ('update-2018-05-31.sql', 'later', '', ('view.providerno',)),
     ('update-2018-07-23.sql', 'later', '', (
         'dhirsubmissionlog', 'borntransmissionlog.demographicno',
-        'borntransmissionlog.type', 'borntransmissionlog.httpcode',
-        'borntransmissionlog.httpresult', 'borntransmissionlog.httpheaders',
+        'borntransmissionlog.type', 'borntransmissionlog.httpresult',
+        'borntransmissionlog.httpheaders',
+        'borntransmissionlog.contentlocation',
     )),
     ('update-2018-10-02.sql', 'later', '', ('oscarjob.config',)),
     ('update-2018-10-18.sql', 'later', '', (
@@ -2487,9 +2505,9 @@ SCHEMA_PATCHES = (
     )),
     ('update-2019-03-08.sql', 'later', '', ('preventionreport',)),
     ('update-2019-03-11.sql', 'later', '', (
-        'hrmdocument.formattedname', 'hrmdocument.dob', 'hrmdocument.gender',
-        'hrmdocument.hcn', 'hrmdocument.recipientid',
-        'hrmdocument.recipientname',
+        'hrmdocument.formattedname', 'hrmdocument.gender',
+        'hrmdocument.recipientid', 'hrmdocument.recipientproviderno',
+        'hrmdocument.subclassname', 'hrmlogentry',
     )),
     ('update-2019-03-12.sql', 'later', '', (
         'olisproviderpreferences.lastrun', 'olisresults', 'olisquerylog',
@@ -2499,16 +2517,17 @@ SCHEMA_PATCHES = (
         'groupmembers_tbl.destinationfacilityid',
         'messagelisttbl.destinationfacilityid',
         'messagelisttbl.sourcefacilityid', 'oscar_msg_type.code',
-        'groupmembers_tbl.cliniclocationno',
+        'msgintegratordemomap',
     )),
     ('update-2019-04-10.sql', 'later', '', ('appdefinition.consenttypeid',)),
     ('update-2019-06-13.sql', 'later', '', ('serviceclient.lifetime',)),
     ('update-2019-07-12.1.sql', 'later', '', ('iso36612',)),
     ('update-2019-07-12.sql', 'later', '', (
         'demographic.residentialaddress', 'demographic.residentialcity',
-        'demographic.residentialprovince', 'demographic.residentialpostal',
+        'demographic.residentialprovince',
         'demographicarchive.residentialaddress',
         'demographicarchive.residentialcity',
+        'demographicarchive.residentialpostal',
     )),
     ('update-2019-10-09.sql', 'later', '', ('eformdocs',)),
     ('update-2019-10-30.sql', 'later', '', (
@@ -2556,8 +2575,8 @@ SCHEMA_PATCHES = (
     )),
     ('update-2024-01-09.sql', 'later', '', (
         'demographic.genderid', 'demographic.pronoun', 'demographic.pronounid',
-        'demographic.gender', 'demographicarchive.genderid',
-        'demographicarchive.pronoun',
+        'demographicarchive.genderid', 'demographicarchive.pronoun',
+        'demographicarchive.gender',
     )),
     ('update-2024-01-30.sql', 'later', '', (
         'demographic.pref_name', 'demographicarchive.pref_name',
@@ -4067,16 +4086,18 @@ def check_digital_signatures(c):
 def live_column_inventory(c):
     """Read the source once for optional, unknown and unsafe columns:
     {table: {column: {"column_type": COLUMN_TYPE, "charset":
-    CHARACTER_SET_NAME or None}}}, the shape o19etl.introspect_columns
-    gives the same two facts. Read as names everywhere but the adaptive
-    rule, which needs the declaration (adaptive_type_refusal); a server
+    CHARACTER_SET_NAME or None, "nullable": IS_NULLABLE = 'YES' or
+    None}}}, the shape o19etl.introspect_columns gives the same three
+    facts. Read as names everywhere but the adaptive rule, which needs the
+    declaration (adaptive_type_refusal, adaptive_value_refusal): a server
     answering without the type leaves it '' and no column is taken as
-    adaptive, and one answering without the character set leaves it None,
-    which that rule counts at four bytes a stored byte."""
+    adaptive, one answering without the character set leaves it None,
+    which that rule counts at four bytes a stored byte, and one answering
+    without the nullability leaves it None, which it reads as nullable."""
     try:
         rows = c.query(
             "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, "
-            "IFNULL(CHARACTER_SET_NAME, '') "
+            "IFNULL(CHARACTER_SET_NAME, ''), IS_NULLABLE "
             "FROM information_schema.COLUMNS "
             "WHERE TABLE_SCHEMA = {0}".format(c.schema_expr))
     except Exception as exc:
@@ -4089,10 +4110,12 @@ def live_column_inventory(c):
     tables = set(c.live_names)
     columns = {}
     for row in rows:
-        if len(row) in (2, 3, 4) and row[0] in tables and row[1]:
+        if len(row) in (2, 3, 4, 5) and row[0] in tables and row[1]:
+            nullable = (str(row[4]).upper() if len(row) > 4 else "")
             columns.setdefault(row[0], {})[row[1]] = {
                 "column_type": (row[2] if len(row) > 2 else "") or "",
-                "charset": (row[3] if len(row) > 3 else "") or None}
+                "charset": (row[3] if len(row) > 3 else "") or None,
+                "nullable": {"YES": True, "NO": False}.get(nullable)}
     return columns
 
 
@@ -4931,6 +4954,31 @@ ADAPTIVE_MAX_CHAR_BYTES = 4
 #: one of their characters takes; any other is counted at
 #: ADAPTIVE_MAX_CHAR_BYTES for each byte it stores
 ADAPTIVE_UTF8_CHARSETS = {"utf8mb4": 4, "utf8mb3": 3, "utf8": 3}
+#: the types whose zero date the copy stores as NULL in a nullable CARLOS
+#: column (o19etl.sanitize_expr)
+ADAPTIVE_ZERO_DATE_TYPES = ("date", "datetime", "timestamp")
+
+
+def printable(text):
+    """`text` with every control or format character written as an escape
+    (`\\n`, `\\x1b`, `\\u2028`) and everything else as it is, so a name or
+    declaration read from the source can neither start a report line of
+    its own nor reach a terminal as a control sequence. A deliberate copy
+    of o19etl.printable, held to the same answers by
+    tests/test_sql_escape_contract.py."""
+    out = []
+    for ch in str(text):
+        if ch.isprintable():
+            out.append(ch)
+        elif ch in "\n\r\t":
+            out.append({"\n": "\\n", "\r": "\\r", "\t": "\\t"}[ch])
+        elif ord(ch) < 0x100:
+            out.append("\\x{0:02x}".format(ord(ch)))
+        elif ord(ch) < 0x10000:
+            out.append("\\u{0:04x}".format(ord(ch)))
+        else:
+            out.append("\\U{0:08x}".format(ord(ch)))
+    return "".join(out)
 
 
 def _value_list(text):
@@ -5012,11 +5060,12 @@ def _type_parts(column_type):
 def _shown_type(column_type):
     """A declaration as the refusal reasons show it: on one line with its
     words single-spaced, except the members of an ENUM or SET, which are
-    shown as declared (`'Not  Set'` keeps both spaces)."""
+    shown as declared (`'Not  Set'` keeps both spaces) but for a control
+    character, which is shown as its escape (printable)."""
     base, rest, _unsigned = _type_parts(column_type)
     if base in ("enum", "set"):
-        return base + rest
-    return " ".join(str(column_type).split())
+        return printable(base + rest)
+    return printable(" ".join(str(column_type).split()))
 
 
 def _declared_length(rest):
@@ -5118,13 +5167,58 @@ def adaptive_type_ok(source_type, carlos_type, source_charset=None):
                                  source_charset) is None
 
 
+def adaptive_value_refusal(source_type, carlos_type, source_nullable, rule):
+    """Why the copy itself would change a value the source column can
+    hold, once its type fits; None when it changes none: a NULL into a
+    column CARLOS cannot keep one in (NOT NULL, or a Java primitive), or a
+    zero date into a nullable DATE, DATETIME or TIMESTAMP, which the copy
+    stores as NULL. `rule` is the manifest's ruling on CARLOS's column
+    (`nullable`, `primitive`); what it does not say is read the way that
+    refuses, and so is a source nullability the server does not report.
+
+    A deliberate copy of o19etl.adaptive_value_refusal, which says why at
+    length; tests/test_sql_escape_contract.py holds the two to the same
+    answers."""
+    rule = rule if isinstance(rule, dict) else {}
+    carlos_nullable = rule.get("nullable")
+    primitive = rule.get("primitive") is True
+    source = _shown_type(source_type)
+    carlos = _shown_type(carlos_type)
+    if source_nullable is not False and (carlos_nullable is not True
+                                         or primitive):
+        held = ("a nullable {0} can hold NULL".format(source)
+                if source_nullable else
+                "the dump does not say whether its {0} can hold NULL"
+                .format(source))
+        if primitive:
+            why = ("CARLOS reads its {0} as a Java primitive, which cannot"
+                   .format(carlos))
+        elif carlos_nullable is False:
+            why = "CARLOS's {0} NOT NULL cannot".format(carlos)
+        else:
+            why = ("the manifest does not say whether CARLOS's {0} can"
+                   .format(carlos))
+        return "{0}, and {1}".format(held, why)
+    if (_type_parts(carlos_type)[0] in ADAPTIVE_ZERO_DATE_TYPES
+            and carlos_nullable is not False):
+        if carlos_nullable:
+            return ("{0} can hold a zero date, which the copy stores as "
+                    "NULL in CARLOS's nullable {1}".format(_a(source),
+                                                          carlos))
+        return ("{0} can hold a zero date, which the copy stores as NULL "
+                "if CARLOS's {1} is nullable, and the manifest does not say"
+                .format(_a(source), carlos))
+    return None
+
+
 def adaptive_decisions(entry, src_cols):
     """The adaptive rule's decision on every `adaptive` column of one
     manifest entry that the source carries (column, source_column,
-    source_type, source_charset, carlos_type, origin, refusal), matched
+    source_type, source_charset, source_nullable, carlos_type,
+    carlos_nullable, carlos_primitive, origin, refusal), matched
     case-insensitively. `src_cols` is the names alone (no type is known,
     so every one is refused), {name: COLUMN_TYPE}, or {name: {column_type,
-    charset}} as live_column_inventory reads them.
+    charset, nullable}} as live_column_inventory reads them.
 
     A deliberate copy of o19etl.adaptive_decisions: this one decides what
     the operator signs off on, that one what the copy writes. Pinned in
@@ -5149,17 +5243,31 @@ def adaptive_decisions(entry, src_cols):
         if isinstance(info, dict):
             source_type = info.get("column_type") or ""
             charset = info.get("charset") or None
+            nullable = info.get("nullable")
         else:
-            source_type, charset = info or "", None
+            source_type, charset, nullable = info or "", None, None
+        if nullable not in (True, False):
+            nullable = None
         rule = rule if isinstance(rule, dict) else {}
         carlos_type = rule.get("type") or ""
+        carlos_nullable = rule.get("nullable")
+        if not plain_copy:
+            refusal = "the table is not plainly copied"
+        else:
+            refusal = adaptive_type_refusal(source_type, carlos_type,
+                                            charset)
+            if refusal is None:
+                refusal = adaptive_value_refusal(source_type, carlos_type,
+                                                 nullable, rule)
         out.append({
             "column": col, "source_column": real,
             "source_type": source_type, "source_charset": charset,
-            "carlos_type": carlos_type, "origin": rule.get("origin") or "",
-            "refusal": (adaptive_type_refusal(source_type, carlos_type,
-                                              charset)
-                        if plain_copy else "the table is not plainly copied")})
+            "source_nullable": nullable, "carlos_type": carlos_type,
+            "carlos_nullable": (carlos_nullable
+                                if carlos_nullable in (True, False)
+                                else None),
+            "carlos_primitive": rule.get("primitive") is True,
+            "origin": rule.get("origin") or "", "refusal": refusal})
     return out
 
 
@@ -5397,6 +5505,10 @@ def source_fingerprint(live_names, columns, province):
     return {
         "oscar_scripts": tally(oscar),
         "patch_level": oscar[cut - 1][0] if cut else "none",
+        # the cut is where present gives way to absent; when no script
+        # up to it is wholly there, it is an estimate, and says so
+        "patch_level_estimated": bool(cut) and not any(
+            s == "present" for _n, _o, s in oscar[:cut]),
         "absent_before_level": _capped(
             n for n, _o, s in oscar[:cut] if s == "absent"),
         "present_after_level": _capped(
@@ -5423,6 +5535,9 @@ def check_source_fingerprint(c, province):
     later = data["later_line_scripts"]["present"]
     if level == "none":
         title = "source schema shows none of OSCAR's dated scripts"
+    elif data["patch_level_estimated"]:
+        title = ("source schema's patch level is estimated at {0}: no "
+                 "dated script up to it is wholly present".format(level))
     else:
         title = ("source schema matches OSCAR's dated scripts through "
                  "{0}".format(level))
@@ -5434,8 +5549,9 @@ def check_source_fingerprint(c, province):
         "Read from table and column names, never from a row. A dated "
         "script counts as present when every table or column it left is "
         "there. The patch level is where the OSCAR 19 commit's scripts "
-        "stop being present; the lists name the exceptions. Nothing the "
-        "import decides reads this.",
+        "stop being present, an estimate when none up to it is wholly "
+        "present; the lists name the exceptions. Nothing the import "
+        "decides reads this.",
         data=data))
 
 

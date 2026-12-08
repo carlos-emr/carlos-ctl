@@ -2,11 +2,14 @@
 # Copyright (C) 2026 CARLOS Contributors
 """The adaptation ledger of an OSCAR import (experimental).
 
-One line for every table the staged dump carries and for every column of
-it that is not a routine copy, each with the decision the import takes
-and why, written at P2 (dry run and real run alike) as
-`adaptation-ledger.txt` and `adaptation-ledger.json` in the import's
-state directory.
+One line for every table the staged dump carries and, for each table the
+import copies or merges, for every column of it that is not a routine
+copy, each with the decision the import takes and why, written at P2
+(dry run and real run alike) as `adaptation-ledger.txt` and
+`adaptation-ledger.json` in the import's state directory. A table kept
+whole -- reference, archive, drop or one the manifest does not know --
+is the one line: every column of it goes where the table goes, so no
+column of it has a decision of its own.
 
 It exists for the clinic whose database is not the OSCAR 19 commit the
 manifest was generated from: an older OSCAR, or one that took scripts of
@@ -17,16 +20,18 @@ the preflight, the ETL's report lines and the manifest.
 
 Decisions, never data: the ledger names tables, columns, declared types
 and dated OSCAR scripts. It reads no row and holds no value, so it can be
-shared with whoever has to rule on a column.
+shared with whoever has to rule on a column. Its text shows each of those
+through o19etl.printable, since a dump's names and ENUM members can carry
+any character.
 
 Everything here is computed by the functions the copy itself uses
 (o19etl.effective_entry, adaptive_columns, unknown_columns), so the
 ledger cannot describe a plan the ETL does not run.
 """
 
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 
-from . import o19debug, o19etl
+from . import o19debug, o19etl, o19map_schema
 
 FORMAT = 1
 KIND = "o19-adaptation-ledger"
@@ -74,10 +79,15 @@ def _preserved_as(table: str, entry: dict, col: str, shadow: str,
 
 
 def _typed(decision: dict, row: dict) -> dict:
-    """An adaptive decision's two declarations on its ledger row, and the
-    source's character set where it has one (it decides a TEXT column)."""
+    """An adaptive decision's two declarations on its ledger row -- each
+    side's type and nullability (None where it does not say), and whether
+    CARLOS reads the column as a Java primitive -- and the source's
+    character set where it has one (it decides a TEXT column)."""
     row.update(source_type=decision["source_type"],
-               carlos_type=decision["carlos_type"])
+               source_nullable=decision.get("source_nullable"),
+               carlos_type=decision["carlos_type"],
+               carlos_nullable=decision.get("carlos_nullable"),
+               carlos_primitive=decision.get("carlos_primitive") is True)
     if decision.get("source_charset"):
         row["source_charset"] = decision["source_charset"]
     return row
@@ -108,7 +118,8 @@ def _table_columns(table: str, entry: dict, src_cols: Dict[str, dict],
             "column": d["column"], "decision": "adaptive",
             "reason": "not in the OSCAR 19 map; the dump's {0} fills "
                       "CARLOS's own {1}{2}".format(
-                          d["source_type"], d["carlos_type"],
+                          o19etl._shown_type(d["source_type"]),
+                          o19etl._shown_type(d["carlos_type"]),
                           " (CARLOS has it from {0})".format(origin)
                           if origin else ""),
             "source_column": d["source_column"], "origin": origin}))
@@ -156,13 +167,20 @@ def _table_columns(table: str, entry: dict, src_cols: Dict[str, dict],
 def build(tables: Dict[str, dict], staged: Dict[str, Dict[str, dict]],
           province: str, schema_map_version: str,
           fingerprint: Optional[dict] = None,
-          archive: str = "o19_archive") -> Dict:
+          archive: str = "o19_archive",
+          tolerated: Optional[Iterable[str]] = None) -> Dict:
     """The ledger for one staged dump.
 
     tables       the bound schema manifest's TABLES
     staged       {staged table: {column: info}}, as
                  o19etl.introspect_columns reads the staging schema
-    fingerprint  the preflight's `source-fingerprint` data, if it ran"""
+    fingerprint  the preflight's `source-fingerprint` data, if it ran
+    tolerated    the manifest's PRISTINE_TOLERATED_TABLES (default: the
+                 bound manifest's), whose rows P4 clears when the dump
+                 lacks the table (o19etl.absent_table_disposition)"""
+    if tolerated is None:
+        tolerated = getattr(o19map_schema, "PRISTINE_TOLERATED_TABLES", ())
+    tolerated = set(tolerated)
     by_lower = {t.lower(): t for t in tables}
     src_tables = {by_lower[t.lower()] for t in staged if t.lower() in by_lower}
     out_tables: List[dict] = []
@@ -193,6 +211,10 @@ def build(tables: Dict[str, dict], staged: Dict[str, Dict[str, dict]],
         out_tables.append(row)
     absent = sorted((t for t in tables if t not in src_tables),
                     key=lambda t: (t.lower(), t))
+    # what P4 does with each: the same decision etl_absent_table executes,
+    # taken for a target that has the table, as every CARLOS target does
+    cleared = [t for t in absent if o19etl.absent_table_disposition(
+        t, tables[t].get("class"), tolerated, True)[0]]
     return {
         "format": FORMAT,
         "kind": KIND,
@@ -200,9 +222,11 @@ def build(tables: Dict[str, dict], staged: Dict[str, Dict[str, dict]],
         "province": province,
         "source_fingerprint": fingerprint,
         "counts": {"tables": table_counts, "columns": column_counts,
-                   "manifest_tables_absent": len(absent)},
+                   "manifest_tables_absent": len(absent),
+                   "manifest_tables_absent_cleared": len(cleared)},
         "tables": out_tables,
         "manifest_tables_absent": absent,
+        "manifest_tables_absent_cleared": cleared,
     }
 
 
@@ -220,7 +244,7 @@ def summary(ledger: Dict) -> str:
 
 def _named(ledger: Dict, decision: str) -> List[str]:
     """`table.column` for every column of one decision, in ledger order."""
-    return ["{0}.{1}".format(t["table"], c["column"])
+    return [o19etl.printable("{0}.{1}".format(t["table"], c["column"]))
             for t in ledger["tables"] for c in t.get("columns", ())
             if c["decision"] == decision]
 
@@ -285,6 +309,9 @@ def _fingerprint_line(fp: Optional[dict]) -> str:
     later = (fp.get("later_line_scripts") or {}).get("present", 0)
     if level == "none":
         line = "source: none of OSCAR's dated scripts found"
+    elif fp.get("patch_level_estimated"):
+        line = ("source: patch level estimated at {0} (no dated script up "
+                "to it is wholly present)".format(level))
     else:
         line = "source: OSCAR dated scripts through {0}".format(level)
     if later:
@@ -295,7 +322,9 @@ def _fingerprint_line(fp: Optional[dict]) -> str:
 
 def render_text(ledger: Dict) -> str:
     """The text ledger: a header, then one line per table and one per
-    non-routine column beneath it."""
+    non-routine column beneath it. Every name, type and reason is shown
+    through o19etl.printable, so none starts a line of its own."""
+    shown = o19etl.printable
     lines = [
         "OSCAR -> CARLOS import: adaptation ledger (experimental)",
         "manifest {0}, province {1}".format(ledger["schema_map_version"],
@@ -319,25 +348,35 @@ def render_text(ledger: Dict) -> str:
         "=" * 72,
     ]
     for t in ledger["tables"]:
-        lines.append("{0:<40} {1:<10} {2}".format(t["table"], t["decision"],
-                                                 t["reason"]))
+        lines.append("{0:<40} {1:<10} {2}".format(
+            shown(t["table"]), shown(t["decision"]), shown(t["reason"])))
         for c in t.get("columns", ()):
             lines.append("  {0:<38} {1:<12} {2}".format(
-                "{0}.{1}".format(t["table"], c["column"]), c["decision"],
-                c["reason"]))
+                shown("{0}.{1}".format(t["table"], c["column"])),
+                shown(c["decision"]), shown(c["reason"])))
         for note in t.get("notes", ()):
-            lines.append("  note: " + note)
+            lines.append("  note: " + shown(note))
     absent = ledger.get("manifest_tables_absent") or []
+    cleared = set(ledger.get("manifest_tables_absent_cleared") or ())
     if absent:
         lines.append("")
-        lines.append("{0} table(s) of the manifest are not in this dump; "
-                     "CARLOS's own (empty or seeded) tables stand:"
+        lines.append("{0} table(s) of the manifest are not in this dump."
                      .format(len(absent)))
-        row = " "
-        for t in absent:
-            if len(row) + len(t) + 1 > 78:
-                lines.append(row)
-                row = " "
-            row += " " + t
-        lines.append(row)
+        for label, names in (
+                ("CARLOS's own (empty or seeded) tables stand:",
+                 [t for t in absent if t not in cleared]),
+                ("emptied instead: P4 deletes the rows this CARLOS host "
+                 "wrote there itself, so none stands in for the clinic's:",
+                 [t for t in absent if t in cleared])):
+            if not names:
+                continue
+            lines.append(label)
+            row = " "
+            for t in names:
+                name = shown(t)
+                if len(row) + len(name) + 1 > 78:
+                    lines.append(row)
+                    row = " "
+                row += " " + name
+            lines.append(row)
     return "\n".join(lines) + "\n"

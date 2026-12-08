@@ -29,9 +29,10 @@ ENTRY = {
     "cols": ["id", "name"],
     "adaptive": {
         "snomedId": {"origin": "update-2018-01-08.sql",
-                     "type": "varchar(255)"},
-        "providerNo": {"origin": "", "type": "varchar(6)"},
-        "updated": {"origin": "update-2017-10-24.sql", "type": "datetime"},
+                     "type": "varchar(255)", "nullable": True},
+        "providerNo": {"origin": "", "type": "varchar(6)", "nullable": True},
+        "updated": {"origin": "update-2017-10-24.sql", "type": "datetime",
+                    "nullable": True},
     },
     "held": {"mfaSecret": "login table (sign-in credentials)"},
 }
@@ -281,6 +282,142 @@ class TestAdaptiveTypeOk(unittest.TestCase):
                          "the manifest records no type for CARLOS's column")
 
 
+class TestTheValueRule(unittest.TestCase):
+
+    """Once its type fits, a column is copied only when the copy changes
+    none of the values its source declaration allows: sanitize_expr puts
+    the type's zero in place of a NULL CARLOS cannot keep, and NULL in
+    place of a zero date in a nullable date column."""
+
+    def refusal(self, source_type, nullable, rule, carlos_type=None):
+        return o19etl.adaptive_value_refusal(
+            source_type, carlos_type or source_type, nullable, rule)
+
+    def test_a_nullable_source_fills_a_nullable_column(self):
+        self.assertIsNone(self.refusal("varchar(10)", True,
+                                       {"nullable": True}))
+
+    def test_a_null_carlos_declares_not_null_is_refused(self):
+        self.assertEqual(
+            self.refusal("varchar(10)", True, {"nullable": False}),
+            "a nullable varchar(10) can hold NULL, and CARLOS's "
+            "varchar(10) NOT NULL cannot")
+
+    def test_a_null_carlos_reads_as_a_primitive_is_refused(self):
+        self.assertEqual(
+            self.refusal("int(11)", True,
+                         {"nullable": True, "primitive": True}),
+            "a nullable int(11) can hold NULL, and CARLOS reads its "
+            "int(11) as a Java primitive, which cannot")
+
+    def test_a_source_that_holds_no_null_fills_either(self):
+        for rule in ({"nullable": False}, {"nullable": True,
+                                           "primitive": True}, {}, None):
+            self.assertIsNone(self.refusal("int(11)", False, rule), rule)
+
+    def test_an_unreported_source_is_taken_to_hold_null(self):
+        self.assertEqual(
+            self.refusal("varchar(10)", None, {"nullable": False}),
+            "the dump does not say whether its varchar(10) can hold NULL, "
+            "and CARLOS's varchar(10) NOT NULL cannot")
+
+    def test_a_ruling_that_does_not_say_is_read_the_way_that_refuses(self):
+        expected = ("a nullable varchar(10) can hold NULL, and the manifest "
+                    "does not say whether CARLOS's varchar(10) can")
+        for rule in ({}, None, "update-x.sql", {"nullable": "YES"},
+                     {"nullable": 1}):
+            self.assertEqual(self.refusal("varchar(10)", True, rule),
+                             expected, rule)
+
+    def test_a_zero_date_would_become_null_in_a_nullable_date(self):
+        for t in ("date", "datetime", "timestamp"):
+            self.assertEqual(
+                self.refusal(t, False, {"nullable": True}),
+                "{0} can hold a zero date, which the copy stores as NULL "
+                "in CARLOS's nullable {1}".format(o19etl._a(t), t))
+        self.assertEqual(
+            self.refusal("datetime", False, {}),
+            "a datetime can hold a zero date, which the copy stores as "
+            "NULL if CARLOS's datetime is nullable, and the manifest does "
+            "not say")
+
+    def test_a_date_carlos_requires_keeps_its_zero_date(self):
+        # no NULLIF on a NOT NULL target: a zero date arrives as it was
+        for t in ("date", "datetime", "timestamp"):
+            self.assertIsNone(self.refusal(t, False, {"nullable": False}), t)
+        # a time has no zero date to lose
+        self.assertIsNone(self.refusal("time", True, {"nullable": True}))
+
+    def test_a_null_is_named_before_a_zero_date(self):
+        self.assertEqual(
+            self.refusal("date", True, {"nullable": False}),
+            "a nullable date can hold NULL, and CARLOS's date NOT NULL "
+            "cannot")
+
+    def test_a_declaration_is_shown_with_its_control_characters_escaped(
+            self):
+        self.assertEqual(
+            self.refusal("varchar(10)\x1b[2J", True, {"nullable": False},
+                         carlos_type="varchar(10)"),
+            "a nullable varchar(10)\\x1b[2J can hold NULL, and CARLOS's "
+            "varchar(10) NOT NULL cannot")
+
+    def test_printable_escapes_only_what_a_terminal_would_act_on(self):
+        self.assertEqual(o19etl.printable("caf\xe9 \u00b5g"), "caf\xe9 \u00b5g")
+        self.assertEqual(o19etl.printable("a\x00b\nc\td\re\x7f"),
+                         "a\\x00b\\nc\\td\\re\\x7f")
+        self.assertEqual(o19etl.printable("x\u2028y\U000e0001"),
+                         "x\\u2028y\\U000e0001")
+        self.assertEqual(o19etl.printable(12), "12")
+
+    def test_a_refused_column_is_archived_and_reported(self):
+        entry = {"class": "copy", "cols": ["id"], "adaptive": {
+            "flag": {"origin": "", "type": "tinyint(1)", "nullable": False},
+            "seen": {"origin": "", "type": "date", "nullable": True}}}
+        source = {"id": col("int(11)"), "flag": col("tinyint(1)"),
+                  "seen": dict(col("date"), nullable=False)}
+        self.assertEqual(o19etl.adaptive_columns(entry, source), [])
+        self.assertEqual(o19etl.unknown_columns(entry, source),
+                         ["flag", "seen"])
+        self.assertEqual(o19etl.adaptive_report_lines("t", entry, source), [
+            "t.flag: not to be filled from the dump's flag (a nullable "
+            "tinyint(1) can hold NULL, and CARLOS's tinyint(1) NOT NULL "
+            "cannot); to be archived as an unknown column instead",
+            "t.seen: not to be filled from the dump's seen (a date can hold "
+            "a zero date, which the copy stores as NULL in CARLOS's "
+            "nullable date); to be archived as an unknown column instead"])
+        required = dict(source, flag=dict(col("tinyint(1)"), nullable=False))
+        self.assertEqual(o19etl.adaptive_columns(entry, required),
+                         [("flag", "flag")])
+
+    def test_a_target_that_differs_from_the_manifest_is_named(self):
+        entry = {o19debug.ADAPTIVE_ENTRY_KEY: {
+            "same": {"carlos_type": "varchar(20)", "carlos_nullable": True},
+            "upper": {"carlos_type": "int(10) unsigned",
+                      "carlos_nullable": True},
+            "loose": {"carlos_type": "date", "carlos_nullable": False},
+            "wider": {"carlos_type": "int(11)", "carlos_nullable": None},
+            "kind": {"carlos_type": "enum('Yes','No')",
+                     "carlos_nullable": True},
+            "gone": {"carlos_type": "int(11)", "carlos_nullable": True}}}
+        target = {"same": dict(col("varchar(20)"), nullable=True),
+                  "upper": dict(col("INT(10)  UNSIGNED"), nullable=True),
+                  "LOOSE": dict(col("date"), nullable=True),
+                  "wider": dict(col("bigint(20)"), nullable=False),
+                  "kind": dict(col("ENUM('yes','No')"), nullable=True)}
+        self.assertEqual(o19etl.adaptive_drift_lines("t", entry, target), [
+            "t.kind: this target declares it enum('yes','No') NULL, not "
+            "the manifest's enum('Yes','No') NULL, which the adaptive rule "
+            "decided from; the copy writes it as this target declares it",
+            "t.loose: this target declares it date NULL, not the "
+            "manifest's date NOT NULL, which the adaptive rule decided "
+            "from; the copy writes it as this target declares it",
+            "t.wider: this target declares it bigint(20) NOT NULL, not the "
+            "manifest's int(11), which the adaptive rule decided from; the "
+            "copy writes it as this target declares it"])
+        self.assertEqual(o19etl.adaptive_drift_lines("t", {}, target), [])
+
+
 class TestTheCopyPlan(unittest.TestCase):
 
     """What the ETL writes for a dump that carries adaptive columns."""
@@ -307,7 +444,10 @@ class TestTheCopyPlan(unittest.TestCase):
             "snomedId": {"source_column": "SNOMEDID",
                          "source_type": "varchar(255)",
                          "source_charset": None,
+                         "source_nullable": True,
                          "carlos_type": "varchar(255)",
+                         "carlos_nullable": True,
+                         "carlos_primitive": False,
                          "origin": "update-2018-01-08.sql"}})
         self.assertNotIn(o19debug.ADAPTIVE_ENTRY_KEY, ENTRY)
 
@@ -315,12 +455,12 @@ class TestTheCopyPlan(unittest.TestCase):
         lines = o19etl.adaptive_report_lines("preventions", ENTRY,
                                              self.SOURCE)
         self.assertEqual(lines, [
-            "preventions.snomedId: filled from the dump's SNOMEDID "
+            "preventions.snomedId: to be filled from the dump's SNOMEDID "
             "(varchar(255) into CARLOS's varchar(255)); CARLOS has it "
             "from update-2018-01-08.sql",
-            "preventions.updated: not filled from the dump's updated "
+            "preventions.updated: not to be filled from the dump's updated "
             "(a timestamp value would be converted to fit CARLOS's "
-            "datetime); archived as an unknown column instead"])
+            "datetime); to be archived as an unknown column instead"])
 
     def test_a_wider_text_column_is_archived_not_copied(self):
         # CARLOS's providerNo holds 6 characters; a dump's varchar(255)
@@ -345,7 +485,7 @@ class TestTheCopyPlan(unittest.TestCase):
     def test_a_text_column_is_judged_in_its_own_character_set(self):
         entry = {"class": "copy", "cols": ["id"], "adaptive": {
             "xmlContent": {"origin": "update-2019-03-07.sql",
-                           "type": "text"}}}
+                           "type": "text", "nullable": True}}}
         for charset, taken in (("utf8", True), ("utf8mb4", True),
                                ("latin1", False), (None, False)):
             source = {"id": col("int(11)"),
@@ -461,18 +601,37 @@ class TestThePreflightFindings(unittest.TestCase):
 
         def query(sql):
             asked.append(sql)
-            return [["preventions", "snomedId", "varchar(255)", "utf8"],
-                    ["preventions", "id", "int(11)", ""],
-                    ["a_view", "x", "int(11)", ""]]
+            return [["preventions", "snomedId", "varchar(255)", "utf8",
+                     "YES"],
+                    ["preventions", "id", "int(11)", "", "NO"],
+                    ["preventions", "odd", "int(11)", "", ""],
+                    ["a_view", "x", "int(11)", "", "YES"]]
         c = types.SimpleNamespace(
             schema_expr="'oscar'", live_names=["preventions"],
             query_errors={}, query=query)
         self.assertEqual(o19_preflight.live_column_inventory(c), {
             "preventions": {
                 "snomedId": {"column_type": "varchar(255)",
-                             "charset": "utf8"},
-                "id": {"column_type": "int(11)", "charset": None}}})
+                             "charset": "utf8", "nullable": True},
+                "id": {"column_type": "int(11)", "charset": None,
+                       "nullable": False},
+                "odd": {"column_type": "int(11)", "charset": None,
+                        "nullable": None}}})
         self.assertIn("CHARACTER_SET_NAME", asked[0])
+        self.assertIn("IS_NULLABLE", asked[0])
+
+    def test_an_older_inventory_row_says_nothing_of_nullability(self):
+        # a four-column row (no IS_NULLABLE) leaves it unknown, which the
+        # rule reads the way that refuses
+        c = types.SimpleNamespace(
+            schema_expr="'oscar'", live_names=["preventions"],
+            query_errors={},
+            query=lambda sql: [["preventions", "snomedId", "varchar(255)",
+                                "utf8"]])
+        self.assertEqual(o19_preflight.live_column_inventory(c), {
+            "preventions": {"snomedId": {"column_type": "varchar(255)",
+                                         "charset": "utf8",
+                                         "nullable": None}}})
 
     def test_an_inventory_without_types_copies_nothing(self):
         c = types.SimpleNamespace(
@@ -481,7 +640,8 @@ class TestThePreflightFindings(unittest.TestCase):
             query=lambda sql: [["preventions", "snomedId"]])
         columns = o19_preflight.live_column_inventory(c)
         self.assertEqual(columns, {"preventions": {
-            "snomedId": {"column_type": "", "charset": None}}})
+            "snomedId": {"column_type": "", "charset": None,
+                         "nullable": None}}})
         self.assertEqual(o19_preflight.adaptive_columns(
             ENTRY, columns["preventions"]), [])
         _copied, ruling = o19_preflight.adaptation_columns(
@@ -492,7 +652,7 @@ class TestThePreflightFindings(unittest.TestCase):
     def test_the_character_set_decides_a_text_column(self):
         entry = {"class": "copy", "cols": ["id"], "adaptive": {
             "xmlContent": {"origin": "update-2019-03-07.sql",
-                           "type": "text"}}}
+                           "type": "text", "nullable": True}}}
         c = types.SimpleNamespace(
             columns={"FlowSheetUserCreated": {
                 "id": {"column_type": "int(11)", "charset": None},
@@ -544,7 +704,10 @@ class TestTheTrace(unittest.TestCase):
             "snomedId": {"source_column": "SNOMEDID",
                          "source_type": "varchar(255)",
                          "source_charset": "utf8",
+                         "source_nullable": True,
                          "carlos_type": "varchar(255)",
+                         "carlos_nullable": True,
+                         "carlos_primitive": False,
                          "origin": "update-2018-01-08.sql"}})
 
     def test_a_table_without_them_says_nothing_of_them(self):
@@ -569,7 +732,8 @@ class TestTheTrace(unittest.TestCase):
         # metadata that contradicts itself (a varchar(6) claiming 300
         # characters) is the one way an adaptive column reaches a count
         entry = {"class": "copy", "cols": ["id"], "adaptive": {
-            "providerNo": {"origin": "", "type": "varchar(6)"}}}
+            "providerNo": {"origin": "", "type": "varchar(6)",
+                           "nullable": True}}}
         source = {"id": col("int(11)"),
                   "providerNo": dict(col("varchar(6)"), char_len=300)}
         target = {"id": dict(col("int(11)"), nullable=False),
@@ -585,6 +749,34 @@ class TestTheTrace(unittest.TestCase):
             "value(s) exceed the target limit of 6 characters (longest 9 "
             "characters) — refusing to truncate"])
 
+    def test_a_width_refusal_names_a_target_that_differs_from_the_manifest(self):
+        # a --dev-target database can declare the column otherwise than the
+        # manifest the rule decided from; the case of the type's words is
+        # not a difference
+        entry = {"class": "copy", "cols": ["id"], "adaptive": {
+            "providerNo": {"origin": "", "type": "varchar(6)",
+                           "nullable": True}}}
+        source = {"id": col("int(11)"),
+                  "providerNo": dict(col("varchar(6)"), char_len=6)}
+        adjusted, _ = o19etl.effective_entry("t", entry, source)
+        query = mock.Mock(return_value=[["2", "6"]])
+        narrower = {"id": dict(col("int(11)"), nullable=False),
+                    "providerNo": dict(col("varchar(5)"), char_len=5,
+                                       charset="utf8mb4")}
+        self.assertEqual(o19etl.width_problems(
+            query, "t", adjusted, "o19_import", narrower, source), [
+            "t.providerNo (not in the OSCAR 19 map: filled from the dump's "
+            "providerNo, declared varchar(6), by the adaptive rule; this "
+            "target declares it varchar(5), not the manifest's varchar(6), "
+            "which the rule decided from): 2 value(s) exceed the target "
+            "limit of 5 characters (longest 6 characters) — refusing to "
+            "truncate"])
+        shouted = {"id": dict(col("int(11)"), nullable=False),
+                   "providerNo": dict(col("VARCHAR(6)"), char_len=5,
+                                      charset="utf8mb4")}
+        self.assertNotIn("this target declares it", o19etl.width_problems(
+            query, "t", adjusted, "o19_import", shouted, source)[0])
+
 
 class TestTheShippedManifest(unittest.TestCase):
 
@@ -597,6 +789,12 @@ class TestTheShippedManifest(unittest.TestCase):
                 self.assertTrue(rule.get("type"), "{0}.{1}".format(
                     table, col))
                 self.assertIn("origin", rule)
+                # CARLOS's nullability, null only where the server decides
+                # it (a bare TIMESTAMP), and `primitive` only ever true
+                self.assertIn(rule.get("nullable", "missing"),
+                              (True, False, None), "{0}.{1}".format(
+                                  table, col))
+                self.assertIn(rule.get("primitive", True), (True,))
                 # CARLOS's own declaration, from a utf8mb4 source like
                 # CARLOS's, always fills it
                 self.assertTrue(o19etl.adaptive_type_ok(rule["type"],

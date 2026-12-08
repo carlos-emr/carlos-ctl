@@ -31,8 +31,9 @@ TABLES = {
         "class": "copy", "cols": ["id", "demographic_no", "prevention_type"],
         "dropped": {"legacy_flag": {"nondefault": "s.`legacy_flag` <> 0"}},
         "adaptive": {"snomedId": {"origin": "update-2018-01-08.sql",
-                                  "type": "varchar(255)"},
-                     "updated": {"origin": "", "type": "datetime"}},
+                                  "type": "varchar(255)", "nullable": True},
+                     "updated": {"origin": "", "type": "datetime",
+                                 "nullable": True}},
         "held": {"lastUpdateUser": "added by CARLOS (V1.0.9__x.sql); no "
                                    "OSCAR line has it"},
     },
@@ -166,6 +167,65 @@ class TestTheLedger(unittest.TestCase):
             self.assertIn(needle, text)
         json.dumps(self.ledger)   # serialisable as written
 
+    def test_an_absent_table_says_whether_its_rows_stand(self):
+        tables = dict(TABLES, auditTrail={"class": "copy", "cols": ["id"]},
+                      seededList={"class": "reference", "cols": ["id"]})
+        ledger = o19ledger.build(tables, STAGED, "on", "o19map-test",
+                                 tolerated=["auditTrail", "seededList"])
+        self.assertEqual(ledger["manifest_tables_absent"],
+                         ["auditTrail", "notInDump", "seededList"])
+        # P4's own decision (etl_absent_table): only a tolerated copied or
+        # merged table is emptied
+        self.assertEqual(ledger["manifest_tables_absent_cleared"],
+                         ["auditTrail"])
+        self.assertEqual(ledger["counts"]["manifest_tables_absent_cleared"],
+                         1)
+        for table in tables:
+            cleared, _note = o19etl.absent_table_disposition(
+                table, tables[table].get("class"),
+                ["auditTrail", "seededList"], True)
+            self.assertEqual(
+                table in ledger["manifest_tables_absent_cleared"],
+                cleared and table in ledger["manifest_tables_absent"],
+                table)
+        text = o19ledger.render_text(ledger)
+        self.assertIn(
+            "3 table(s) of the manifest are not in this dump.\n"
+            "CARLOS's own (empty or seeded) tables stand:\n"
+            "  notInDump seededList\n"
+            "emptied instead: P4 deletes the rows this CARLOS host wrote "
+            "there itself, so none stands in for the clinic's:\n"
+            "  auditTrail\n", text)
+
+    def test_the_bound_manifest_says_which_absent_tables_are_cleared(self):
+        tolerated = list(o19etl.o19map_schema.PRISTINE_TOLERATED_TABLES)
+        self.assertTrue(tolerated)
+        tables = {t: {"class": "copy", "cols": ["id"]} for t in tolerated}
+        ledger = o19ledger.build(tables, {}, "on", "o19map-test")
+        self.assertEqual(ledger["manifest_tables_absent_cleared"],
+                         sorted(tolerated, key=lambda t: (t.lower(), t)))
+
+    def test_a_name_cannot_start_a_line_of_its_own(self):
+        staged = dict(STAGED)
+        staged["evil\nFORGED  copy  looks fine\x1b[2J"] = {
+            "id": col("int(10)")}
+        text = o19ledger.render_text(o19ledger.build(
+            TABLES, staged, "on", "o19map-test"))
+        self.assertNotIn("\nFORGED", text)
+        self.assertNotIn("\x1b", text)
+        self.assertIn("evil\\nFORGED  copy  looks fine\\x1b[2J", text)
+        for line in text.splitlines():
+            self.assertFalse(line.startswith("FORGED"), line)
+
+    def test_an_estimated_patch_level_is_called_an_estimate(self):
+        ledger = o19ledger.build(TABLES, STAGED, "on", "o19map-test", {
+            "patch_level": "update-2014-01-01.sql",
+            "patch_level_estimated": True,
+            "later_line_scripts": {"present": 0}})
+        self.assertIn("source: patch level estimated at "
+                      "update-2014-01-01.sql (no dated script up to it is "
+                      "wholly present)\n", o19ledger.render_text(ledger))
+
     def test_no_fingerprint_is_said_plainly(self):
         ledger = o19ledger.build(TABLES, {}, "on", "o19map-test", None)
         self.assertIn("not identified", o19ledger.render_text(ledger))
@@ -194,7 +254,7 @@ class TestTheLedger(unittest.TestCase):
         tables = {"FlowSheetUserCreated": {
             "class": "copy", "cols": ["id"],
             "adaptive": {"xmlContent": {"origin": "update-2019-03-07.sql",
-                                        "type": "text"}}}}
+                                        "type": "text", "nullable": True}}}}
         for charset, decision in (("latin1", "needs-ruling"),
                                   ("utf8", "adaptive")):
             staged = {"FlowSheetUserCreated": {
@@ -224,14 +284,18 @@ class TestTheLedger(unittest.TestCase):
         self.assertEqual(fields["adaptive_by_column"], {
             "preventions.snomedId": {
                 "source_column": "SNOMEDID", "source_type": "varchar(100)",
-                "source_charset": None, "carlos_type": "varchar(255)",
+                "source_charset": None, "source_nullable": True,
+                "carlos_type": "varchar(255)", "carlos_nullable": True,
+                "carlos_primitive": False,
                 "origin": "update-2018-01-08.sql"}})
         self.assertEqual(fields["needs_ruling_by_column"], {
             "preventions.lastUpdateUser": {
                 "held": TABLES["preventions"]["held"]["lastUpdateUser"]},
             "preventions.updated": {
                 "source_column": "updated", "source_type": "timestamp",
-                "source_charset": None, "carlos_type": "datetime"},
+                "source_charset": None, "source_nullable": True,
+                "carlos_type": "datetime", "carlos_nullable": True,
+                "carlos_primitive": False},
             "security.mfaSecret": {
                 "held": TABLES["security"]["held"]["mfaSecret"]}})
         self.assertEqual(fields["ledger_columns"],
@@ -244,8 +308,10 @@ class TestTheLedger(unittest.TestCase):
     def test_an_enum_is_traced_by_its_kind_alone(self):
         # its members can be values, like a column default
         tables = {"t": {"class": "copy", "cols": ["id"], "adaptive": {
-            "status": {"origin": "", "type": "enum('Dr Smith','Dr Jones')"},
-            "kind": {"origin": "", "type": "enum('a','b')"}}}}
+            "status": {"origin": "", "type": "enum('Dr Smith','Dr Jones')",
+                       "nullable": True},
+            "kind": {"origin": "", "type": "enum('a','b')",
+                     "nullable": True}}}}
         staged = {"t": {"id": col("int(10)"),
                         "status": col("enum('Dr Smith','Dr Jones')"),
                         "kind": col("enum('a','c')")}}
@@ -277,7 +343,14 @@ class TestTheLedgerIsWrittenAtP2(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
                 self.assertIn(name, o19import.RUN_FILES)
             with open(os.path.join(d, o19ledger.JSON_FILE)) as fh:
-                self.assertEqual(json.load(fh)["kind"], o19ledger.KIND)
+                written = json.load(fh)
+            self.assertEqual(written["kind"], o19ledger.KIND)
+            # the file is the ledger returned, whole
+            self.assertEqual(written, json.loads(json.dumps(ledger)))
+            with open(os.path.join(d, o19ledger.TEXT_FILE)) as fh:
+                self.assertEqual(fh.read(), o19ledger.render_text(ledger))
+            self.assertEqual(
+                [n for n in os.listdir(d) if n.endswith(".partial")], [])
             with open(os.path.join(d, "report.txt")) as fh:
                 text = fh.read()
             self.assertIn("== P2 adaptation ledger ==\nadaptation ledger:",

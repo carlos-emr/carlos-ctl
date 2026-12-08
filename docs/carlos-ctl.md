@@ -241,23 +241,41 @@ all read from names and declared types, never from a row:
   for the TEXT types, as many bytes once in utf8mb4, a character set
   other than utf8/utf8mb4 counted at four bytes for each byte it stores;
   bytes into bytes that hold as many (a BINARY only from the same
-  BINARY, which pads). The rule reads the declarations alone, so a
-  copied column can never meet the width check's refusal, which no
-  `--accept` clears; a column that might keeps the `unknown-as-archive`
-  treatment it had before. Such a column needs no sign-off. One CARLOS
-  has under the same name that is not copied is listed by
+  BINARY, which pads). The copy must also change no value the source
+  can hold: a nullable source is not copied into a column CARLOS
+  declares NOT NULL or reads as a Java primitive (the copy would store
+  the type's zero for its NULL), and a DATE, DATETIME or TIMESTAMP is
+  not copied into a nullable CARLOS column (the copy would store a zero
+  date as NULL). The manifest records CARLOS's side of both. The rule
+  reads the declarations alone, so a copied column can never meet the
+  width check's refusal, which no `--accept` clears; a column that might
+  keeps the `unknown-as-archive` treatment it had before, every value as
+  the clinic had it. Such a column needs no sign-off. One CARLOS has
+  under the same name that is not copied is listed by
   `columns-need-ruling` with the reason.
 - **Adaptation ledger.** `adaptation-ledger.txt` and
   `adaptation-ledger.json`, written at P2 (dry run included), give one
-  line for every staged table and every column of it that is not a
-  routine copy, with the decision and why.
+  line for every staged table and, for each table the import copies or
+  merges, for every column of it that is not a routine copy, with the
+  decision and why. A table kept whole (reference, archive, drop or
+  unknown) is its one line: every column goes where it goes. The ledger
+  also names the manifest's tables the dump lacks, apart from those P4
+  empties of the rows the CARLOS host wrote there itself.
 
 All of it is logged where the rest of the import is. P2 prints the
 ledger's one-line summary and writes a `P2 adaptation ledger` block to
 `report.txt`: the source fingerprint, then the adapted columns and those
-awaiting a ruling, by name. P4 writes an `adaptive columns` block: each
-column the copy filled, with both declarations and the script CARLOS has
-it from, and each it archived instead, with why. In `import-debug.jsonl`
+awaiting a ruling, by name. P4 writes an `adaptive columns planned`
+block before its prechecks and copies: each column the copy is to fill,
+with both declarations and the script CARLOS has it from, and each it is
+to archive instead, with why. The rule decides from the manifest, so a
+rehearsal plans what a packaged import plans; when the target CARLOS
+declares a column the copy fills otherwise than the manifest (a
+development build can), a separate `adaptive columns this target
+declares otherwise than the manifest` block names it with both
+declarations, since the copy writes it as the target declares it. A
+name or ENUM member from the dump is
+shown with its control characters escaped. In `import-debug.jsonl`
 every record of a database operation on a table with adaptive columns
 carries `adaptive_columns` (each one's source column, both declarations,
 character set and script; an ENUM or SET by its kind alone, since its

@@ -1899,10 +1899,12 @@ def write_adaptation_ledger(ctx, report: Dict) -> Optional[Dict]:
              for name in (o19ledger.JSON_FILE, o19ledger.TEXT_FILE)]
     diagnostics = ctx.get("diagnostics")
 
+    staging = [path + ".partial" for path in paths]
+
     def discard():
         # no ledger from this run: an earlier run's pair, or a half-written
         # one, must not stand in for it
-        for path in paths:
+        for path in paths + staging:
             try:
                 os.unlink(path)
             except OSError:
@@ -1910,6 +1912,9 @@ def write_adaptation_ledger(ctx, report: Dict) -> Optional[Dict]:
                 # that follows says this run wrote no ledger
                 pass
 
+    # an earlier run's pair goes first, so that a run stopped part way
+    # leaves no ledger or this run's alone, never one file of each
+    discard()
     try:
         with o19debug.operation(diagnostics, "P2", "read staged column definitions for the adaptation ledger",
                                 {"source_schema": STAGING_SCHEMA}):
@@ -1927,8 +1932,13 @@ def write_adaptation_ledger(ctx, report: Dict) -> Optional[Dict]:
         ledger = o19ledger.build(o19map_schema.TABLES, staged, ctx["province"],
                                  o19map_schema.SCHEMA_MAP_VERSION, fingerprint,
                                  archive=ARCHIVE_SCHEMA)
-        write_private(paths[0], json.dumps(ledger, indent=1, sort_keys=True))
-        write_private(paths[1], o19ledger.render_text(ledger))
+        # both written in full before either is published: a stop between
+        # the two renames leaves this run's JSON alone, never beside text
+        # from another run
+        write_private(staging[0], json.dumps(ledger, indent=1, sort_keys=True))
+        write_private(staging[1], o19ledger.render_text(ledger))
+        for partial, path in zip(staging, paths):
+            os.replace(partial, path)
     except (OSError, KeyError, TypeError, ValueError) as exc:
         # a manifest shape the ledger cannot read, or a full disk: the run
         # goes on. Only names and types can reach the message.

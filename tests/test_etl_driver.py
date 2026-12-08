@@ -1034,36 +1034,90 @@ class TestAdaptiveColumnsInTheReport(EtlDriverBase):
     report says what the copy filled from the dump and what it archived
     instead, beside the patch-level notes, and the copy writes it."""
 
-    def adapted(self, carlos_type):
+    def adapted(self, carlos_type, carlos_nullable=True, not_null=()):
         tables = dict(MANIFEST, AppDefinition={
             "class": "copy", "cols": ["id", "name"],
             "adaptive": {"code": {"origin": "update-2018-01-08.sql",
-                                  "type": carlos_type}}})
+                                  "type": carlos_type,
+                                  "nullable": carlos_nullable}}})
         src = dict(SRC_COLUMNS, AppDefinition=["id", "name", "code"])
         dst = dict(DST_COLUMNS, AppDefinition=["id", "name", "code"])
         with mock.patch.object(o19map_schema, "TABLES", tables):
-            return self.run_etl(src_columns=src, dst_columns=dst)
+            return self.run_etl(src_columns=src, dst_columns=dst,
+                                not_null=not_null)
+
+    def copy_of(self, db):
+        return self.writes_matching(
+            db, r"INSERT INTO `carlos`\.`AppDefinition` \(`id`, `name`, "
+                r"`code`\)")
 
     def test_a_filled_column_is_reported_and_copied(self):
         db, lines, _counts = self.adapted("varchar(255)")
         self.assertIn(
-            "adaptive columns: 1 filled from the dump, 0 archived instead:\n"
-            "  AppDefinition.code: filled from the dump's code (varchar(255) "
-            "into CARLOS's varchar(255)); CARLOS has it from "
+            "adaptive columns planned: 1 to be filled from the dump, 0 to be "
+            "archived instead:\n"
+            "  AppDefinition.code: to be filled from the dump's code "
+            "(varchar(255) into CARLOS's varchar(255)); CARLOS has it from "
             "update-2018-01-08.sql", self.report_text(lines))
-        self.assertTrue(self.writes_matching(
-            db, r"INSERT INTO `carlos`\.`AppDefinition` \(`id`, `name`, "
-                r"`code`\)"), db.writes)
+        copied = self.copy_of(db)
+        self.assertEqual(len(copied), 1, db.writes)
+        # the third value the SELECT writes is the dump's own `code`, as
+        # it was: no fallback in place of a NULL, no zero date made NULL
+        select = copied[0].split(" SELECT ", 1)[1]
+        self.assertRegex(select, r"^s\.`id`, s\.`name`, s\.`code` FROM ")
+        self.assertNotIn("declares otherwise", self.report_text(lines))
 
     def test_a_refused_column_is_reported_with_why_and_not_copied(self):
         db, lines, _counts = self.adapted("varchar(20)")
         self.assertIn(
-            "adaptive columns: 0 filled from the dump, 1 archived instead:\n"
-            "  AppDefinition.code: not filled from the dump's code (a "
+            "adaptive columns planned: 0 to be filled from the dump, 1 to be "
+            "archived instead:\n"
+            "  AppDefinition.code: not to be filled from the dump's code (a "
             "varchar(255) can hold values CARLOS's varchar(20) cannot); "
-            "archived as an unknown column instead", self.report_text(lines))
+            "to be archived as an unknown column instead",
+            self.report_text(lines))
         self.assertFalse(self.writes_matching(
             db, r"INSERT INTO `carlos`\.`AppDefinition` \([^)]*`code`"))
+
+    def test_a_null_carlos_cannot_keep_is_never_copied(self):
+        # the dump's column is nullable and the manifest rules CARLOS's
+        # NOT NULL: the copy would write the type's zero in place of every
+        # NULL. Decided from the manifest, like the preflight's answer, so
+        # the target's own declaration is left nullable here
+        db, lines, _counts = self.adapted("varchar(255)",
+                                          carlos_nullable=False)
+        self.assertIn(
+            "  AppDefinition.code: not to be filled from the dump's code (a "
+            "nullable varchar(255) can hold NULL, and CARLOS's varchar(255) "
+            "NOT NULL cannot); to be archived as an unknown column instead",
+            self.report_text(lines))
+        self.assertFalse(self.writes_matching(
+            db, r"INSERT INTO `carlos`\.`AppDefinition` \([^)]*`code`"))
+
+    def test_a_target_that_differs_from_the_manifest_is_reported(self):
+        # decided from the manifest (NOT NULL), written to a target that
+        # declares the column nullable: the plan stands, and says so
+        db, lines, _counts = self.adapted(
+            "varchar(255)", carlos_nullable=False,
+            not_null={(SRC, "AppDefinition", "code")})
+        self.assertIn(
+            "adaptive columns this target declares otherwise than the "
+            "manifest (1):\n"
+            "  AppDefinition.code: this target declares it varchar(255) "
+            "NULL, not the manifest's varchar(255) NOT NULL, which the "
+            "adaptive rule decided from; the copy writes it as this target "
+            "declares it", self.report_text(lines))
+        self.assertEqual(len(self.copy_of(db)), 1, db.writes)
+
+    def test_a_required_source_fills_a_required_column(self):
+        db, lines, _counts = self.adapted(
+            "varchar(255)", carlos_nullable=False,
+            not_null={(SRC, "AppDefinition", "code"),
+                      (DST, "AppDefinition", "code")})
+        self.assertIn("  AppDefinition.code: to be filled from the dump's "
+                      "code", self.report_text(lines))
+        self.assertNotIn("declares otherwise", self.report_text(lines))
+        self.assertEqual(len(self.copy_of(db)), 1, db.writes)
 
     def test_a_dump_without_them_reports_nothing_of_them(self):
         _db, lines, _counts = self.run_etl()
