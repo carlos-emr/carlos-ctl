@@ -215,6 +215,37 @@ import cannot verify a complete repair. Dry runs show the affected columns
 and the validation report gives the retained counts.
 `--accept charset-repair` authorizes the verified per-value repairs.
 
+## OSCAR databases from other lines
+
+The import maps one OSCAR 19 commit. A clinic on an older OSCAR, or one
+that took scripts of a later line (upstream `stable`, Open-O), reaches it
+with tables and columns that commit lacks. Three things help with that,
+all read from names and declared types, never from a row:
+
+- **Source fingerprint.** The preflight's `source-fingerprint` finding
+  (informational, both modes) names the last of OSCAR's dated schema
+  scripts (`update-YYYY-MM-DD.sql`) the source has, the exceptions on
+  either side of it, and any scripts only later lines carry. The scripts
+  and the tables or columns each one left are generated into
+  `o19_preflight.py` by carlos's `generate_manifests.py`.
+- **Adaptive columns.** A source column the map does not carry is
+  copied into CARLOS's column of the same name when the manifest marks
+  that column adaptive (a plainly copied table; not a key, generated,
+  login or foreign-key column; inherited from OSCAR's lineage rather
+  than added by a CARLOS migration) and the source's declared type holds
+  every value unchanged: the same type, an integer into one that holds
+  its range, or text into text and bytes into bytes, whose lengths the
+  width check measures first. Such a column needs no sign-off. Any other
+  column keeps the `unknown-as-archive` treatment; one CARLOS has under
+  the same name is listed by `columns-need-ruling` with the reason.
+- **Adaptation ledger.** `adaptation-ledger.txt` and
+  `adaptation-ledger.json`, written at P2 (dry run included), give one
+  line for every staged table and every column of it that is not a
+  routine copy, with the decision and why.
+
+The ETL contract is 8 from this release: an import whose copy started
+under an earlier contract finishes with the package that started it.
+
 ## OSCAR 19 beta8 import compatibility
 
 The beta8 pair (`carlos-ctl` 1.3.3, schema manifest format 3 and ETL contract

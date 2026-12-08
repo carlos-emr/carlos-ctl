@@ -398,6 +398,130 @@ class TestTheUnknownColumnRuleIsOneRule(unittest.TestCase):
         self.assertGreater(seen, 50, "the manifest scan found no entries")
 
 
+class TestTheAdaptiveRuleIsTheSameRule(unittest.TestCase):
+
+    """The adaptive-column rule exists twice, like the unknown-column one.
+
+    `o19_preflight.adaptive_columns` decides which source columns the
+    operator is told will fill CARLOS's same-named columns, and so which
+    ones are left out of B2-unknown-columns and its sign-off;
+    `o19etl.adaptive_columns` decides which ones the copy writes there.
+    A column one side copies and the other archives is either preserved
+    twice or promised and never written. Behaviour, not source: the
+    standalone side takes {name: COLUMN_TYPE}, the ETL {name: info}."""
+
+    #: (source COLUMN_TYPE, CARLOS type) pairs covering every branch of
+    #: adaptive_type_ok, both ways round
+    TYPES = [
+        ("varchar(255)", "varchar(255)"), ("varchar(40)", "varchar(255)"),
+        ("varchar(255)", "varchar(40)"), ("text", "varchar(255)"),
+        ("char(1)", "longtext"), ("int(11)", "int(11)"), ("int", "int(11)"),
+        ("tinyint(1)", "int(11)"), ("int(11)", "tinyint(1)"),
+        ("int(10) unsigned", "int(11)"), ("int(10) unsigned", "bigint(20)"),
+        ("int(11)", "int(10) unsigned"), ("smallint(5) unsigned",
+                                          "int(11)"),
+        ("bigint(20) unsigned", "bigint(20)"), ("integer", "int(11)"),
+        ("datetime", "datetime"), ("datetime(6)", "datetime"),
+        ("timestamp", "datetime"), ("date", "datetime"),
+        ("decimal(10,2)", "decimal(10,2)"), ("decimal(10,2)",
+                                             "decimal(12,2)"),
+        ("double", "float"), ("blob", "mediumblob"), ("varbinary(20)",
+                                                      "blob"),
+        ("blob", "text"), ("text", "blob"), ("enum('a','b')",
+                                             "enum('a','b')"),
+        ("enum('a','b')", "enum('a','b','c')"), ("enum('A')", "enum('a')"),
+        ("bit(1)", "tinyint(1)"), ("tinyint(1)", "bit(1)"),
+        ("int(11) zerofill", "int(11)"), ("", "int(11)"), ("int(11)", ""),
+        (None, "int(11)"), ("varchar(10)", None),
+    ]
+
+    ENTRIES = [
+        {},
+        {"cols": ["a"]},
+        {"cols": ["a"], "adaptive": {"extra": {"origin": "", "type":
+                                               "varchar(40)"}}},
+        {"cols": ["a"], "adaptive": {"Extra": {"origin": "update-x.sql",
+                                               "type": "int(11)"}}},
+        # a merge table never takes an adaptive column, whatever it says
+        {"class": "merge", "cols": ["a"],
+         "adaptive": {"extra": {"origin": "", "type": "varchar(40)"}}},
+        {"class": "copy", "cols": ["a"],
+         "adaptive": {"extra": {"origin": "", "type": "varchar(40)"},
+                      "other": {"origin": "", "type": "datetime"}}},
+        # malformed rules: no type, or a bare origin string
+        {"cols": ["a"], "adaptive": {"extra": {"origin": ""}}},
+        {"cols": ["a"], "adaptive": {"extra": "update-x.sql"}},
+        # an adaptive name that is also mapped: mapping wins either way
+        {"cols": ["extra"], "adaptive": {"extra": {"origin": "",
+                                                   "type": "text"}}},
+    ]
+
+    #: staged columns: {name: COLUMN_TYPE}, with case twins of the rules
+    SOURCES = [
+        {},
+        {"a": "int(11)", "extra": "varchar(255)"},
+        {"a": "int(11)", "EXTRA": "int(11)", "other": "datetime"},
+        {"a": "int(11)", "extra": "datetime", "other": "timestamp"},
+        {"a": "int(11)", "extra": "", "vendor": "text"},
+    ]
+
+    def test_both_sides_type_the_same_pairs_alike(self):
+        for source_type, carlos_type in self.TYPES:
+            self.assertEqual(
+                o19_preflight.adaptive_type_ok(source_type, carlos_type),
+                o19etl.adaptive_type_ok(source_type, carlos_type),
+                "{0!r} into {1!r}".format(source_type, carlos_type))
+
+    def test_both_sides_copy_and_call_unknown_the_same_columns(self):
+        for entry in self.ENTRIES:
+            for source in self.SOURCES:
+                etl_cols = dict((c, {"column_type": t})
+                                for c, t in source.items())
+                label = "{0!r} over {1!r}".format(entry, source)
+                self.assertEqual(
+                    o19_preflight.adaptive_columns(entry, source),
+                    o19etl.adaptive_columns(entry, etl_cols), label)
+                self.assertEqual(
+                    o19_preflight.unknown_columns(entry, source),
+                    o19etl.unknown_columns(entry, etl_cols), label)
+
+    def test_names_alone_copy_nothing_on_either_side(self):
+        """Without the types neither side can know a column fits, so
+        neither copies one: the column stays unknown, archived."""
+        entry = {"cols": ["a"], "adaptive": {"extra": {
+            "origin": "", "type": "varchar(255)"}}}
+        names = ["a", "extra"]
+        self.assertEqual(o19_preflight.adaptive_columns(entry, names), [])
+        self.assertEqual(o19etl.adaptive_columns(
+            entry, dict((c, {}) for c in names)), [])
+        self.assertEqual(o19_preflight.unknown_columns(entry, names),
+                         ["extra"])
+
+    def test_the_rule_is_exercised_over_the_shipped_manifest(self):
+        """Every adaptive column the manifest ships, offered in its own
+        CARLOS type (copied) and as a date where it is not one (not)."""
+        seen = 0
+        for table, entry in sorted(o19map_schema.TABLES.items()):
+            rules = entry.get("adaptive") or {}
+            if not rules:
+                continue
+            for col, rule in rules.items():
+                for offered in (rule["type"], "date", "geometry"):
+                    source = {col: offered, "vendor_extra_col": "text"}
+                    etl_cols = dict((c, {"column_type": t})
+                                    for c, t in source.items())
+                    self.assertEqual(
+                        o19_preflight.adaptive_columns(entry, source),
+                        o19etl.adaptive_columns(entry, etl_cols),
+                        "{0}.{1} as {2}".format(table, col, offered))
+                    self.assertEqual(
+                        o19_preflight.unknown_columns(entry, source),
+                        o19etl.unknown_columns(entry, etl_cols),
+                        "{0}.{1} as {2}".format(table, col, offered))
+                seen += 1
+        self.assertGreater(seen, 20, "the manifest ships no adaptive rules")
+
+
 class TestTheStandaloneDigestIsTheSameDigest(unittest.TestCase):
 
     """The content digest exists twice, and MUST hash identically.

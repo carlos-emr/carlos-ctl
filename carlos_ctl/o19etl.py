@@ -41,7 +41,10 @@ from . import o19billing, o19debug, o19digest, o19map_schema, o19_preflight, sch
 from .util import sql_escape, warn
 
 # Version 7 requires consent approval before copy and explicit administrative role grants.
-ETL_CONTRACT_VERSION = 7
+# Version 8 copies a manifest's `adaptive` columns into CARLOS's same-named
+# columns instead of archiving them, so a copy half-written under 7 would
+# finish with the same source column treated two ways.
+ETL_CONTRACT_VERSION = 8
 PROTECT_CHARSET_RESIDUALS = "protect_charset_residuals"
 
 # a copy is windowed over the id RANGE, so a sparse id space costs
@@ -2096,12 +2099,115 @@ def shadow_statements(table: str, entry: dict, src_schema: str,
     return rebuild_statements(archive_schema, shadow, build)
 
 
+#: integer types by range, for adaptive_type_ok. MySQL's display width
+#: (`int(11)`) is not part of the range and is ignored.
+ADAPTIVE_INT_RANK = {"tinyint": 1, "smallint": 2, "mediumint": 3,
+                     "int": 4, "integer": 4, "bigint": 5}
+#: character types: any one fills any other, because the width check
+#: (width_problems, P2 and again before each table's copy) measures every
+#: copied value against the target column before a row is written
+ADAPTIVE_TEXT_TYPES = ("char", "varchar", "tinytext", "text", "mediumtext",
+                       "longtext")
+#: byte-string types, the same way
+ADAPTIVE_BINARY_TYPES = ("binary", "varbinary", "tinyblob", "blob",
+                         "mediumblob", "longblob")
+
+
+def _type_parts(column_type):
+    """(base, the rest, unsigned) of an information_schema COLUMN_TYPE,
+    lower-cased: `int(10) unsigned` -> ('int', '(10)', True)."""
+    text = " ".join(str(column_type or "").split())
+    head = text.split("(", 1)[0].split(" ", 1)[0].lower()
+    rest = text[len(head):]
+    unsigned = " unsigned" in (" " + rest.lower())
+    rest = rest.lower().replace("zerofill", "").replace("unsigned", "")
+    if head in ("enum", "set"):
+        # the value list is data: compared as written, case and all
+        rest = text[len(head):]
+    return head, "".join(rest.split()), unsigned
+
+
+def adaptive_type_ok(source_type, carlos_type):
+    """Whether a source column declared `source_type` can fill a CARLOS
+    column declared `carlos_type` with every value arriving unchanged.
+
+    The adaptive rule copies a column the manifest never mapped, so it is
+    stricter than the mapped copy: the same type; or an integer into an
+    integer that holds its whole range; or text into text, bytes into
+    bytes, whose lengths the width check measures value by value before
+    any row is written. Anything else -- a date into a string, a decimal
+    of another scale, an unknown type -- is not copied: the column keeps
+    the archive path and the operator report lists it for a ruling.
+
+    A deliberate copy lives in o19_preflight.py, which may not import
+    this module; tests/test_sql_escape_contract.py holds the two to the
+    same answers."""
+    s_base, s_rest, s_unsigned = _type_parts(source_type)
+    t_base, t_rest, t_unsigned = _type_parts(carlos_type)
+    if not s_base or not t_base:
+        return False
+    if s_base in ADAPTIVE_INT_RANK and t_base in ADAPTIVE_INT_RANK:
+        s_rank, t_rank = ADAPTIVE_INT_RANK[s_base], ADAPTIVE_INT_RANK[t_base]
+        if s_unsigned and not t_unsigned:
+            # an unsigned value needs the next type up to stay positive
+            return t_rank > s_rank
+        if t_unsigned and not s_unsigned:
+            return False
+        return t_rank >= s_rank
+    if s_base in ADAPTIVE_TEXT_TYPES and t_base in ADAPTIVE_TEXT_TYPES:
+        return True
+    if s_base in ADAPTIVE_BINARY_TYPES and t_base in ADAPTIVE_BINARY_TYPES:
+        return True
+    return (s_base, s_rest, s_unsigned) == (t_base, t_rest, t_unsigned)
+
+
+def adaptive_columns(entry: dict, src_cols: Dict[str, dict]
+                     ) -> List[Tuple[str, str]]:
+    """(source spelling, CARLOS column) for every `adaptive` column of a
+    copy table that this dump carries with a type that fills CARLOS's
+    unchanged (adaptive_type_ok), matched case-insensitively.
+
+    The manifest generator rules which CARLOS columns may be filled this
+    way (generate_manifests.py, "adaptive column mapping"); this decides
+    only whether THIS dump has the column, and in a usable type. A column
+    left out here stays an unknown column and is archived as before.
+
+    A deliberate copy lives in o19_preflight.py, held to the same answers
+    by tests/test_sql_escape_contract.py: the preflight decides from it
+    what the operator signs off on, this copy what is written."""
+    if entry.get("class", "copy") != "copy":
+        return []
+    # a column the map already reads -- copied, renamed from or dropped --
+    # is never ALSO an adaptive one, whatever the manifest says
+    mapped = {c.lower() for c in entry.get("cols", [])}
+    mapped.update(entry.get("renames", {}).get(c, c).lower()
+                  for c in entry.get("cols", []))
+    mapped.update(c.lower() for c in entry.get("dropped", {}))
+    lower = {c.lower(): c for c in src_cols}
+    out = []
+    for col, rule in sorted(entry.get("adaptive", {}).items()):
+        real = lower.get(col.lower())
+        if real is None or col.lower() in mapped:
+            continue
+        info = src_cols[real]
+        source_type = (info.get("column_type") or ""
+                       if isinstance(info, dict) else info or "")
+        carlos_type = rule.get("type", "") if isinstance(rule, dict) else ""
+        if adaptive_type_ok(source_type, carlos_type):
+            out.append((real, col))
+    return out
+
+
 def unknown_columns(entry: dict, src_cols: Dict[str, dict]) -> List[str]:
     """Staged columns the manifest neither copies, renames nor lists as
-    dropped (vendor-fork additions) — matched case-insensitively."""
+    dropped (vendor-fork additions) — matched case-insensitively.
+
+    An `adaptive` column the copy fills (adaptive_columns) is known: it
+    lands in CARLOS's own column rather than in an archive."""
     known = {entry.get("renames", {}).get(c, c).lower()
              for c in entry.get("cols", [])}
     known.update(c.lower() for c in entry.get("dropped", {}))
+    known.update(s.lower() for s, _c in adaptive_columns(entry, src_cols))
     return sorted(c for c in src_cols if c.lower() not in known)
 
 
@@ -3276,10 +3382,25 @@ def effective_entry(table: str, entry: dict,
                              "dump — id remap disabled, raw ids kept"
                              .format(table, col, parent))
                 del remap[col]
-    if not skipped and remap == entry.get("fk_remap", {}):
+    # a column the OSCAR 19 map does not know, carried by a clinic on
+    # another line, that CARLOS has under the same name: copied into it
+    # (adaptive_columns) rather than archived beside it. Named in the
+    # CARLOS spelling, which is also how the copy reads it from the dump:
+    # MySQL resolves a column name case-insensitively.
+    adapted = [col for _real, col in adaptive_columns(entry, src_cols)
+               if col.lower() not in {c.lower() for c in kept}]
+    for col in adapted:
+        rule = entry.get("adaptive", {}).get(col)
+        origin = rule.get("origin") if isinstance(rule, dict) else ""
+        notes.append("{0}.{1}: filled from the dump's own column of that "
+                     "name, which the OSCAR 19 map does not carry{2}"
+                     .format(table, col,
+                             " (CARLOS has it from {0})".format(origin)
+                             if origin else ""))
+    if not skipped and not adapted and remap == entry.get("fk_remap", {}):
         return entry, notes
     adjusted = dict(entry)
-    adjusted["cols"] = kept
+    adjusted["cols"] = kept + adapted
     if remap:
         adjusted["fk_remap"] = remap
     else:

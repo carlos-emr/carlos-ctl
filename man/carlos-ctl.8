@@ -881,7 +881,19 @@ Sign-off classes for
 (tables the manifest does not know are preserved whole, in
 .I o19_archive
 and as
-.BR import_archived_ <table>),
+.BR import_archived_ <table>;
+columns it does not know are preserved as
+.BR import_archived_ <column>.
+A source column CARLOS has under the same name is instead copied into
+that column, needing no sign-off, when the manifest marks it adaptive
+and the source's declared type holds every value unchanged; the
+preflight lists those
+.RB ( adaptive-columns )
+and the same\-named columns it leaves to this sign-off
+.RB ( columns-need-ruling ),
+and
+.I adaptation-ledger.txt
+gives the reason for each),
 .B dropped-columns
 (columns CARLOS has no home for are preserved on the live table as
 .BR import_archived_ <column>,
@@ -1077,6 +1089,15 @@ continues from),
 .I preflight.txt
 and
 .IR preflight.json ,
+the root\-only
+.I adaptation-ledger.txt
+and
+.I adaptation-ledger.json
+(written at P2, dry run included: one line for every staged table and
+for every column of it that is not a routine copy, with the decision
+and why \(em copied into CARLOS's same\-named column, needing a ruling,
+archived, dropped or absent \(em and the source's OSCAR patch level;
+names, types and dated scripts, never a row value),
 .I preflight-documents-details.txt
 (the root\-only list of missing source files found during preflight),
 .I o19-digests.json

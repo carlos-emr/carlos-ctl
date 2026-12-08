@@ -192,6 +192,40 @@ class TestCopyMariaDB(unittest.TestCase):
         self.assertEqual(self.target_count(), 0)
         self.assertTrue(self.state["done"])
 
+    def test_should_fill_an_adaptive_column_from_the_dump_it_was_ruled_for(self):
+        # A clinic on another OSCAR line carries `code`, which the map does
+        # not read and CARLOS has under the same name. The copy fills
+        # CARLOS's column from it, a narrower source width included, and the
+        # column is no longer one to archive.
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code VARCHAR(20)".format(self.dst))
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code VARCHAR(10)".format(self.src))
+        self.seed("(1,'first','A1'),(2,'second',NULL)")
+        self.entry["adaptive"] = {"code": {"origin": "update-2018-01-08.sql",
+                                           "type": "varchar(20)"}}
+        self.columns = o19etl.introspect_columns(self.plain, self.dst)["sample"]
+        source = o19etl.introspect_columns(self.plain, self.src)["sample"]
+        self.run.src_info = {"sample": source}
+        self.assertEqual(o19etl.unknown_columns(self.entry, source), [])
+        self.entry, notes = o19etl.effective_entry("sample", self.entry, source)
+        self.assertEqual(self.entry["cols"], ["id", "name", "code"])
+        self.assertIn("update-2018-01-08.sql", " ".join(notes))
+
+        self.copy()
+
+        self.assertEqual(self.plain("SELECT id, name, IFNULL(code, 'none') FROM `{0}`.sample "
+                                    "ORDER BY id".format(self.dst)),
+                         [["1", "first", "A1"], ["2", "second", "none"]])
+        self.assertTrue(self.state["done"])
+
+    def test_should_leave_an_adaptive_column_of_another_type_to_the_archive(self):
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code VARCHAR(20)".format(self.dst))
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code DATE".format(self.src))
+        self.entry["adaptive"] = {"code": {"origin": "", "type": "varchar(20)"}}
+        source = o19etl.introspect_columns(self.plain, self.src)["sample"]
+        self.assertEqual(o19etl.unknown_columns(self.entry, source), ["code"])
+        entry, _notes = o19etl.effective_entry("sample", self.entry, source)
+        self.assertEqual(entry["cols"], ["id", "name"])
+
     def assert_zero_auto_increment_key_is_preserved(self, chunked):
         self.plain("ALTER TABLE `{0}`.sample MODIFY id INT NOT NULL AUTO_INCREMENT".format(self.dst))
         self.seed("(0,'zero'),(7,'seven')")

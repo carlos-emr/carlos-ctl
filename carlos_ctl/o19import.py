@@ -51,7 +51,7 @@ from typing import (Callable, Dict, Iterator, List, Optional,
                     Sequence, Set, Tuple)
 
 from . import (o19_preflight, o19billing, o19bundle, o19debug, o19digest, o19docs,
-               o19etl, o19host, o19manifest, o19map_props, o19map_schema,
+               o19etl, o19host, o19ledger, o19manifest, o19map_props, o19map_schema,
                o19report, o19sql, o19sources, schema_contract)
 from .util import (die, genpw, genrandom, log, run, warn)
 
@@ -1880,6 +1880,57 @@ def preflight_width_problems(ctx, staged_names, findings, verified, overflows=No
     return [*overflows, *problems]
 
 
+def write_adaptation_ledger(ctx, report: Dict) -> Optional[Dict]:
+    """Write `adaptation-ledger.txt` and `.json` beside the preflight
+    report (o19ledger): one line per staged table and per column of it
+    that is not a routine copy, with the decision and why.
+
+    Never fatal. The ledger explains the plan; it decides nothing, and a
+    run must not die for want of an explanation. A metadata read, a build
+    or a write that fails is logged, and the run goes on without one."""
+    paths = [os.path.join(ctx["state_dir"], name)
+             for name in (o19ledger.JSON_FILE, o19ledger.TEXT_FILE)]
+
+    def discard():
+        # no ledger from this run: an earlier run's pair, or a half-written
+        # one, must not stand in for it
+        for path in paths:
+            try:
+                os.unlink(path)
+            except OSError:
+                # already gone, or not removable: either way the log line
+                # that follows says this run wrote no ledger
+                pass
+
+    try:
+        staged = o19etl.introspect_columns(ctx["query"], STAGING_SCHEMA)
+    except (RuntimeError, ValueError) as exc:
+        discard()
+        log("adaptation ledger not written: could not read the staged "
+            "column definitions ({0})".format(o19etl._query_reason(exc)))
+        return None
+    fingerprint = next((f.get("data") for f in report.get("findings", ())
+                        if f.get("id") == "source-fingerprint"), None)
+    try:
+        ledger = o19ledger.build(o19map_schema.TABLES, staged, ctx["province"],
+                                 o19map_schema.SCHEMA_MAP_VERSION, fingerprint,
+                                 archive=ARCHIVE_SCHEMA)
+        write_private(paths[0], json.dumps(ledger, indent=1, sort_keys=True))
+        write_private(paths[1], o19ledger.render_text(ledger))
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        # a manifest shape the ledger cannot read, or a full disk: the run
+        # goes on. Only names and types can reach the message.
+        discard()
+        log("adaptation ledger not written: {0}: {1}".format(
+            type(exc).__name__, exc))
+        return None
+    line = o19ledger.summary(ledger)
+    log("{0} (details: {1})".format(
+        line, os.path.join(ctx["state_dir"], o19ledger.TEXT_FILE)))
+    report_append(ctx["state_dir"], "P2 adaptation ledger", line)
+    return ledger
+
+
 def run_p2(ctx) -> Dict:
     """P2 preflight -- assess the staged dump and record the verdict.
 
@@ -1998,6 +2049,9 @@ def run_p2(ctx) -> Dict:
                   json.dumps(report, indent=1, sort_keys=True))
     write_private(os.path.join(ctx["state_dir"], "preflight.txt"), text)
     sys.stdout.write(text)
+    # before the verdict can end the run: a no-go is exactly when the
+    # operator needs the table-by-table account of what differs
+    write_adaptation_ledger(ctx, report)
     report_append(ctx["state_dir"], "P2 preflight",
                   "verdict: {0}; acknowledged: {1}".format(
                       report["verdict"],
@@ -3582,6 +3636,7 @@ RUN_FILES = ("report.txt", "import-report.txt", "import-report.json", o19debug.F
              "verify-details.txt", "verify-documents-details.txt", PRISTINE_DETAILS,
              "documents-details.txt", o19docs.DOCUMENT_PREFLIGHT_DETAILS, "billing-files-details.txt",
              CONTENT_DETAILS, VERIFY_PROBLEMS, "preflight.txt",
+             o19ledger.TEXT_FILE, o19ledger.JSON_FILE,
              o19etl.MERGE_DIFFERENCES_FILE, o19etl.CONSENT_REVIEW, o19etl.CONSENT_REVIEW + ".tmp",
              "preflight.json", "etl-progress.json",
              "content-transfer.json", "o19-digests.json",
@@ -4429,8 +4484,8 @@ def _make_ctx(args, import_mode: bool,
     if (real_run and (etl_started(state_dir) or phase_done(state, "etl"))
             and state.get("inputs", {}).get("etl_contract") != ETL_CONTRACT_VERSION):
         die("this partial import was written by a different ETL contract. Finish it with the original "
-            "carlos-ctl package or restore the pre-import snapshot. Consent approval and role-grant "
-            "rules must be in effect before copying begins.")
+            "carlos-ctl package or restore the pre-import snapshot. Consent approval, role-grant "
+            "and adaptive-column rules must be in effect before copying begins.")
 
     from . import o19roles
     try:
