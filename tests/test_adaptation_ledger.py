@@ -621,6 +621,126 @@ class TestTheLedgerIsWrittenAtP2(unittest.TestCase):
             with open(os.path.join(d, "report.txt")) as fh:
                 self.assertIn("not written: TypeError: bad entry", fh.read())
 
+    @staticmethod
+    def volume(free):
+        """_statvfs_nearest for a volume with `free` bytes available, in
+        4 KiB blocks."""
+        return lambda path: types.SimpleNamespace(f_frsize=4096,
+                                                  f_bavail=free // 4096)
+
+    def test_the_reserve_is_counted_in_whole_blocks(self):
+        reserve = o19import.LEDGER_RESERVE_BYTES
+        texts = ["x" * 5000, ""]     # two blocks, and none for nothing
+        with mock.patch.object(o19import, "_statvfs_nearest",
+                               self.volume(reserve + 8192)):
+            self.assertIsNone(o19import.ledger_space_refusal("/w", texts))
+        with mock.patch.object(o19import, "_statvfs_nearest",
+                               self.volume(reserve + 4096)):
+            self.assertEqual(
+                o19import.ledger_space_refusal("/w", texts),
+                "the workspace's volume has 16 MiB free, and the ledger's "
+                "8 KiB would leave less than the 16 MiB P2 keeps for the "
+                "writes after it")
+
+    def test_a_ledger_that_would_crowd_the_rest_of_p2_is_not_written(self):
+        with tempfile.TemporaryDirectory() as d:
+            # an earlier run's pair and a stopped write's staging files
+            # must not stand in for this run's ledger either
+            for name in o19import.LEDGER_FILES + o19import.LEDGER_STAGING:
+                with open(os.path.join(d, name), "w") as fh:
+                    fh.write("stale")
+            ctx = {"query": None, "state_dir": d, "province": "on"}
+            with mock.patch.object(o19etl, "introspect_columns",
+                                   return_value=STAGED), \
+                    mock.patch.object(o19import.o19map_schema, "TABLES",
+                                      TABLES), \
+                    mock.patch.object(o19import, "_statvfs_nearest",
+                                      self.volume(
+                                          o19import.LEDGER_RESERVE_BYTES)), \
+                    mock.patch.object(o19import, "write_private") as written, \
+                    mock.patch.object(o19import, "log") as log:
+                self.assertIsNone(o19import.write_adaptation_ledger(
+                    ctx, {"findings": []}))
+            written.assert_not_called()
+            self.assertEqual(os.listdir(d), ["report.txt"])
+            self.assertRegex(
+                log.call_args[0][0],
+                r"^adaptation ledger not written: the workspace's volume has "
+                r"16 MiB free, and the ledger's [1-9][0-9]* KiB would leave "
+                r"less than the 16 MiB P2 keeps for the writes after it$")
+            with open(os.path.join(d, "report.txt")) as fh:
+                self.assertEqual(
+                    fh.read(), "== P2 adaptation ledger ==\nnot written: "
+                    + log.call_args[0][0][len("adaptation ledger not "
+                                              "written: "):] + "\n\n")
+
+    def test_p2_goes_on_to_its_content_check_without_a_crowding_ledger(self):
+        # the workspace keeps no more than P2's reserve: the verdict is
+        # recorded, the ledger is not written, and the content check and
+        # its report still run
+        report = {"verdict": "go", "exit_code": 0, "acknowledged": [],
+                  "required_accepts": [], "findings": []}
+        with tempfile.TemporaryDirectory() as d:
+            ctx = {"state_dir": d, "state": {"phases": {}},
+                   "query": lambda sql, db=None: [], "province": "on",
+                   "accepted": [], "properties": None, "dry_run": True}
+            checked = []
+            with mock.patch.object(o19import.o19_preflight, "run_checks",
+                                   lambda *a, **k: report), \
+                    mock.patch.object(o19import.o19_preflight, "render_text",
+                                      lambda r: "PREFLIGHT TEXT\n"), \
+                    mock.patch.object(o19import, "preflight_width_problems",
+                                      return_value=[]), \
+                    mock.patch.object(o19etl, "introspect_columns",
+                                      side_effect=lambda query, schema:
+                                      STAGED if schema == o19import.STAGING_SCHEMA
+                                      else {}), \
+                    mock.patch.object(o19import.o19map_schema, "TABLES",
+                                      TABLES), \
+                    mock.patch.object(o19import, "_statvfs_nearest",
+                                      self.volume(
+                                          o19import.LEDGER_RESERVE_BYTES)), \
+                    mock.patch.object(o19import, "content_transfer_check",
+                                      lambda ctx: {"summary": "clean"}), \
+                    mock.patch.object(o19import, "report_content_transfer",
+                                      lambda ctx, content:
+                                      checked.append(content)), \
+                    mock.patch.object(o19import, "log"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                returned = o19import.run_p2(ctx)
+            self.assertIs(returned, report)
+            self.assertEqual(checked, [{"summary": "clean"}])
+            with open(os.path.join(d, "report.txt")) as fh:
+                text = fh.read()
+            self.assertTrue(text.startswith(
+                "== P2 preflight ==\nverdict: go; acknowledged: none\n\n"
+                "== P2 adaptation ledger ==\nnot written: the workspace's "
+                "volume has 16 MiB free"), text)
+            for name in o19import.LEDGER_FILES + o19import.LEDGER_STAGING:
+                self.assertFalse(os.path.exists(os.path.join(d, name)))
+
+    def test_a_stopped_writes_staging_files_are_retired_with_the_run(self):
+        # a P2 stopped between writing the two files and publishing them
+        # (a kill, or the operator's Ctrl-C) leaves the staging names;
+        # cleanup retires them with the rest of the run
+        with tempfile.TemporaryDirectory() as d:
+            ctx = {"query": None, "state_dir": d, "province": "on"}
+            with mock.patch.object(o19etl, "introspect_columns",
+                                   return_value=STAGED), \
+                    mock.patch.object(o19import.o19map_schema, "TABLES",
+                                      TABLES), \
+                    mock.patch.object(o19import.os, "replace",
+                                      side_effect=KeyboardInterrupt), \
+                    self.assertRaises(KeyboardInterrupt):
+                o19import.write_adaptation_ledger(ctx, {"findings": []})
+            self.assertEqual(sorted(os.listdir(d)),
+                             sorted(o19import.LEDGER_STAGING))
+            o19import.save_state(d, {"phases": {"verify": {"status": "done"}}})
+            suffix = o19import.archive_state(d)[len("state.json"):]
+            self.assertEqual(sorted(os.listdir(d)), sorted(
+                name + suffix for name in
+                o19import.LEDGER_STAGING + ("state.json",)))
+
 
 class TestTheSourceFingerprint(unittest.TestCase):
 

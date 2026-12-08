@@ -11,7 +11,9 @@ carlos-ctl (1.4.0) resolute; urgency=medium
   * Write an adaptation ledger at P2 with the decision for every staged table
     and for every column of a copied or merged table that is not a routine
     copy. A ledger that cannot be read, written or summarised in report.txt
-    is logged and never stops P2, which records its verdict first.
+    is logged and never stops P2, which records its verdict first. Write it
+    only when the workspace keeps 16 MiB free after it for the rest of P2,
+    and retire an interrupted write's files at cleanup.
   * Log adaptive columns on the console, in report.txt and in
     import-debug.jsonl like the rest of the import, showing a declared ENUM
     or SET by its kind and member count. Report any the target declares

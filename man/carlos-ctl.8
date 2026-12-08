@@ -1126,7 +1126,14 @@ names, types and dated scripts, never a row value; the text gives a
 declared ENUM or SET by its kind and member count, as the console,
 .I report.txt
 and the preflight report do, and the JSON its members, which can be
-values),
+values; written only when the workspace's volume keeps 16 MiB free
+after it for the rest of P2, which otherwise logs why and writes none),
+and any
+.I adaptation-ledger.json.partial
+or
+.I adaptation-ledger.txt.partial
+left by a P2 stopped while writing them, archived at cleanup with the
+ledger,
 .I preflight-documents-details.txt
 (the root\-only list of missing source files found during preflight),
 .I o19-digests.json

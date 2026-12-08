@@ -267,7 +267,12 @@ all read from names and declared types, never from a row:
   the rows the CARLOS host wrote there itself, under `emptied instead:`.
   `adaptation-ledger.json` lists every one in `manifest_tables_absent`
   and the ones P4 empties in `manifest_tables_absent_cleared`, and
-  `counts` carries both numbers.
+  `counts` carries both numbers. The ledger is optional and the writes
+  after it are not: P2 writes it only when the workspace's volume keeps
+  16 MiB free once it is, for the content-transfer report and the run's
+  state, and otherwise logs why and writes none. Both files are written
+  under a `.partial` name and published once both are complete;
+  `--cleanup` retires any a stopped P2 left with the rest of the run.
 
 All of it is logged where the rest of the import is. P2 prints the
 ledger's one-line summary and writes a `P2 adaptation ledger` block to

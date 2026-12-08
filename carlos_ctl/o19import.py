@@ -1880,6 +1880,47 @@ def preflight_width_problems(ctx, staged_names, findings, verified, overflows=No
     return [*overflows, *problems]
 
 
+#: The adaptation ledger's two files, and the name each is written under
+#: until both are complete. A P2 stopped in between leaves the staging
+#: names behind, so they are run files like the ledger itself: the next
+#: P2 removes them, and archive_state retires them with the run.
+LEDGER_FILES = (o19ledger.JSON_FILE, o19ledger.TEXT_FILE)
+LEDGER_STAGING = tuple(name + ".partial" for name in LEDGER_FILES)
+
+#: What P2 keeps free on the workspace's volume for the writes that follow
+#: the adaptation ledger: the content-transfer block and JSON and, in a real
+#: run, the phase checkpoint. They are required and the ledger is not, so a
+#: ledger that would leave less than this free is not written. For the
+#: 524-table OSCAR 15 fixture the content-transfer JSON is 11 KiB with every
+#: table verified, and 122 KiB with every one unverified for a 200-character
+#: reason: this is far more than those writes take.
+LEDGER_RESERVE_BYTES = 16 * 1048576
+
+
+def ledger_space_refusal(state_dir: str,
+                         texts: Sequence[str]) -> Optional[str]:
+    """Why the adaptation ledger may not be written, or None.
+
+    `texts` are what it adds to the workspace: its two files and its block
+    in report.txt. Each is counted in whole blocks, as the filesystem
+    allocates it, against the space an unprivileged writer may use
+    (f_bavail), as check_disk_headroom reads it. The ledger is refused
+    when it would leave less than LEDGER_RESERVE_BYTES, so that it can
+    never take the room the rest of P2 needs. The message gives sizes
+    only."""
+    st = _statvfs_nearest(state_dir)
+    block = st.f_frsize or 4096
+    needed = sum(-(-len(text.encode("utf-8")) // block) * block
+                 for text in texts)
+    free = st.f_bavail * st.f_frsize
+    if free - needed >= LEDGER_RESERVE_BYTES:
+        return None
+    return ("the workspace's volume has {0} MiB free, and the ledger's {1} KiB "
+            "would leave less than the {2} MiB P2 keeps for the writes after it"
+            .format(free // 1048576, -(-needed // 1024),
+                    LEDGER_RESERVE_BYTES // 1048576))
+
+
 def write_adaptation_ledger(ctx, report: Dict) -> Optional[Dict]:
     """Write `adaptation-ledger.txt` and `.json` beside the preflight
     report (o19ledger): one line per staged table and per column of it
@@ -1895,12 +1936,17 @@ def write_adaptation_ledger(ctx, report: Dict) -> Optional[Dict]:
     Never fatal. The ledger explains the plan; it decides nothing, and a
     run must not die for want of an explanation. A metadata read (the
     client failing to start included), a build or a write that fails is
-    logged, and the run goes on without one. Its block in report.txt is
-    no more required than the files: run_p2 records its verdict there
-    first, and a workspace with no room left for the block loses the
-    ledger's files too, giving back the space the rest of P2 needs."""
-    paths = [os.path.join(ctx["state_dir"], name)
-             for name in (o19ledger.JSON_FILE, o19ledger.TEXT_FILE)]
+    logged, and the run goes on without one. Nor may it take the room the
+    writes after it need: it is written only when the workspace's volume
+    keeps LEDGER_RESERVE_BYTES free once it is (ledger_space_refusal).
+    Its block in report.txt is no more required than the files: run_p2
+    records its verdict there first, and a workspace with no room left
+    for the block loses the ledger's files too, giving back the space
+    the rest of P2 needs."""
+    paths = [os.path.join(ctx["state_dir"], name) for name in LEDGER_FILES]
+    staging = [os.path.join(ctx["state_dir"], name)
+               for name in LEDGER_STAGING]
+    details = paths[LEDGER_FILES.index(o19ledger.TEXT_FILE)]
     diagnostics = ctx.get("diagnostics")
 
     def note(body: str) -> bool:
@@ -1914,8 +1960,6 @@ def write_adaptation_ledger(ctx, report: Dict) -> Optional[Dict]:
                 "report.txt ({0}: {1})".format(type(exc).__name__, exc))
             return False
         return True
-
-    staging = [path + ".partial" for path in paths]
 
     def discard():
         # no ledger from this run: an earlier run's pair, or a half-written
@@ -1950,13 +1994,21 @@ def write_adaptation_ledger(ctx, report: Dict) -> Optional[Dict]:
         ledger = o19ledger.build(o19map_schema.TABLES, staged, ctx["province"],
                                  o19map_schema.SCHEMA_MAP_VERSION, fingerprint,
                                  archive=ARCHIVE_SCHEMA)
-        # both written in full before either is published: a stop between
-        # the two renames leaves this run's JSON alone, never beside text
-        # from another run
-        write_private(staging[0], json.dumps(ledger, indent=1, sort_keys=True))
-        write_private(staging[1], o19ledger.render_text(ledger))
-        for partial, path in zip(staging, paths):
-            os.replace(partial, path)
+        rendered = {o19ledger.JSON_FILE: json.dumps(ledger, indent=1, sort_keys=True),
+                    o19ledger.TEXT_FILE: o19ledger.render_text(ledger)}
+        contents = [rendered[name] for name in LEDGER_FILES]
+        block = "\n".join(o19ledger.report_lines(ledger) + ["details: " + details])
+        # measured before anything is written, with an earlier run's pair
+        # already gone: what is left must cover the rest of P2
+        crowded = ledger_space_refusal(ctx["state_dir"], [*contents, block])
+        if crowded is None:
+            # both written in full before either is published: a stop
+            # between the two renames leaves this run's JSON alone, never
+            # beside text from another run
+            for partial, content in zip(staging, contents):
+                write_private(partial, content)
+            for partial, path in zip(staging, paths):
+                os.replace(partial, path)
     except (OSError, KeyError, TypeError, ValueError) as exc:
         # a manifest shape the ledger cannot read, or a full disk: the run
         # goes on. Only names and types can reach the message.
@@ -1965,9 +2017,13 @@ def write_adaptation_ledger(ctx, report: Dict) -> Optional[Dict]:
         log("adaptation ledger not written: " + reason)
         note("not written: " + reason)
         return None
-    details = os.path.join(ctx["state_dir"], o19ledger.TEXT_FILE)
-    if not note("\n".join(o19ledger.report_lines(ledger)
-                          + ["details: " + details])):
+    if crowded is not None:
+        # nothing of this run's was written, and discard() has removed an
+        # earlier run's pair: no ledger stands in the workspace
+        log("adaptation ledger not written: " + crowded)
+        note("not written: " + crowded)
+        return None
+    if not note(block):
         # the files just published are the likeliest thing to have filled
         # the workspace, and P2 still has its content check and its state
         # to write: they give the space back, as an unwritten ledger would
@@ -3689,7 +3745,8 @@ RUN_FILES = ("report.txt", "import-report.txt", "import-report.json", o19debug.F
              "verify-details.txt", "verify-documents-details.txt", PRISTINE_DETAILS,
              "documents-details.txt", o19docs.DOCUMENT_PREFLIGHT_DETAILS, "billing-files-details.txt",
              CONTENT_DETAILS, VERIFY_PROBLEMS, "preflight.txt",
-             o19ledger.TEXT_FILE, o19ledger.JSON_FILE,
+             # the ledger, and what a P2 stopped while writing it leaves
+             *LEDGER_FILES, *LEDGER_STAGING,
              o19etl.MERGE_DIFFERENCES_FILE, o19etl.CONSENT_REVIEW, o19etl.CONSENT_REVIEW + ".tmp",
              "preflight.json", "etl-progress.json",
              "content-transfer.json", "o19-digests.json",
