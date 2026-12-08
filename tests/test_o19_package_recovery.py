@@ -24,6 +24,35 @@ def metadata(kind="varchar(30)"):
 
 
 class TestWideningTransition(unittest.TestCase):
+    def test_packaged_transition_binds_ledger_physical_source_and_destination(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "contracts").mkdir()
+            path = root / "contracts" / "o19-pre-copy-transitions.json"
+            for province in ("on", "bc"):
+                with self.subTest(province=province):
+                    old = {"format": schema_contract.FORMAT, "province": province,
+                           "migration_sha256": "b" * 64, "schema": metadata()}
+                    new = copy.deepcopy(old)
+                    new["migration_sha256"] = "c" * 64
+                    new["schema"]["indexes"] = [["favorites", "example", "1", "1", "BN", "A", None, "BTREE", "NO"]]
+                    old_sha = schema_contract.contract_sha256(old)
+                    entry = {"province": province, "from_contract_sha256": old_sha,
+                             "from_migrations_sha256": old["migration_sha256"],
+                             "to_contract_sha256": schema_contract.contract_sha256(new)}
+                    path.write_text(json.dumps([entry]))
+                    self.assertEqual(schema_contract.pre_copy_transition(root, old_sha, new, old["schema"]), old)
+                    for stored, ledger, candidate, physical in [
+                            (entry, "different ledger", new, old["schema"]),
+                            (entry, old_sha, new, metadata("text")),
+                            (entry, old_sha, dict(new, migration_sha256="d" * 64), old["schema"]),
+                            (dict(entry, province="other"), old_sha, new, old["schema"]),
+                            (dict(entry, from_migrations_sha256="e" * 64), old_sha, new, old["schema"])]:
+                        path.write_text(json.dumps([stored]))
+                        self.assertIsNone(schema_contract.pre_copy_transition(root, ledger, candidate, physical))
+            path.unlink()
+            self.assertIsNone(schema_contract.pre_copy_transition(root, old_sha, new, old["schema"]))
+
     def test_character_to_byte_capacity_uses_the_existing_character_set(self):
         """Admit only transitions large enough for that charset's worst case."""
         for charset, accepted in (("ascii", True), ("latin1", True),
@@ -163,6 +192,45 @@ class TestPreCopyRecovery(unittest.TestCase):
         o19import.commit_pre_copy_contract(self.ctx)
         self.assertEqual(self.ctx["state"]["inputs"]["target_contract_sha256"], "new")
         self.assertEqual(len(self.ctx["state"]["package_recoveries"]), 1)
+
+    def test_backup_can_be_reused_only_if_the_migration_was_never_dispatched(self):
+        with mock.patch.object(o19import, "gather_copy_counts", return_value={}), \
+                mock.patch.object(o19import, "startup_row_counts", return_value={}), \
+                mock.patch.object(o19import, "pristine_violations", return_value=[]), \
+                mock.patch.object(o19import.HOST, "backup_configured", return_value=True), \
+                mock.patch.object(o19import.HOST, "pre_import_backup", return_value=(True, "")) as backup, \
+                mock.patch.object(o19import.HOST, "import_schema_upgrade", return_value=0) as migrate:
+            with mock.patch.object(o19import, "report_append", side_effect=KeyboardInterrupt), \
+                    self.assertRaises(KeyboardInterrupt):
+                o19import.prepare_pre_copy_upgrade(self.ctx, metadata())
+            self.ctx["state"] = o19import.load_state(self.directory.name)
+            self.assertIs(self.ctx["state"]["phases"]["package-recovery"]["migration_dispatched"], False)
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                o19import.prepare_pre_copy_upgrade(self.ctx, metadata("varchar(31)"))
+            migrate.assert_not_called()
+            o19import.prepare_pre_copy_upgrade(self.ctx, metadata())
+            self.assertIs(self.ctx["state"]["phases"]["package-recovery"]["migration_dispatched"], True)
+            backup.assert_called_once_with()
+            migrate.assert_called_once_with()
+
+    def test_contract_six_cannot_resume_copied_consent_or_a_completed_etl_phase(self):
+        from types import SimpleNamespace
+        args = SimpleNamespace(dry_run=False, resume=True)
+        with mock.patch.object(o19import, "_dev_mode", return_value=False), \
+                mock.patch.object(o19import, "_province", return_value="on"), \
+                mock.patch.object(o19import.o19map_schema, "bind"), \
+                mock.patch.object(o19import.o19manifest, "load"), \
+                mock.patch.object(o19import.o19_preflight, "load_manifest"), \
+                mock.patch.object(o19import, "_target_db", return_value="carlos"), \
+                mock.patch.object(o19import, "take_workspace_lock"):
+            for tables, phases in [({"Consent": {"done": True}}, {}), ({}, {"etl": {"status": "done"}})]:
+                o19etl.save_progress(self.directory.name, {"etl_contract": 6, "tables": tables})
+                o19import.save_state(self.directory.name, {"inputs": {"etl_contract": 6}, "phases": phases})
+                errors = StringIO()
+                with redirect_stderr(errors), self.assertRaises(SystemExit):
+                    o19import._make_ctx(args, True, state_dir=self.directory.name)
+                self.assertIn("restore the pre-import snapshot", errors.getvalue())
+                self.assertEqual(o19import.load_state(self.directory.name)["inputs"]["etl_contract"], 6)
 
     def test_interrupted_upgrade_requires_both_history_and_physical_schema_to_pass_on_resume(self):
         self.ctx.update(province="on", dev_target=False)

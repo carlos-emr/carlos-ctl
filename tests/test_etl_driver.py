@@ -631,7 +631,7 @@ class TestTheCopyPath(EtlDriverBase):
         resumed.merged.add("HL7Map")       # the first run's insert landed
         self.run_etl(db=resumed)
         self.assertEqual(
-            [w for w in resumed.log if "__preseed" in w], [])
+            [w for w in resumed.writes if "__preseed" in w], [])
 
     def test_a_replace_seed_table_is_emptied_before_the_copy(self):
         # `log` carries the deploy's own audit rows and the copy is
@@ -1214,12 +1214,12 @@ class ConsentDriverBase(EtlDriverBase):
     def first(self, db, prefix):
         return next(i for i, w in enumerate(db.log) if w.startswith(prefix))
 
-    def refusal(self, db):
+    def refusal(self, db, ctx_over=None):
         """The message the run died with."""
         err = io.StringIO()
         with contextlib.redirect_stderr(err), \
                 self.assertRaises(SystemExit):
-            self.run_etl(db=db)
+            self.run_etl(db=db, ctx_over=ctx_over)
         return err.getvalue()
 
 
@@ -1285,8 +1285,19 @@ class TestOneLiveConsentPerType(ConsentDriverBase):
         self.assertEqual(
             len([w for w in again.reads if self.CHECK in w]), 1)
 
+    def test_changed_consent_requires_review_before_copy(self):
+        db = self.db(scalars={"WHERE `reason` IS NOT NULL": 1})
+        self.assertIn("--accept review-consent", self.refusal(db, {"review_consent_now": True}))
+        self.assertIn("--accept review-consent", self.refusal(db, {"accepted": {"review-consent"}}))
+        self.assertFalse(any(sql.startswith(self.COPY) for sql in db.writes))
+        review = os.path.join(self.state_dir, "consent-review.tsv")
+        self.assertEqual(os.stat(review).st_mode & 0o777, 0o600)
+        with open(review, encoding="utf-8") as stream:
+            self.assertIn("prior_optout", stream.readline())
+
     def test_the_report_says_how_many_rows_were_retired(self):
-        _db, lines, _counts = self.run_etl(db=self.db(scalars={
+        self.refusal(self.db(scalars={"WHERE `reason` IS NOT NULL": 1}))
+        _db, lines, _counts = self.run_etl(ctx_over={"review_consent_now": True}, db=self.db(scalars={
             "r.`deleted` = 1 AND": 3,
             "s.`optout` IS NULL AND (": 2,
             "s.`deleted` IS NULL": 4,
@@ -1342,7 +1353,8 @@ class TestOneLiveConsentPerType(ConsentDriverBase):
     def test_a_row_changed_only_in_explicit_still_names_the_record(self):
         # a NULL `explicit` filled as implied has no count of its own;
         # the helper still records it, and the report must say where
-        _db, lines, _counts = self.run_etl(db=self.db(scalars={
+        self.refusal(self.db(scalars={"WHERE `reason` IS NOT NULL": 1}))
+        _db, lines, _counts = self.run_etl(ctx_over={"review_consent_now": True}, db=self.db(scalars={
             "WHERE `reason` IS NOT NULL": 2}))
         block = self.consent_block(lines)
         self.assertIn("is kept in o19_archive.Consent__live", block)

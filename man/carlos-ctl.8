@@ -627,6 +627,11 @@ and independently checks their original patient and module values.
 Known stock eForm collisions are reconciled with private receipts.
 A beta7 partial copy must be restored to its pre\-import
 backup before an upgrade and fresh import; see the application runbook.
+.PP
+Beta 11 uses ETL contract 7 to require consent approval before copying and
+explicit administrative role grants. If an older import has copied any rows,
+finish it with its original CLI or restore the pre\-import backup and start
+again. An import stopped before copying can retain its staging and backup.
 .TP
 .B import-o19 (experimental)
 Import an OSCAR 19 clinic backup into a STOCK initial deploy (a fresh
@@ -921,6 +926,10 @@ not a migration decision),
 .B no-content-digests
 (the transfer's content could not be fully verified, usually because no
 digest document was shipped; row counts still are),
+.B review-consent
+(inspect the private consent-review.tsv, then pass this flag when resuming.
+Changed decisions require a new review before Consent is copied.
+Consent_migration_audit retains the original flags and reasons),
 .B content-migration
 (a preserved copy, a copied row's twin in the live schema, a merge
 table's CARLOS seed rows, its appended rows or its archived backfill
@@ -1092,6 +1101,11 @@ the root\-only
 .I merge-differences.txt
 (for each merge table, the keys of the clinic rows that differ from the
 row live on the same key, for the clinic to review),
+the private
+.I consent-review.tsv
+(patient-level decisions awaiting clinic approval) and any partial
+.I consent-review.tsv.tmp
+left by an interrupted write, both archived at cleanup,
 .I roles-details.txt
 and
 .IR privilege-diff.txt ,

@@ -29,6 +29,7 @@ absent from the manifest are archived whole (unknown-as-archive), and
 columns the manifest does not map on known tables are shadow-captured.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -39,7 +40,8 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from . import o19billing, o19debug, o19digest, o19map_schema, o19_preflight, schema_contract
 from .util import sql_escape, warn
 
-ETL_CONTRACT_VERSION = 6
+# Version 7 requires consent approval before copy and explicit administrative role grants.
+ETL_CONTRACT_VERSION = 7
 PROTECT_CHARSET_RESIDUALS = "protect_charset_residuals"
 
 # a copy is windowed over the id RANGE, so a sparse id space costs
@@ -1320,12 +1322,10 @@ def clinic_wins_count_sql(table: str, entry: dict, src_schema: str,
 
 
 def merge_compared_columns(entry: dict) -> List[str]:
-    """The columns a clinic row can DIFFER from CARLOS's row on: every
-    copied column except the merge key (equal by definition), the
-    surrogate id (CARLOS's by design) and the `import_archived_` columns
-    (the clinic's own values, written onto the seed row)."""
-    skip = set(entry.get("merge_keys") or ())
-    skip.add(entry.get("surrogate_pk"))
+    """Compare copied values, including keys that match under the join's
+    collation but differ in case, accents or trailing spaces. The surrogate
+    id belongs to CARLOS and archived columns already carry the clinic value."""
+    skip = {entry.get("surrogate_pk")}
     skip.update(entry.get("archived_cols") or {})
     return [c for c in entry.get("cols") or () if c not in skip]
 
@@ -1336,7 +1336,7 @@ def merge_differing_sql(table: str, entry: dict, src_schema: str,
                         repaired: Optional[set] = None,
                         select: Optional[str] = None) -> Optional[str]:
     """Clinic rows that share a key with a CARLOS seed row and differ from
-    the row that is live on that key in any other column (carlos issue
+    the row that is live on that key in any compared column (carlos issue
     #6479 D), or None when there is nothing to compare.
 
     "Kept CARLOS's row on the shared key" counts every such clinic row,
@@ -3701,6 +3701,7 @@ class EtlRun(object):
         self.dst = ctx["target_db"]
         self.arch = ctx["archive_schema"]
         self.state_dir = ctx["state_dir"]
+        self.review_consent_now = ctx.get("review_consent_now", False)
         self.report = ctx["report"]
         self.progress = progress
         self.src_info = src_info
@@ -4051,7 +4052,7 @@ def etl_merge_differences(run: 'EtlRun', table: str, entry: dict,
         return
     run.differing_lines.append(
         "{0}{1} clinic row(s) on a key CARLOS also holds differ from the "
-        "live row in another column (keys in {2})".format(
+        "live row in a copied value (keys in {2})".format(
             prefix, len(rows), MERGE_DIFFERENCES_FILE))
     run.differing_keys[table] = [
         "{0}(".format(prefix) + ", ".join(
@@ -4230,6 +4231,43 @@ def etl_copy_table(run: 'EtlRun', table: str, entry: dict, tstate: dict,
     counts["copy"] += 1
 
 
+CONSENT_ACCEPT = "review-consent"
+CONSENT_REVIEW = "consent-review.tsv"
+
+
+def review_consent_changes(run: 'EtlRun') -> None:
+    """Give the clinic its private, patient-level review before applying changed decisions."""
+    from .o19import import durable_private_file, sha256_file
+    from .util import die
+    columns = run.src_info[CONSENT_TABLE]
+    patient = consent_source_col(columns, "demographic_no") or "NULL"
+    consent_type = consent_source_col(columns, "consent_type_id") or "NULL"
+    rows = run.plain(
+        f"SELECT s.id, {patient}, {consent_type}, r.prior_explicit, r.prior_optout, "
+        f"r.prior_deleted, r.deleted, r.reason FROM `{run.src}`.`Consent` s "
+        f"JOIN `{run.arch}`.`{consent_live_table()}` r ON r.id = s.id WHERE r.reason IS NOT NULL ORDER BY s.id")
+    header = "consent_id\tpatient_id\tsource_consent_type_id\tprior_explicit\tprior_optout\tprior_deleted\tstored_deleted\treason"
+    detail = [header] + ["\t".join(str(value) if value is not None else "NULL" for value in row) for row in rows]
+    content = "\n".join(detail) + "\n"
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    path = os.path.join(run.state_dir, CONSENT_REVIEW)
+    review = run.progress.get("consent_review", {})
+    presented = review.get("sha256") == digest and os.path.isfile(path) and sha256_file(path) == digest
+    if not presented:
+        with durable_private_file(path) as stream:
+            stream.write(content)
+        run.progress["consent_review"] = {"sha256": digest, "approved": False}
+        save_progress(run.state_dir, run.progress)
+    elif review.get("approved"):
+        return
+    elif run.review_consent_now:
+        review["approved"] = True
+        save_progress(run.state_dir, run.progress)
+        return
+    die("Consent decisions require clinic privacy review. Inspect {0} in the private import state directory "
+        "and resume with --accept {1} after the responsible reviewer approves.".format(CONSENT_REVIEW, CONSENT_ACCEPT))
+
+
 def etl_consent_live(run: 'EtlRun', entry: dict, tstate: dict,
                      dcols: Dict[str, dict]) -> None:
     """Decide which Consent rows arrive live, before the copy reads the
@@ -4291,6 +4329,8 @@ def etl_consent_live(run: 'EtlRun', entry: dict, tstate: dict,
     # `explicit` filled as implied, which no line above counts. A row
     # that only stays deleted has no reason and is not a change.
     if counted.get("changed"):
+        review_consent_changes(run)
+        run.consent_lines.append("Consent: clinic review accepted; patient-level decisions are in " + CONSENT_REVIEW)
         run.consent_lines.append(
             "{0}: what each changed row held before, and why it was "
             "changed, is kept in {1}.{2} (prior_explicit, prior_optout, "
@@ -4312,6 +4352,25 @@ def etl_consent_check(run: 'EtlRun') -> None:
             "the import, not in the clinic's data -- restore the "
             "pre-import snapshot and report it."
             .format(CONSENT_TABLE, n))
+
+    audit = "`{0}`.`Consent_migration_audit`".format(run.dst)
+    helper = "`{0}`.`{1}`".format(run.arch, consent_live_table())
+    # A resume may have completed the Consent table using a previous importer.
+    changed = int(run.query("SELECT COUNT(*) FROM " + helper + " WHERE `reason` IS NOT NULL")[0][0])
+    if changed:
+        review_consent_changes(run)
+        run.query("INSERT INTO {0} (consent_id, migration, reason, prior_explicit, prior_optout, prior_deleted) "
+                  "SELECT r.id, 'o19-import', r.reason, r.prior_explicit, r.prior_optout, r.prior_deleted "
+                  "FROM {1} r JOIN `{2}`.`Consent` c ON c.id = r.id WHERE r.reason IS NOT NULL "
+                  "AND NOT EXISTS (SELECT 1 FROM {0} a WHERE a.consent_id = r.id "
+                  "AND a.migration = 'o19-import' AND a.reason = r.reason)".format(audit, helper, run.dst))
+        missing = int(run.query("SELECT COUNT(*) FROM {1} r WHERE r.reason IS NOT NULL AND NOT EXISTS "
+                                "(SELECT 1 FROM {0} a WHERE a.consent_id = r.id AND a.migration = 'o19-import' "
+                                "AND a.reason = r.reason AND a.prior_explicit <=> r.prior_explicit "
+                                "AND a.prior_optout <=> r.prior_optout AND a.prior_deleted <=> r.prior_deleted)"
+                                .format(audit, helper))[0][0])
+        if missing:
+            die("Consent: the EMR audit does not match the reviewed source for {0} row(s).".format(missing))
 
 
 def etl_post_copy(run: 'EtlRun', table: str, entry: dict, base_entry: dict,

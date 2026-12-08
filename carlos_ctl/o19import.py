@@ -36,6 +36,7 @@ report, spot checks, UI smoke — before clinical use.
 """
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -88,7 +89,7 @@ ACCEPT_CLASSES = (
     # which is about the dump and the restore -- this one is about what
     # the ETL did afterwards, and an operator who accepted one has not
     # seen the other.
-    "content-migration",
+    "content-migration", o19etl.CONSENT_ACCEPT,
 )
 
 #: the run's own copy of the clinic's content digests: P2 measures the
@@ -187,11 +188,18 @@ def durable_json(path: str, payload) -> None:
     against a loss of power: without the fsyncs the rename can land
     before the data, leaving a ledger of zeroes describing writes that
     did happen."""
+    with durable_private_file(path) as fh:
+        json.dump(payload, fh, indent=1, sort_keys=True)
+
+
+@contextmanager
+def durable_private_file(path: str):
+    """Replace a private file only after its complete contents reach disk."""
     tmp = path + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     os.fchmod(fd, 0o600)  # a stale .tmp keeps its old mode otherwise
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=1, sort_keys=True)
+        yield fh
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, path)
@@ -1052,18 +1060,24 @@ def prepare_pre_copy_upgrade(ctx, actual):
     """
     if not ctx.get("resume") or ctx.get("dry_run") or etl_started(ctx["state_dir"]):
         return
+    recovery = ctx["state"].get("phases", {}).get("package-recovery", {})
+    prepared = recovery.get("status") == "in-progress" and recovery.get("migration_dispatched") is False
+    if prepared and (recovery.get("source_schema_sha256") != schema_contract.contract_sha256(actual)
+                     or recovery.get("destination_contract_sha256") != ctx.get("target_contract_sha256")):
+        refuse_pre_copy_recovery(ctx, "The schema changed after the recovery backup.", recovery["backup_requested_at"])
     expected = ctx["schema_contract"]["schema"]
     changed = schema_contract.widening_columns(expected, actual)
     if not changed:
         try:
-            legacy = HOST.pre_copy_schema_contract(ctx.get("province", "on"))
-            legacy_sha = hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest() if legacy else None
+            legacy = (HOST.pre_copy_transition(ctx.get("previous_contract_sha256"), ctx["schema_contract"], actual)
+                      or HOST.pre_copy_schema_contract(ctx.get("province", "on")))
+            legacy_sha = schema_contract.contract_sha256(legacy) if legacy else None
             if (not legacy or legacy_sha != ctx.get("previous_contract_sha256")
                     or schema_contract.differences(legacy["schema"], actual)):
                 legacy = HOST.pre_billing_schema_contract(ctx.get("province", "on"))
         except (OSError, ValueError) as exc:
             die("cannot verify the packaged pre-copy recovery contract: " + str(exc))
-        legacy_sha = hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest() if legacy else None
+        legacy_sha = schema_contract.contract_sha256(legacy) if legacy else None
         if (not legacy or legacy_sha != ctx.get("previous_contract_sha256")
                 or schema_contract.differences(legacy["schema"], actual)):
             return
@@ -1081,16 +1095,22 @@ def prepare_pre_copy_upgrade(ctx, actual):
     if not HOST.backup_configured():
         die("configure backups before recovering this package upgrade; "
             "the original pre-import backup remains unchanged")
-    backup_requested_at = time.strftime("%Y-%m-%d %H:%M:%S %z")
-    ok, diagnosis = HOST.pre_import_backup()
-    if not ok:
-        die("recovery backup failed; no schema upgrade was attempted: " + diagnosis)
-    mark_started(ctx["state_dir"], ctx["state"], "package-recovery",
-                 backup_requested_at=backup_requested_at)
+    if prepared:
+        backup_requested_at = recovery["backup_requested_at"]
+    else:
+        backup_requested_at = time.strftime("%Y-%m-%d %H:%M:%S %z")
+        ok, diagnosis = HOST.pre_import_backup()
+        if not ok:
+            die("recovery backup failed; no schema upgrade was attempted: " + diagnosis)
+        mark_started(ctx["state_dir"], ctx["state"], "package-recovery",
+                     backup_requested_at=backup_requested_at, migration_dispatched=False,
+                     source_schema_sha256=schema_contract.contract_sha256(actual),
+                     destination_contract_sha256=ctx["target_contract_sha256"])
     report_append(ctx["state_dir"], "Pre-copy package recovery",
                   f"Additional recovery backup requested at {backup_requested_at} completed. "
                   "See `journalctl -u carlos-emr-backup.service` for its snapshot IDs.\n"
                   f"Applying packaged migrations for {', '.join(changed)}.")
+    mark_started(ctx["state_dir"], ctx["state"], "package-recovery", migration_dispatched=True)
     if HOST.import_schema_upgrade() != 0:
         refuse_pre_copy_recovery(ctx, "The packaged schema upgrade failed.", backup_requested_at)
 
@@ -1192,7 +1212,7 @@ def run_p0(ctx) -> None:
     # Validate that attempt in place without taking another recovery backup.
     recovery = ctx["state"].get("phases", {}).get("package-recovery", {})
     if (ctx.get("schema_contract") and ctx.get("contract_refresh")
-            and recovery.get("status") != "in-progress"):
+            and (recovery.get("status") != "in-progress" or recovery.get("migration_dispatched") is False)):
         prepare_pre_copy_upgrade(ctx, schema_contract.capture(query, ctx["target_db"]))
         recovery = ctx["state"].get("phases", {}).get("package-recovery", {})
     recovery_pending = recovery.get("status") == "in-progress"
@@ -3562,7 +3582,7 @@ RUN_FILES = ("report.txt", "import-report.txt", "import-report.json", o19debug.F
              "verify-details.txt", "verify-documents-details.txt", PRISTINE_DETAILS,
              "documents-details.txt", o19docs.DOCUMENT_PREFLIGHT_DETAILS, "billing-files-details.txt",
              CONTENT_DETAILS, VERIFY_PROBLEMS, "preflight.txt",
-             o19etl.MERGE_DIFFERENCES_FILE,
+             o19etl.MERGE_DIFFERENCES_FILE, o19etl.CONSENT_REVIEW, o19etl.CONSENT_REVIEW + ".tmp",
              "preflight.json", "etl-progress.json",
              "content-transfer.json", "o19-digests.json",
              "source-set.json", "staging-diagnostics.txt",
@@ -4184,9 +4204,13 @@ def merged_acknowledgements(cli_accept, state: Dict,
     consequential as `no-pre-backup` (which skips the rollback snapshot)
     or `charset-repair` (given for a different dump) apply to a run
     nobody acknowledged. Pure, for the state tests."""
-    if not resume:
-        return sorted(set(cli_accept or ()))
-    return sorted(set(cli_accept or ()) | set(state.get("accepted", [])))
+    accepted = set(cli_accept or ())
+    if resume:
+        accepted.update(state.get("accepted", []))
+    # Patient-level consent approval belongs to the exact review in the ETL
+    # ledger. Even a legacy run's general flag cannot attest to that file.
+    accepted.discard(o19etl.CONSENT_ACCEPT)
+    return sorted(accepted)
 
 
 def assessment_refusal(state: Dict, state_dir: str) -> Optional[str]:
@@ -4402,8 +4426,11 @@ def _make_ctx(args, import_mode: bool,
             die(refusal)
     elif state.get("cleanup") == "in-progress":
         die("a previous --cleanup was interrupted — run --cleanup again")
-    if real_run and etl_started(state_dir) and state.get("inputs", {}).get("etl_contract") != ETL_CONTRACT_VERSION:
-        die("this partial import was written by an older ETL contract. Finish it with the original carlos-ctl package or restore the pre-import snapshot; conversion and comparison rules cannot change mid-import")
+    if (real_run and (etl_started(state_dir) or phase_done(state, "etl"))
+            and state.get("inputs", {}).get("etl_contract") != ETL_CONTRACT_VERSION):
+        die("this partial import was written by a different ETL contract. Finish it with the original "
+            "carlos-ctl package or restore the pre-import snapshot. Consent approval and role-grant "
+            "rules must be in effect before copying begins.")
 
     from . import o19roles
     try:
@@ -4432,7 +4459,7 @@ def _make_ctx(args, import_mode: bool,
             contract = HOST.schema_contract(province)
         except (ValueError, OSError) as exc:
             die("cannot load this application's physical schema contract ({0}); install matching carlos-emr and carlos-ctl packages".format(exc))
-    contract_sha = hashlib.sha256(json.dumps(contract, sort_keys=True).encode()).hexdigest() if contract else None
+    contract_sha = schema_contract.contract_sha256(contract) if contract else None
     previous_contract = state.get("inputs", {}).get("target_contract_sha256")
     contract_refresh = bool(previous_contract and previous_contract != contract_sha)
     if real_run and contract_refresh and (not getattr(args, "resume", False)
@@ -4541,6 +4568,7 @@ def _make_ctx(args, import_mode: bool,
         "province": province,
         "tool_version": package_version(),
         "accepted": accepted,
+        "review_consent_now": o19etl.CONSENT_ACCEPT in (args.accept or ()),
         "dev_target": dev_target,
         "dump": inputs["dump"],
         "documents": inputs["documents"],

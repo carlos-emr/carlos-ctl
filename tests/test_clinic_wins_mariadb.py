@@ -223,6 +223,21 @@ class TestClinicWinsMariaDB(unittest.TestCase):
         self.assertIsNone(o19etl.write_merge_differences(self.ledger.name, {}))
         self.assertFalse(os.path.exists(path))
 
+    def test_should_list_byte_different_mapping_keys_when_the_seed_wins(self):
+        for schema in (self.src, self.dst):
+            self.plain(f"CREATE TABLE `{schema}`.measurementMap (id INT PRIMARY KEY AUTO_INCREMENT, "
+                       "lab_type VARCHAR(255), ident_code VARCHAR(20), loinc_code VARCHAR(20), "
+                       "name VARCHAR(255)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci")
+            self.plain(f"INSERT INTO `{schema}`.measurementMap VALUES "
+                       "(221, 'MDS', '-ESR', '4537-7', 'SEDIMENTATION RATE (ESR)')")
+        self.plain(f"UPDATE `{self.src}`.measurementMap SET lab_type=RPAD(lab_type,255,' ')")
+        run, _ = self.merge("measurementMap")
+        self.assertEqual(self.plain(f"SELECT HEX(lab_type) FROM `{self.dst}`.measurementMap"), [["4D4453"]])
+        path = o19etl.write_merge_differences(self.ledger.name, run.differing_keys)
+        with open(path, encoding="utf-8") as report:
+            self.assertIn("measurementMap: (lab_type=MDS" + " " * 252 + ", ident_code=-ESR, loinc_code=4537-7)",
+                          report.read())
+
     def test_should_block_new_ambiguous_measurement_filing_destinations(self):
         for schema, map_table in ((self.dst, "measurementMap"),
                                   (self.arch, "measurementMap__preseed")):

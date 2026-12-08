@@ -94,6 +94,10 @@ class Host(object):
         from . import dbops
         return dbops.run_flyway("migrate")
 
+    def pre_copy_transition(self, previous_sha, current, actual):
+        from .schema_contract import pre_copy_transition
+        return pre_copy_transition("/usr/share/carlos-emr/schema", previous_sha, current, actual)
+
     def pre_copy_schema_contract(self, province: str):
         """The known pre-fix schema, retained for untouched-import recovery."""
         import json

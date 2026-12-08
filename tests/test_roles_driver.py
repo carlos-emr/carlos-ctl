@@ -61,8 +61,9 @@ class FakeDb(object):
             "counts": {"secRole": 36, "provider_facility": 8,
                        "program_provider": 40},
             "facility": 1, "clinic": 1,
-            "activeyn_candidates": [["999902", "doctor"]],
-            "admin_left": [["999904"]], "activeyn_left": 1,
+            "activeyn_candidates": [["999902", "doctor", "31"]],
+            "activeyn_observed": [["999902", "doctor"]],
+            "admin_left": [["999904", "admin"]], "activeyn_left": 1,
             "dangling": [["999905", "Site Manager"]],
             "without_membership": 5, "fallback": [["999903"]],
             #: programs holding an admission the break-glass admin is not
@@ -125,6 +126,10 @@ class FakeDb(object):
         if sql == o19roles.clinic_count_sql(DST):
             return [[str(a["clinic"])]]
         if sql == o19roles.activeyn_candidates_sql(DST):
+            return a["activeyn_candidates"]
+        if sql.startswith(f"SELECT provider_no, role_name FROM `{DST}`.secUserRole WHERE activeyn = 1 AND id IN"):
+            return a["activeyn_observed"]
+        if sql.startswith(f"SELECT provider_no, role_name, id FROM `{DST}`.secUserRole WHERE activeyn IS NULL OR"):
             return a["activeyn_candidates"]
         if sql == o19roles.activeyn_admin_left_sql(DST):
             return a["admin_left"]
@@ -349,9 +354,9 @@ class TestCleanRun(RunRolesBase):
         self.assertEqual(w[2], o19roles.carlos_role_append_statement(DST,
                                                                      ARCH))
         self.assertIn(o19roles.provider_facility_statement(DST), w)
-        self.assertIn(o19roles.activeyn_update_statement(DST), w)
-        self.assertNotIn("'admin'", o19roles.activeyn_update_statement(DST)
-                         .replace("<> 'admin'", ""))
+        self.assertIn(o19roles.activeyn_update_statement(DST, [31]), w)
+        self.assertIn("AND NOT " + o19roles._administrative_assignment(DST),
+                      o19roles.activeyn_update_statement(DST, [31]))
         self.assertIn(o19roles.oscar_program_statement(DST), w)
         for sql in o19roles.membership_statements(DST):
             self.assertIn(sql, w)
@@ -366,6 +371,21 @@ class TestCleanRun(RunRolesBase):
         self.assertEqual([sql for sql in w if sql.startswith("-- update-")],
                          ["-- {0}\nSELECT 1;\n".format(n) for n in
                           o19roles.RTL_FIXUP_SCRIPTS])
+
+    def test_new_administrative_grant_is_held_and_each_assignment_is_reported(self):
+        db = FakeDb(activeyn_candidates=[["999904", "Custom Admin", "31"]],
+                    activeyn_observed=[], admin_left=[["999904", "Custom Admin"], ["999904", "admin"]])
+        # A pre-upgrade interrupted ledger stored names and provider-only holds.
+        progress = {"tables": {}, "roles": {"activeyn_plan": {
+            "activated": [["999904", "Custom Admin"]], "admin_left": ["999904"]}}}
+        self.run_roles(db, progress)
+        result = progress["roles"]["activeyn"]
+        self.assertEqual(result["activated_assignments"], 0)
+        self.assertEqual(result["admin_left_inactive"], 2)
+        details = self.private("roles-details.txt")
+        self.assertIn("999904=Custom Admin", details)
+        self.assertIn("999904=admin", details)
+        self.assertNotIn("set to 1 for active accounts", details)
 
     def test_private_files_carry_the_identifiers_and_the_report_does_not(
             self):
@@ -699,6 +719,23 @@ class TestRoleTemplateBinding(RunRolesBase):
         self.assertEqual(progress["roles"]["backfill"]["templates"],
                          {"Triage Nurse": "doctor"})
 
+    def test_interrupted_inferred_admin_plan_checks_live_grants_before_reporting_a_hold(self):
+        db = FakeDb()
+        progress, _ = self.run_roles(db)
+        del progress["roles"]["backfill"]
+        plan = progress["roles"]["backfill_plan"]
+        plan["templates"]["Triage Nurse"] = ["admin", 0.5]
+        before = list(db.writes)
+        with self.assertRaises(SystemExit):
+            self.run_roles(db, progress)
+        self.assertEqual(db.writes, before)
+        self.assertNotIn("backfill", progress["roles"])
+
+        db.answers["backfilled"] = []
+        self.run_roles(db, progress)
+        self.assertNotIn("Triage Nurse", progress["roles"]["backfill"]["templates"])
+        self.assertIn("not applied automatically", "\n".join(self.reports))
+
     def test_resume_with_a_different_mapping_is_refused_once_decided(self):
         db = FakeDb()
         progress, _ = self.run_roles(
@@ -716,7 +753,7 @@ class TestRoleTemplateBinding(RunRolesBase):
     def test_flag_added_or_changed_before_the_decision_is_taken(self):
         # a crash in step 3, then a resume that adds the flag: nothing
         # depended on the mapping yet, so it is accepted and reported
-        db = FakeDb(fail_on=o19roles.activeyn_update_statement(DST))
+        db = FakeDb(fail_on=o19roles.activeyn_update_statement(DST, [31]))
         progress = {"tables": {}}
         with self.assertRaises(o19etl.QueryError):
             self.run_roles(db, progress)

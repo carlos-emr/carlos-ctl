@@ -1731,6 +1731,7 @@ class TestStateArchiving(unittest.TestCase):
             with open(os.path.join(self.state_dir, name), "w") as fh:
                 fh.write("x")
         self.assertIn("etl-progress.json", o19import.RUN_FILES)
+        self.assertIn("consent-review.tsv", o19import.RUN_FILES)
         self.assertIn("o19-derived-carlos.properties", o19import.RUN_FILES)
         archived = o19import.archive_state(self.state_dir)
         suffix = archived[len("state.json"):]
@@ -2267,6 +2268,11 @@ class TestBundleDigest(unittest.TestCase):
         self.assertFalse(o19import.continues_recorded_run(
             ns(resume=False, cleanup=False)))
         self.assertFalse(o19import.continues_recorded_run(ns()))
+
+    def test_consent_signoff_is_recorded_only_against_its_review(self):
+        state = {"accepted": ["review-consent", "charset-repair"]}
+        self.assertEqual(o19import.merged_acknowledgements(["review-consent"], state, True), ["charset-repair"])
+        self.assertEqual(o19import.merged_acknowledgements(["review-consent"], state, False), [])
 
     def test_resolve_inputs_uses_the_merged_acknowledgements(self):
         tmp = tempfile.mkdtemp()

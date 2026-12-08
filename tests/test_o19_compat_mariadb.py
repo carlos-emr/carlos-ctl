@@ -172,6 +172,30 @@ class TestO19Compatibility(unittest.TestCase):
         with self.assertRaisesRegex(o19etl.QueryError, r"log\.data \(id 50000\.\.50001\).*1030.*168"):
             o19etl.etl_precheck_problems(ctx, self.q, failed_read, *args)
 
+    def test_preflight_keeps_completed_measurements_when_a_later_column_scan_fails(self):
+        self.q(f"CREATE TABLE {self.src}.billing_on_header (provider_reg_num VARCHAR(300), specialty VARCHAR(300)); "
+               f"INSERT INTO {self.src}.billing_on_header VALUES (REPEAT('x',270), '01'); "
+               f"CREATE TABLE {self.dst}.billing_on_header (provider_reg_num VARCHAR(255), specialty VARCHAR(255))")
+
+        def scan(sql):
+            if "CHAR_LENGTH(s.`specialty`)" in sql:
+                raise o19etl.QueryError("ERROR 1969 (70100): scan timed out")
+            return self.q(sql)
+
+        ctx = {"state_dir": self.temp.name, "state": {}, "target_db": self.dst, "query": self.q,
+               "query_etl": scan, "dry_run": True, "accepted": [], "province": "on"}
+        errors = io.StringIO()
+        with patch.object(pf, "run_checks", return_value={"schema_map_version": "test", "findings": []}), \
+                patch.object(o19import, "STAGING_SCHEMA", self.src), contextlib.redirect_stderr(errors):
+            report = o19import.run_p2(ctx)
+        self.assertEqual(report["verdict"], "no-go")
+        for output in (report["findings"][0]["detail"], errors.getvalue(),
+                       Path(self.temp.name, "preflight.txt").read_text()):
+            self.assertIn("provider_reg_num: 1 value(s) exceed the target limit of 255 characters "
+                          "(longest 270 characters)", output)
+            self.assertIn("billing_on_header.specialty could not be checked", output)
+        self.assertNotIn("verified_width_sql", ctx)
+
     def test_width_report_keeps_an_overflow_after_a_later_column_read_fails(self):
         self.q(f"CREATE TABLE {self.src}.log (id INT PRIMARY KEY, data VARCHAR(20), details VARCHAR(20)); "
                f"INSERT INTO {self.src}.log VALUES (7, 'abcde', 'fghij'); "
