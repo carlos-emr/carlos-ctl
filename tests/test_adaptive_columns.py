@@ -169,6 +169,75 @@ class TestAdaptiveTypeOk(unittest.TestCase):
         self.assertFalse(o19etl.adaptive_type_ok("int(11)", ""))
         self.assertFalse(o19etl.adaptive_type_ok(None, None))
         self.assertFalse(o19etl.adaptive_type_ok("varchar", "varchar(10)"))
+        # a length with no type before it is no type at all
+        self.assertFalse(o19etl.adaptive_type_ok("(10)", "int(11)"))
+        self.assertFalse(o19etl.adaptive_type_ok("int(11)", "(10)"))
+
+    def test_an_enum_or_set_needs_the_same_members_spelled_exactly(self):
+        ok = o19etl.adaptive_type_ok
+        # a member is a value: its inner spaces and its case are part of
+        # it, and a value CARLOS's list lacks becomes its empty error
+        # value under the non-strict copy
+        for source, carlos in (
+                ("enum('Not Set','Yes')", "enum('NotSet','Yes')"),
+                ("enum('Not Set','Yes')", "enum('Not  Set','Yes')"),
+                ("enum('Not  Set')", "enum('Not Set')"),
+                ("enum('yes','no')", "enum('Yes','No')"),
+                ("enum('a','b')", "enum('b','a')"),
+                ("enum('a,b','c')", "enum('a','b,c')"),
+                ("enum('it''s')", "enum('its')"),
+                ("set('a b')", "set('ab')"),
+                ("set('a','b')", "enum('a','b')")):
+            self.assertFalse(ok(source, carlos),
+                             "{0} into {1}".format(source, carlos))
+            self.assertFalse(ok(carlos, source),
+                             "{0} into {1}".format(carlos, source))
+
+    def test_an_enum_or_set_is_read_however_its_list_is_written(self):
+        ok = o19etl.adaptive_type_ok
+        # the spacing between members, the keyword's case and the quoting
+        # are spelling, not members: COLUMN_TYPE writes `''` and `\\`,
+        # a dump's DDL may write "x" and \'
+        for source, carlos in (
+                ("enum('Not Set','Yes')", "enum('Not Set','Yes')"),
+                ("enum('a', 'b')", "enum('a','b')"),
+                ("ENUM( 'a' ,'b' )", "enum('a','b')"),
+                ('enum("a","b")', "enum('a','b')"),
+                ("enum('it''s')", "enum('it\\'s')"),
+                ("enum('it''s')", 'enum("it\'s")'),
+                ("enum('a\\\\b')", "enum('a\\\\b')"),
+                ("set('a','b')", "SET('a', 'b')")):
+            self.assertTrue(ok(source, carlos),
+                            "{0} into {1}".format(source, carlos))
+            self.assertTrue(ok(carlos, source),
+                            "{0} into {1}".format(carlos, source))
+        # one backslash member is not two, nor a quote
+        self.assertFalse(ok("enum('a\\\\b')", "enum('a\\\\\\\\b')"))
+        self.assertFalse(ok("enum('a\\\\b')", "enum('a''b')"))
+
+    def test_an_enum_list_that_cannot_be_read_matches_only_itself(self):
+        ok = o19etl.adaptive_type_ok
+        for unreadable in ("enum('a'", "enum('a')x", "enum(a,b)",
+                           "enum('a\\nb')", "enum('a',)", "enum"):
+            self.assertTrue(ok(unreadable, unreadable), unreadable)
+            self.assertFalse(ok(unreadable, "enum('a')"), unreadable)
+            self.assertFalse(ok("enum('a')", unreadable), unreadable)
+
+    def test_zerofill_is_unsigned(self):
+        ok = o19etl.adaptive_type_ok
+        # the server spells it `int(11) unsigned zerofill`; a dump or a
+        # manifest may leave the `unsigned` out
+        self.assertTrue(ok("int(11) zerofill", "int(11) unsigned zerofill"))
+        self.assertTrue(ok("int(11) unsigned zerofill", "int(11) zerofill"))
+        self.assertTrue(ok("int(11) unsigned zerofill", "int(10) unsigned"))
+        self.assertTrue(ok("int(10) zerofill", "bigint(20)"))
+        self.assertTrue(ok("int(5) ZEROFILL", "int(11) unsigned"))
+        # an unsigned int's top half does not fit a signed int
+        self.assertFalse(ok("int(11) zerofill", "int(11)"))
+        self.assertFalse(ok("int(11) unsigned zerofill", "int(11)"))
+        # and a signed int's negative values do not fit a zerofill one
+        self.assertFalse(ok("int(11)", "int(11) zerofill"))
+        self.assertFalse(ok("int(11)", "bigint(20) zerofill"))
 
     def test_every_refusal_says_why_in_names_and_types(self):
         why = o19etl.adaptive_type_refusal
@@ -182,6 +251,17 @@ class TestAdaptiveTypeOk(unittest.TestCase):
         self.assertEqual(why("enum('a')", "enum('b')"),
                          "an enum('a') value would be converted to fit "
                          "CARLOS's enum('b')")
+        # the members as they are, so the two lists can be told apart,
+        # in the one spelling whatever the list's own spacing and quotes
+        self.assertEqual(why("enum('Not  Set', 'Yes')", "enum('Not Set','Yes')"),
+                         "an enum('Not  Set','Yes') value would be converted "
+                         "to fit CARLOS's enum('Not Set','Yes')")
+        self.assertEqual(why('SET("a", "b")', "set('a','c')"),
+                         "a set('a','b') value would be converted to fit "
+                         "CARLOS's set('a','c')")
+        self.assertEqual(why("int(11)   zerofill", "int(11)"),
+                         "an int(11) zerofill can hold values CARLOS's "
+                         "int(11) cannot")
         self.assertEqual(why("text", "text", "latin1"),
                          "a text in latin1 can hold values CARLOS's text "
                          "cannot once in utf8mb4")

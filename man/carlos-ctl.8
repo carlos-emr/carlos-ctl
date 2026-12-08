@@ -894,8 +894,9 @@ columns it does not know are preserved as
 A source column CARLOS has under the same name is instead copied into
 that column, needing no sign-off, when the manifest marks it adaptive
 and the source's declaration holds every value it can carry unchanged
-(text measured in characters, or for TEXT types in utf8mb4 bytes, so
-the width check can never refuse it); the
+(text measured in characters, or for TEXT types in utf8mb4 bytes; an
+ENUM or SET only with the same members, each spelled exactly; so the
+width check can never refuse it); the
 preflight lists those
 .RB ( adaptive-columns )
 and the same\-named columns it leaves to this sign-off

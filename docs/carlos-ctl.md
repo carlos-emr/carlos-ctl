@@ -228,23 +228,25 @@ all read from names and declared types, never from a row:
   either side of it, and any scripts only later lines carry. The scripts
   and the tables or columns each one left are generated into
   `o19_preflight.py` by carlos's `generate_manifests.py`.
-- **Adaptive columns.** A source column the map does not carry is
-  copied into CARLOS's column of the same name when the manifest marks
-  that column adaptive (a plainly copied table; not a key, generated,
-  login or foreign-key column; inherited from OSCAR's lineage rather
-  than added by a CARLOS migration) and the source's declaration holds
-  every value it can carry unchanged: the same type; an integer into one
-  that holds its range; text into text that holds as many characters (a
-  CHAR only from a CHAR, which drops trailing spaces) or, for the TEXT
-  types, as many bytes once in utf8mb4, a character set other than
-  utf8/utf8mb4 counted at four bytes for each byte it stores; bytes into
-  bytes that hold as many (a BINARY only from the same BINARY, which
-  pads). The rule reads the declarations alone, so a copied column can
-  never meet the width check's refusal, which no `--accept` clears; a
-  column that might keeps the `unknown-as-archive` treatment it had
-  before. Such a column needs no sign-off. One CARLOS has under the same
-  name that is not copied is listed by `columns-need-ruling` with the
-  reason.
+- **Adaptive columns.** A source column the map does not carry is copied
+  into CARLOS's column of the same name when the manifest marks that
+  column adaptive (a plainly copied table; not a key, generated, login
+  or foreign-key column; inherited from OSCAR's lineage rather than
+  added by a CARLOS migration) and the source's declaration holds every
+  value it can carry unchanged: the same type (for an ENUM or SET, the
+  same members in the same order, each spelled exactly, since case and
+  inner spaces are part of a value); an integer into one that holds its
+  range (ZEROFILL counts as unsigned); text into text that holds as many
+  characters (a CHAR only from a CHAR, which drops trailing spaces) or,
+  for the TEXT types, as many bytes once in utf8mb4, a character set
+  other than utf8/utf8mb4 counted at four bytes for each byte it stores;
+  bytes into bytes that hold as many (a BINARY only from the same
+  BINARY, which pads). The rule reads the declarations alone, so a
+  copied column can never meet the width check's refusal, which no
+  `--accept` clears; a column that might keeps the `unknown-as-archive`
+  treatment it had before. Such a column needs no sign-off. One CARLOS
+  has under the same name that is not copied is listed by
+  `columns-need-ruling` with the reason.
 - **Adaptation ledger.** `adaptation-ledger.txt` and
   `adaptation-ledger.json`, written at P2 (dry run included), give one
   line for every staged table and every column of it that is not a
@@ -264,7 +266,7 @@ definitions is a `failed` record like any other P2 operation. With
 `--debug`, P2 adds an `adaptation_planned` record holding the ledger's
 decisions.
 
-The ETL contract is 8 from this release: an import whose copy started
+The ETL contract is 8 from 1.4.0: an import whose copy started
 under an earlier contract finishes with the package that started it.
 
 ## OSCAR 19 beta8 import compatibility

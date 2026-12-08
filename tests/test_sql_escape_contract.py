@@ -447,6 +447,25 @@ class TestTheAdaptiveRuleIsTheSameRule(unittest.TestCase):
         ("binary(16)", "varbinary(16)"), ("blob", "varbinary(65535)"),
         ("blob", "tinyblob"), ("varchar", "varchar(10)"),
         ("varchar(10)", "varchar"), ("enum('a')", "enum('b')"),
+        # ENUM and SET members are values, read however the list is
+        # written; ZEROFILL is unsigned; a length alone is no type
+        ("enum('Not Set','Yes')", "enum('NotSet','Yes')"),
+        ("enum('Not Set','Yes')", "enum('Not  Set','Yes')"),
+        ("enum('a', 'b')", "enum('a','b')"), ("ENUM('a','b')",
+                                              "enum('a','b')"),
+        ('enum("a","b")', "enum('a','b')"), ("enum('it''s')",
+                                             "enum('it\\'s')"),
+        ("enum('a\\\\b')", "enum('a\\\\b')"), ("enum('a,b','c')",
+                                               "enum('a','b,c')"),
+        ("enum('a','b')", "enum('b','a')"), ("enum('a'", "enum('a'"),
+        ("enum('a')x", "enum('a')"), ("enum(a,b)", "enum('a','b')"),
+        ("set('a b')", "set('ab')"), ("set('a','b')", "SET('a', 'b')"),
+        ("set('a','b')", "enum('a','b')"), ("enum", "enum"),
+        ("int(11) zerofill", "int(11) unsigned zerofill"),
+        ("int(11) unsigned zerofill", "int(11)"),
+        ("int(11)", "int(11) zerofill"), ("int(10) zerofill",
+                                          "bigint(20)"),
+        ("(10)", "int(11)"), ("int(11)", "(10)"),
     ]
 
     #: source character sets: none reported, a single-byte one, the two

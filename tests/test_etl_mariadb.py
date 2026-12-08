@@ -276,6 +276,68 @@ class TestCopyMariaDB(unittest.TestCase):
             "sample.code: not filled from the dump's code (a varchar(40) can hold "
             "values CARLOS's varchar(20) cannot); archived as an unknown column instead"])
 
+    def test_should_leave_an_enum_with_other_members_to_the_archive(self):
+        # 'Not Set' is not 'NotSet': copied, the value CARLOS's list lacks
+        # would become its empty error value under the non-strict copy, a
+        # change no width check sees, so the column keeps the archive path
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN kind "
+                   "ENUM('NotSet','Yes')".format(self.dst))
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN kind ENUM('Not Set','Yes') "
+                   "CHARACTER SET latin1".format(self.src))
+        carlos = o19etl.introspect_columns(self.plain, self.dst)["sample"]["kind"]
+        self.entry["adaptive"] = {"kind": {"origin": "", "type": carlos["column_type"]}}
+        source = o19etl.introspect_columns(self.plain, self.src)["sample"]
+        self.assertEqual(o19etl.unknown_columns(self.entry, source), ["kind"])
+        entry, _notes = o19etl.effective_entry("sample", self.entry, source)
+        self.assertEqual(entry["cols"], ["id", "name"])
+        self.assertNotIn(o19debug.ADAPTIVE_ENTRY_KEY, entry)
+        self.assertEqual(o19etl.adaptive_report_lines("sample", self.entry, source), [
+            "sample.kind: not filled from the dump's kind (an enum('Not Set','Yes') "
+            "value would be converted to fit CARLOS's enum('NotSet','Yes')); "
+            "archived as an unknown column instead"])
+
+    def test_should_fill_an_enum_whose_members_are_spelled_the_same(self):
+        # the same members, here in latin1 into utf8mb4: every value arrives
+        # as it was and the width check has nothing to refuse
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN kind "
+                   "ENUM('Not Set','Yes')".format(self.dst))
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN kind ENUM('Not Set', 'Yes') "
+                   "CHARACTER SET latin1".format(self.src))
+        self.seed("(1,'first','Not Set'),(2,'second','Yes'),(3,'third',NULL)")
+        self.columns = o19etl.introspect_columns(self.plain, self.dst)["sample"]
+        self.entry["adaptive"] = {"kind": {"origin": "",
+                                           "type": self.columns["kind"]["column_type"]}}
+        source = o19etl.introspect_columns(self.plain, self.src)["sample"]
+        self.run.src_info = {"sample": source}
+        self.assertEqual(o19etl.unknown_columns(self.entry, source), [])
+        self.entry, notes = o19etl.effective_entry("sample", self.entry, source)
+        self.assertEqual(self.entry["cols"], ["id", "name", "kind"])
+        self.assertEqual(notes, [])
+        self.assertEqual(o19etl.width_problems(self.run.query, "sample", self.entry, self.src,
+                                               self.columns, source), [])
+
+        self.copy()
+
+        self.assertEqual(self.plain("SELECT id, IFNULL(kind, 'none') FROM `{0}`.sample "
+                                    "ORDER BY id".format(self.dst)),
+                         [["1", "Not Set"], ["2", "Yes"], ["3", "none"]])
+        self.assertTrue(self.state["done"])
+
+    def test_should_leave_a_zerofill_column_too_wide_for_a_signed_int_to_the_archive(self):
+        # the server spells it `int(11) unsigned zerofill`: its top half
+        # has no place in CARLOS's signed int(11)
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code INT(11)".format(self.dst))
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code INT(11) ZEROFILL".format(self.src))
+        self.entry["adaptive"] = {"code": {"origin": "", "type": "int(11)"}}
+        source = o19etl.introspect_columns(self.plain, self.src)["sample"]
+        self.assertEqual(o19etl.unknown_columns(self.entry, source), ["code"])
+        self.assertEqual(o19etl.adaptive_report_lines("sample", self.entry, source), [
+            "sample.code: not filled from the dump's code (an int(11) unsigned zerofill "
+            "can hold values CARLOS's int(11) cannot); archived as an unknown column instead"])
+        # into a bigint every value fits, ZEROFILL or not
+        self.entry["adaptive"] = {"code": {"origin": "", "type": "bigint(20)"}}
+        self.assertEqual(o19etl.unknown_columns(self.entry, source), [])
+
     def assert_zero_auto_increment_key_is_preserved(self, chunked):
         self.plain("ALTER TABLE `{0}`.sample MODIFY id INT NOT NULL AUTO_INCREMENT".format(self.dst))
         self.seed("(0,'zero'),(7,'seven')")

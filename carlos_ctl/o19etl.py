@@ -2124,18 +2124,90 @@ ADAPTIVE_MAX_CHAR_BYTES = 4
 ADAPTIVE_UTF8_CHARSETS = {"utf8mb4": 4, "utf8mb3": 3, "utf8": 3}
 
 
+def _value_list(text):
+    """The `('a','b')` of an ENUM or SET declaration in one spelling: each
+    member exactly as stored -- case, inner spaces and all -- quoted the
+    way information_schema's COLUMN_TYPE quotes it (`''` for a quote,
+    `\\\\` for a backslash), with nothing between the members. A list
+    written in DDL (`enum('a', "b")`) reads the same. None when the list
+    is not one this can read.
+
+    The members are values: two declarations hold the same ones only when
+    every member matches character for character, so nothing here may
+    fold case or squeeze a space (`'Not Set'` is not `'NotSet'`)."""
+    text = text.strip()
+    if len(text) < 2 or text[0] != "(" or text[-1] != ")":
+        return None
+    members, i, end = [], 1, len(text) - 1
+    while True:
+        while i < end and text[i].isspace():
+            i += 1
+        if i >= end or text[i] not in "'\"":
+            return None
+        quote, i, member = text[i], i + 1, []
+        while True:
+            if i >= end:
+                return None
+            ch = text[i]
+            if ch == "\\":
+                # COLUMN_TYPE writes a backslash as `\\`; DDL may escape a
+                # quote. Any other escape is not read: no guessing at data.
+                if i + 1 >= end or text[i + 1] not in "\\'\"":
+                    return None
+                member.append(text[i + 1])
+                i += 2
+            elif ch == quote:
+                if i + 1 < end and text[i + 1] == quote:
+                    member.append(quote)
+                    i += 2
+                else:
+                    i += 1
+                    break
+            else:
+                member.append(ch)
+                i += 1
+        members.append("".join(member))
+        while i < end and text[i].isspace():
+            i += 1
+        if i == end:
+            break
+        if text[i] != ",":
+            return None
+        i += 1
+    return "(" + ",".join("'" + m.replace("\\", "\\\\").replace("'", "''") + "'"
+                          for m in members) + ")"
+
+
 def _type_parts(column_type):
     """(base, the rest, unsigned) of an information_schema COLUMN_TYPE,
-    lower-cased: `int(10) unsigned` -> ('int', '(10)', True)."""
-    text = " ".join(str(column_type or "").split())
-    head = text.split("(", 1)[0].split(" ", 1)[0].lower()
-    rest = text[len(head):]
-    unsigned = " unsigned" in (" " + rest.lower())
-    rest = rest.lower().replace("zerofill", "").replace("unsigned", "")
+    lower-cased: `int(10) unsigned` -> ('int', '(10)', True). ZEROFILL
+    is unsigned, as the server spells it (`int(11) unsigned zerofill`).
+
+    An ENUM or SET keeps its value list as data (_value_list): a list
+    that cannot be read stays exactly as written, so it matches only the
+    same text."""
+    raw = str(column_type or "").strip()
+    first = raw.split("(", 1)[0].split()
+    head = first[0].lower() if first else ""
     if head in ("enum", "set"):
-        # the value list is data: compared as written, case and all
-        rest = text[len(head):]
+        listed = _value_list(raw[len(head):])
+        return head, raw[len(head):] if listed is None else listed, False
+    text = " ".join(raw.split()).lower()
+    rest = text[len(head):]
+    words = rest.split()
+    unsigned = "unsigned" in words or "zerofill" in words
+    rest = rest.replace("zerofill", "").replace("unsigned", "")
     return head, "".join(rest.split()), unsigned
+
+
+def _shown_type(column_type):
+    """A declaration as the refusal reasons show it: on one line with its
+    words single-spaced, except the members of an ENUM or SET, which are
+    shown as declared (`'Not  Set'` keeps both spaces)."""
+    base, rest, _unsigned = _type_parts(column_type)
+    if base in ("enum", "set"):
+        return base + rest
+    return " ".join(str(column_type).split())
 
 
 def _declared_length(rest):
@@ -2197,8 +2269,8 @@ def adaptive_type_refusal(source_type, carlos_type, source_charset=None):
         return "the dump does not report its type"
     if not t_base:
         return "the manifest records no type for CARLOS's column"
-    source = " ".join(str(source_type).split())
-    carlos = " ".join(str(carlos_type).split())
+    source = _shown_type(source_type)
+    carlos = _shown_type(carlos_type)
     wider = "{0} can hold values CARLOS's {1} cannot".format(_a(source), carlos)
     if s_base in ADAPTIVE_INT_RANK and t_base in ADAPTIVE_INT_RANK:
         s_rank, t_rank = ADAPTIVE_INT_RANK[s_base], ADAPTIVE_INT_RANK[t_base]
