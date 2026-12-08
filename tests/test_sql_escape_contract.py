@@ -411,7 +411,8 @@ class TestTheAdaptiveRuleIsTheSameRule(unittest.TestCase):
     standalone side takes {name: COLUMN_TYPE}, the ETL {name: info}."""
 
     #: (source COLUMN_TYPE, CARLOS type) pairs covering every branch of
-    #: adaptive_type_ok, both ways round
+    #: adaptive_type_refusal, both ways round; each is also offered in
+    #: every one of CHARSETS
     TYPES = [
         ("varchar(255)", "varchar(255)"), ("varchar(40)", "varchar(255)"),
         ("varchar(255)", "varchar(40)"), ("text", "varchar(255)"),
@@ -433,7 +434,25 @@ class TestTheAdaptiveRuleIsTheSameRule(unittest.TestCase):
         ("bit(1)", "tinyint(1)"), ("tinyint(1)", "bit(1)"),
         ("int(11) zerofill", "int(11)"), ("", "int(11)"), ("int(11)", ""),
         (None, "int(11)"), ("varchar(10)", None),
+        # the declared-capacity branches: TEXT in bytes, CHAR and BINARY
+        # only from their own kind, and a length that does not parse
+        ("text", "text"), ("tinytext", "varchar(255)"),
+        ("tinytext", "varchar(254)"), ("varchar(63)", "tinytext"),
+        ("varchar(64)", "tinytext"), ("varchar(21845)", "text"),
+        ("mediumtext", "longtext"), ("longtext", "longtext"),
+        ("char(1)", "char(2)"), ("char(2)", "char(1)"),
+        ("varchar(1)", "char(1)"), ("tinytext", "char(255)"),
+        ("binary(16)", "binary(16)"), ("binary(8)", "binary(16)"),
+        ("binary(16)", "binary(8)"), ("varbinary(16)", "binary(16)"),
+        ("binary(16)", "varbinary(16)"), ("blob", "varbinary(65535)"),
+        ("blob", "tinyblob"), ("varchar", "varchar(10)"),
+        ("varchar(10)", "varchar"), ("enum('a')", "enum('b')"),
     ]
+
+    #: source character sets: none reported, a single-byte one, the two
+    #: whose bytes utf8mb4 keeps, and a spelling in capitals
+    CHARSETS = [None, "", "latin1", "utf8", "utf8mb3", "utf8mb4",
+                "UTF8MB4"]
 
     ENTRIES = [
         {},
@@ -460,21 +479,52 @@ class TestTheAdaptiveRuleIsTheSameRule(unittest.TestCase):
     SOURCES = [
         {},
         {"a": "int(11)", "extra": "varchar(255)"},
+        {"a": "int(11)", "extra": "varchar(40)"},
         {"a": "int(11)", "EXTRA": "int(11)", "other": "datetime"},
         {"a": "int(11)", "extra": "datetime", "other": "timestamp"},
         {"a": "int(11)", "extra": "", "vendor": "text"},
+        {"a": "int(11)", "extra": "text", "vendor": "text"},
     ]
 
     def test_both_sides_type_the_same_pairs_alike(self):
         for source_type, carlos_type in self.TYPES:
-            self.assertEqual(
-                o19_preflight.adaptive_type_ok(source_type, carlos_type),
-                o19etl.adaptive_type_ok(source_type, carlos_type),
-                "{0!r} into {1!r}".format(source_type, carlos_type))
+            for charset in self.CHARSETS:
+                label = "{0!r} in {1!r} into {2!r}".format(
+                    source_type, charset, carlos_type)
+                self.assertEqual(
+                    o19_preflight.adaptive_type_refusal(
+                        source_type, carlos_type, charset),
+                    o19etl.adaptive_type_refusal(
+                        source_type, carlos_type, charset), label)
+                self.assertEqual(
+                    o19_preflight.adaptive_type_ok(source_type, carlos_type,
+                                                   charset),
+                    o19etl.adaptive_type_ok(source_type, carlos_type,
+                                            charset), label)
 
     def test_both_sides_copy_and_call_unknown_the_same_columns(self):
         for entry in self.ENTRIES:
             for source in self.SOURCES:
+                for charset in self.CHARSETS:
+                    # the preflight's inventory shape, and the ETL's
+                    inventory = dict(
+                        (c, {"column_type": t, "charset": charset or None})
+                        for c, t in source.items())
+                    etl_cols = dict(
+                        (c, {"column_type": t, "charset": charset or None})
+                        for c, t in source.items())
+                    label = "{0!r} over {1!r} in {2!r}".format(
+                        entry, source, charset)
+                    self.assertEqual(
+                        o19_preflight.adaptive_decisions(entry, inventory),
+                        o19etl.adaptive_decisions(entry, etl_cols), label)
+                    self.assertEqual(
+                        o19_preflight.adaptive_columns(entry, inventory),
+                        o19etl.adaptive_columns(entry, etl_cols), label)
+                    self.assertEqual(
+                        o19_preflight.unknown_columns(entry, inventory),
+                        o19etl.unknown_columns(entry, etl_cols), label)
+                # the bare {name: COLUMN_TYPE} form reads as no charset
                 etl_cols = dict((c, {"column_type": t})
                                 for c, t in source.items())
                 label = "{0!r} over {1!r}".format(entry, source)

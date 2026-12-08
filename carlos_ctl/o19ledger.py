@@ -26,7 +26,7 @@ ledger cannot describe a plan the ETL does not run.
 
 from typing import Dict, List, Optional
 
-from . import o19etl
+from . import o19debug, o19etl
 
 FORMAT = 1
 KIND = "o19-adaptation-ledger"
@@ -73,6 +73,16 @@ def _preserved_as(table: str, entry: dict, col: str, shadow: str,
     return "the live column {0}".format(o19etl.archived_column(col))
 
 
+def _typed(decision: dict, row: dict) -> dict:
+    """An adaptive decision's two declarations on its ledger row, and the
+    source's character set where it has one (it decides a TEXT column)."""
+    row.update(source_type=decision["source_type"],
+               carlos_type=decision["carlos_type"])
+    if decision.get("source_charset"):
+        row["source_charset"] = decision["source_charset"]
+    return row
+
+
 def _table_columns(table: str, entry: dict, src_cols: Dict[str, dict],
                    src_tables: set, archive: str) -> Dict:
     """The non-routine columns of one copied or merged table, and the
@@ -89,46 +99,40 @@ def _table_columns(table: str, entry: dict, src_cols: Dict[str, dict],
         rows.append({"column": col, "decision": "absent",
                      "reason": "mapped, but not in this dump: the CARLOS "
                                "column takes its default"})
-    rules = entry.get("adaptive") or {}
-    copied = o19etl.adaptive_columns(entry, src_cols)
-    for real, col in copied:
-        rule = rules.get(col) or {}
-        origin = rule.get("origin") or ""
-        rows.append({
-            "column": col, "decision": "adaptive",
-            "reason": "not in the OSCAR 19 map; filled into CARLOS's own "
-                      "column{0}".format(
+    decisions = o19etl.adaptive_decisions(entry, src_cols)
+    for d in decisions:
+        if d["refusal"] is not None:
+            continue
+        origin = d["origin"]
+        rows.append(_typed(d, {
+            "column": d["column"], "decision": "adaptive",
+            "reason": "not in the OSCAR 19 map; the dump's {0} fills "
+                      "CARLOS's own {1}{2}".format(
+                          d["source_type"], d["carlos_type"],
                           " (CARLOS has it from {0})".format(origin)
                           if origin else ""),
-            "source_column": real,
-            "source_type": src_cols[real].get("column_type", ""),
-            "carlos_type": rule.get("type", ""),
-            "origin": origin})
-    taken = {real.lower() for real, _c in copied}
+            "source_column": d["source_column"], "origin": origin}))
+    taken = {d["source_column"].lower() for d in decisions
+             if d["refusal"] is None}
+    refused = {d["source_column"].lower(): d for d in decisions
+               if d["refusal"] is not None}
     held = {c.lower(): r for c, r in (entry.get("held") or {}).items()}
-    misfit = {c.lower(): c for c in rules}
     for col in o19etl.unknown_columns(entry, src_cols):
         if col.lower() in taken:
             continue
         where = _preserved_as(table, entry, col, "__unknown_cols", archive)
         row = {"column": col, "preserved_as": where}
         if col.lower() in held:
-            row.update(decision="needs-ruling",
+            row.update(decision="needs-ruling", held_reason=held[col.lower()],
                        reason="CARLOS has a column of this name, held: {0}; "
                               "preserved as {1}".format(held[col.lower()],
                                                         where))
-        elif col.lower() in misfit:
-            carlos = (rules.get(misfit[col.lower()]) or {}).get("type", "")
-            source = src_cols[col].get("column_type", "")
-            if entry.get("class", "copy") != "copy":
-                why = "not a plainly copied table"
-            else:
-                why = "its type {0} cannot fill CARLOS's {1} unchanged".format(
-                    source or "(not reported)", carlos or "(not recorded)")
+        elif col.lower() in refused:
+            d = refused[col.lower()]
             row.update(decision="needs-ruling",
                        reason="CARLOS has a column of this name, but {0}; "
-                              "preserved as {1}".format(why, where),
-                       source_type=source, carlos_type=carlos)
+                              "preserved as {1}".format(d["refusal"], where))
+            _typed(d, row)
         else:
             row.update(decision="archived",
                        reason="neither the manifest nor CARLOS knows it; "
@@ -212,6 +216,65 @@ def summary(ledger: Dict) -> str:
         line += " ({0} unknown to the manifest)".format(tabs["unknown"])
     return line + "; columns: " + ", ".join(
         "{0} {1}".format(cols.get(d, 0), d) for d in COLUMN_DECISIONS)
+
+
+def _named(ledger: Dict, decision: str) -> List[str]:
+    """`table.column` for every column of one decision, in ledger order."""
+    return ["{0}.{1}".format(t["table"], c["column"])
+            for t in ledger["tables"] for c in t.get("columns", ())
+            if c["decision"] == decision]
+
+
+def report_lines(ledger: Dict) -> List[str]:
+    """The run report's block: the summary line, the source the ledger
+    read, and the columns adapted and awaiting a ruling, by name (the
+    ledger file says why for each)."""
+    lines = [summary(ledger), _fingerprint_line(ledger.get("source_fingerprint"))]
+    for decision, label in (("adaptive", "filled from the dump by the "
+                                         "adaptive rule"),
+                            ("needs-ruling", "awaiting a manifest ruling, "
+                                             "archived meanwhile")):
+        names = _named(ledger, decision)
+        if names:
+            lines.append("{0} ({1}): {2}".format(label, len(names),
+                                                 ", ".join(names)))
+    return lines
+
+
+def trace_fields(ledger: Dict) -> Dict:
+    """The ledger's decisions as fields of the import trace's
+    `adaptation_planned` record: the counts, every adaptive column with
+    its two declarations, every column awaiting a ruling with the
+    manifest's reason for holding it or the two declarations the adaptive
+    rule refused, and the patch level the source fingerprint read.
+
+    Held to the trace's own rule (o19debug.declared_type): an ENUM or SET
+    is recorded by kind alone, since its members can be values, which is
+    also why a refusal is given by its declarations, not its sentence."""
+    adaptive: Dict[str, dict] = {}
+    ruling: Dict[str, dict] = {}
+    for t in ledger["tables"]:
+        for c in t.get("columns", ()):
+            key = "{0}.{1}".format(t["table"], c["column"])
+            if c["decision"] == "adaptive":
+                adaptive[key] = o19debug.adaptive_fields(c)
+            elif c["decision"] == "needs-ruling":
+                if "carlos_type" in c:
+                    ruling[key] = dict(o19debug.adaptive_fields(c),
+                                       source_column=c["column"])
+                    ruling[key].pop("origin")
+                else:
+                    ruling[key] = {"held": c.get("held_reason")}
+    fp = ledger.get("source_fingerprint") or {}
+    return {
+        "ledger_tables": dict(ledger["counts"]["tables"]),
+        "ledger_columns": dict(ledger["counts"]["columns"]),
+        "adaptive_by_column": adaptive,
+        "needs_ruling_by_column": ruling,
+        "source_patch_level": fp.get("patch_level"),
+        "later_line_scripts_present": (fp.get("later_line_scripts")
+                                       or {}).get("present"),
+    }
 
 
 def _fingerprint_line(fp: Optional[dict]) -> str:

@@ -1029,6 +1029,47 @@ class TestTheEtlSummary(EtlDriverBase):
                       self.report_text(lines))
 
 
+class TestAdaptiveColumnsInTheReport(EtlDriverBase):
+    """A column of another OSCAR line that CARLOS has by name: the P4
+    report says what the copy filled from the dump and what it archived
+    instead, beside the patch-level notes, and the copy writes it."""
+
+    def adapted(self, carlos_type):
+        tables = dict(MANIFEST, AppDefinition={
+            "class": "copy", "cols": ["id", "name"],
+            "adaptive": {"code": {"origin": "update-2018-01-08.sql",
+                                  "type": carlos_type}}})
+        src = dict(SRC_COLUMNS, AppDefinition=["id", "name", "code"])
+        dst = dict(DST_COLUMNS, AppDefinition=["id", "name", "code"])
+        with mock.patch.object(o19map_schema, "TABLES", tables):
+            return self.run_etl(src_columns=src, dst_columns=dst)
+
+    def test_a_filled_column_is_reported_and_copied(self):
+        db, lines, _counts = self.adapted("varchar(255)")
+        self.assertIn(
+            "adaptive columns: 1 filled from the dump, 0 archived instead:\n"
+            "  AppDefinition.code: filled from the dump's code (varchar(255) "
+            "into CARLOS's varchar(255)); CARLOS has it from "
+            "update-2018-01-08.sql", self.report_text(lines))
+        self.assertTrue(self.writes_matching(
+            db, r"INSERT INTO `carlos`\.`AppDefinition` \(`id`, `name`, "
+                r"`code`\)"), db.writes)
+
+    def test_a_refused_column_is_reported_with_why_and_not_copied(self):
+        db, lines, _counts = self.adapted("varchar(20)")
+        self.assertIn(
+            "adaptive columns: 0 filled from the dump, 1 archived instead:\n"
+            "  AppDefinition.code: not filled from the dump's code (a "
+            "varchar(255) can hold values CARLOS's varchar(20) cannot); "
+            "archived as an unknown column instead", self.report_text(lines))
+        self.assertFalse(self.writes_matching(
+            db, r"INSERT INTO `carlos`\.`AppDefinition` \([^)]*`code`"))
+
+    def test_a_dump_without_them_reports_nothing_of_them(self):
+        _db, lines, _counts = self.run_etl()
+        self.assertNotIn("adaptive columns", self.report_text(lines))
+
+
 class TestThePreChecks(EtlDriverBase):
     """Refusals fire before the first write, so a refused run leaves the
     target untouched."""

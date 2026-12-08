@@ -16,7 +16,7 @@ import types
 import unittest
 from unittest import mock
 
-from carlos_ctl import o19_preflight, o19etl, o19import, o19ledger
+from carlos_ctl import o19_preflight, o19debug, o19etl, o19import, o19ledger
 
 
 def col(column_type):
@@ -170,6 +170,94 @@ class TestTheLedger(unittest.TestCase):
         ledger = o19ledger.build(TABLES, {}, "on", "o19map-test", None)
         self.assertIn("not identified", o19ledger.render_text(ledger))
 
+    def test_an_adaptive_line_names_both_declarations(self):
+        self.assertEqual(
+            self.column("preventions", "snomedId")["reason"],
+            "not in the OSCAR 19 map; the dump's varchar(100) fills "
+            "CARLOS's own varchar(255) (CARLOS has it from "
+            "update-2018-01-08.sql)")
+
+    def test_a_refused_column_says_why_and_a_held_one_says_whose_rule(self):
+        updated = self.column("preventions", "updated")
+        self.assertEqual(
+            updated["reason"],
+            "CARLOS has a column of this name, but a timestamp value would "
+            "be converted to fit CARLOS's datetime; preserved as the live "
+            "column import_archived_updated")
+        self.assertEqual((updated["source_type"], updated["carlos_type"]),
+                         ("timestamp", "datetime"))
+        held = self.column("preventions", "lastUpdateUser")
+        self.assertEqual(held["held_reason"],
+                         TABLES["preventions"]["held"]["lastUpdateUser"])
+
+    def test_a_text_column_is_ruled_in_its_own_character_set(self):
+        tables = {"FlowSheetUserCreated": {
+            "class": "copy", "cols": ["id"],
+            "adaptive": {"xmlContent": {"origin": "update-2019-03-07.sql",
+                                        "type": "text"}}}}
+        for charset, decision in (("latin1", "needs-ruling"),
+                                  ("utf8", "adaptive")):
+            staged = {"FlowSheetUserCreated": {
+                "id": col("int(10)"),
+                "xmlContent": dict(col("text"), charset=charset)}}
+            ledger = o19ledger.build(tables, staged, "on", "o19map-test")
+            row = ledger["tables"][0]["columns"][0]
+            self.assertEqual(row["decision"], decision, charset)
+            self.assertEqual(row["source_charset"], charset)
+            if decision == "needs-ruling":
+                self.assertIn("a text in latin1 can hold values CARLOS's "
+                              "text cannot once in utf8mb4", row["reason"])
+
+    def test_the_report_block_names_the_columns(self):
+        self.assertEqual(o19ledger.report_lines(self.ledger), [
+            o19ledger.summary(self.ledger),
+            "source: OSCAR dated scripts through update-2016-03-30.sql; "
+            "2 script(s) only later lines (stable, Open-O) carry",
+            "filled from the dump by the adaptive rule (1): "
+            "preventions.snomedId",
+            "awaiting a manifest ruling, archived meanwhile (3): "
+            "preventions.lastUpdateUser, preventions.updated, "
+            "security.mfaSecret"])
+
+    def test_the_trace_fields_hold_names_and_declarations_only(self):
+        fields = o19ledger.trace_fields(self.ledger)
+        self.assertEqual(fields["adaptive_by_column"], {
+            "preventions.snomedId": {
+                "source_column": "SNOMEDID", "source_type": "varchar(100)",
+                "source_charset": None, "carlos_type": "varchar(255)",
+                "origin": "update-2018-01-08.sql"}})
+        self.assertEqual(fields["needs_ruling_by_column"], {
+            "preventions.lastUpdateUser": {
+                "held": TABLES["preventions"]["held"]["lastUpdateUser"]},
+            "preventions.updated": {
+                "source_column": "updated", "source_type": "timestamp",
+                "source_charset": None, "carlos_type": "datetime"},
+            "security.mfaSecret": {
+                "held": TABLES["security"]["held"]["mfaSecret"]}})
+        self.assertEqual(fields["ledger_columns"],
+                         self.ledger["counts"]["columns"])
+        self.assertEqual(fields["source_patch_level"],
+                         "update-2016-03-30.sql")
+        self.assertEqual(fields["later_line_scripts_present"], 2)
+        json.dumps(fields)
+
+    def test_an_enum_is_traced_by_its_kind_alone(self):
+        # its members can be values, like a column default
+        tables = {"t": {"class": "copy", "cols": ["id"], "adaptive": {
+            "status": {"origin": "", "type": "enum('Dr Smith','Dr Jones')"},
+            "kind": {"origin": "", "type": "enum('a','b')"}}}}
+        staged = {"t": {"id": col("int(10)"),
+                        "status": col("enum('Dr Smith','Dr Jones')"),
+                        "kind": col("enum('a','c')")}}
+        ledger = o19ledger.build(tables, staged, "on", "o19map-test")
+        fields = o19ledger.trace_fields(ledger)
+        self.assertEqual(fields["adaptive_by_column"]["t.status"]
+                         ["source_type"], "enum")
+        self.assertEqual(fields["needs_ruling_by_column"]["t.kind"]
+                         ["carlos_type"], "enum")
+        self.assertNotIn("Smith", json.dumps(fields))
+        self.assertNotIn("'c'", json.dumps(fields))
+
 
 class TestTheLedgerIsWrittenAtP2(unittest.TestCase):
 
@@ -191,7 +279,90 @@ class TestTheLedgerIsWrittenAtP2(unittest.TestCase):
             with open(os.path.join(d, o19ledger.JSON_FILE)) as fh:
                 self.assertEqual(json.load(fh)["kind"], o19ledger.KIND)
             with open(os.path.join(d, "report.txt")) as fh:
-                self.assertIn("adaptation ledger:", fh.read())
+                text = fh.read()
+            self.assertIn("== P2 adaptation ledger ==\nadaptation ledger:",
+                          text)
+            self.assertIn("source: none of OSCAR's dated scripts found", text)
+            self.assertIn("filled from the dump by the adaptive rule (1): "
+                          "preventions.snomedId", text)
+            self.assertIn("awaiting a manifest ruling, archived meanwhile "
+                          "(3):", text)
+            self.assertIn("details: " + os.path.join(d, o19ledger.TEXT_FILE),
+                          text)
+
+    def trace(self, d, verbose):
+        return o19debug.Diagnostics(d, o19import.append_private,
+                                    verbose=verbose, mode="dry-run",
+                                    resume=False, version="1.4.0",
+                                    manifest="o19map-test", timeout=90)
+
+    def events(self, d):
+        path = os.path.join(d, o19debug.FILENAME)
+        if not os.path.exists(path):
+            return []
+        with open(path) as fh:
+            return [json.loads(line) for line in fh]
+
+    def test_the_trace_records_the_plan_under_debug_only(self):
+        for verbose in (True, False):
+            with tempfile.TemporaryDirectory() as d:
+                ctx = {"query": None, "state_dir": d, "province": "on",
+                       "diagnostics": self.trace(d, verbose)}
+                with mock.patch.object(o19etl, "introspect_columns",
+                                       return_value=STAGED), \
+                        mock.patch.object(o19import.o19map_schema,
+                                          "TABLES", TABLES):
+                    o19import.write_adaptation_ledger(ctx, {"findings": []})
+                planned = [e for e in self.events(d)
+                           if e["event"] == "adaptation_planned"]
+                if not verbose:
+                    self.assertEqual(planned, [])
+                    continue
+                self.assertEqual(len(planned), 1)
+                record = planned[0]
+                self.assertEqual(record["phase"], "P2")
+                self.assertEqual(record["carlos_ctl_version"], "1.4.0")
+                self.assertEqual(
+                    sorted(record["adaptive_by_column"]),
+                    ["preventions.snomedId"])
+                self.assertEqual(
+                    sorted(record["needs_ruling_by_column"]),
+                    ["preventions.lastUpdateUser", "preventions.updated",
+                     "security.mfaSecret"])
+                # the metadata read is an operation like any other
+                operations = [e.get("operation") for e in self.events(d)
+                              if e["event"] in ("started", "completed")]
+                self.assertIn("read staged column definitions for the "
+                              "adaptation ledger", operations)
+
+    def test_a_metadata_failure_is_traced_and_reported(self):
+        with tempfile.TemporaryDirectory() as d:
+            ctx = {"query": None, "state_dir": d, "province": "on",
+                   "diagnostics": self.trace(d, False)}
+            denied = o19etl.QueryError(
+                "SELECT ...", "ERROR 1142 (42000) at line 1: SELECT command "
+                "denied to user 'x'@'localhost' for table 'COLUMNS'")
+            with mock.patch.object(o19etl, "introspect_columns",
+                                   side_effect=denied), \
+                    mock.patch.object(o19debug, "warn") as warned, \
+                    mock.patch.object(o19import, "log") as log:
+                self.assertIsNone(o19import.write_adaptation_ledger(
+                    ctx, {"findings": []}))
+            failed = [e for e in self.events(d) if e["event"] == "failed"]
+            self.assertEqual(len(failed), 1)
+            self.assertEqual(failed[0]["phase"], "P2")
+            self.assertEqual(failed[0]["operation"], "read staged column "
+                             "definitions for the adaptation ledger")
+            self.assertEqual(failed[0]["mariadb_errno"], 1142)
+            self.assertNotIn("denied to user", json.dumps(failed[0]))
+            self.assertIn("Database diagnostics recorded in",
+                          warned.call_args[0][0])
+            self.assertIn("adaptation ledger not written",
+                          log.call_args[0][0])
+            with open(os.path.join(d, "report.txt")) as fh:
+                self.assertIn("== P2 adaptation ledger ==\nnot written: the "
+                              "staged column definitions could not be read",
+                              fh.read())
 
     def test_a_metadata_failure_is_logged_not_fatal(self):
         with tempfile.TemporaryDirectory() as d:
@@ -223,6 +394,8 @@ class TestTheLedgerIsWrittenAtP2(unittest.TestCase):
             self.assertIn("not written: TypeError", log.call_args[0][0])
             for name in (o19ledger.TEXT_FILE, o19ledger.JSON_FILE):
                 self.assertFalse(os.path.exists(os.path.join(d, name)))
+            with open(os.path.join(d, "report.txt")) as fh:
+                self.assertIn("not written: TypeError: bad entry", fh.read())
 
 
 class TestTheSourceFingerprint(unittest.TestCase):

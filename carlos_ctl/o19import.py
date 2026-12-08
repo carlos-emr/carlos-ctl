@@ -1885,11 +1885,19 @@ def write_adaptation_ledger(ctx, report: Dict) -> Optional[Dict]:
     report (o19ledger): one line per staged table and per column of it
     that is not a routine copy, with the decision and why.
 
+    Logged like the phase it belongs to: one summary line on the console,
+    a "P2 adaptation ledger" block in report.txt naming the adapted
+    columns and those awaiting a ruling, and -- under --debug -- an
+    `adaptation_planned` record in the import trace with each one's
+    declarations or reason. A failed metadata read is a `failed` trace
+    record like any other P2 database operation.
+
     Never fatal. The ledger explains the plan; it decides nothing, and a
     run must not die for want of an explanation. A metadata read, a build
     or a write that fails is logged, and the run goes on without one."""
     paths = [os.path.join(ctx["state_dir"], name)
              for name in (o19ledger.JSON_FILE, o19ledger.TEXT_FILE)]
+    diagnostics = ctx.get("diagnostics")
 
     def discard():
         # no ledger from this run: an earlier run's pair, or a half-written
@@ -1903,11 +1911,15 @@ def write_adaptation_ledger(ctx, report: Dict) -> Optional[Dict]:
                 pass
 
     try:
-        staged = o19etl.introspect_columns(ctx["query"], STAGING_SCHEMA)
+        with o19debug.operation(diagnostics, "P2", "read staged column definitions for the adaptation ledger",
+                                {"source_schema": STAGING_SCHEMA}):
+            staged = o19etl.introspect_columns(ctx["query"], STAGING_SCHEMA)
     except (RuntimeError, ValueError) as exc:
         discard()
         log("adaptation ledger not written: could not read the staged "
             "column definitions ({0})".format(o19etl._query_reason(exc)))
+        report_append(ctx["state_dir"], "P2 adaptation ledger",
+                      "not written: the staged column definitions could not be read")
         return None
     fingerprint = next((f.get("data") for f in report.get("findings", ())
                         if f.get("id") == "source-fingerprint"), None)
@@ -1921,13 +1933,18 @@ def write_adaptation_ledger(ctx, report: Dict) -> Optional[Dict]:
         # a manifest shape the ledger cannot read, or a full disk: the run
         # goes on. Only names and types can reach the message.
         discard()
-        log("adaptation ledger not written: {0}: {1}".format(
-            type(exc).__name__, exc))
+        reason = "{0}: {1}".format(type(exc).__name__, exc)
+        log("adaptation ledger not written: " + reason)
+        report_append(ctx["state_dir"], "P2 adaptation ledger",
+                      "not written: " + reason)
         return None
-    line = o19ledger.summary(ledger)
-    log("{0} (details: {1})".format(
-        line, os.path.join(ctx["state_dir"], o19ledger.TEXT_FILE)))
-    report_append(ctx["state_dir"], "P2 adaptation ledger", line)
+    details = os.path.join(ctx["state_dir"], o19ledger.TEXT_FILE)
+    log("{0} (details: {1})".format(o19ledger.summary(ledger), details))
+    report_append(ctx["state_dir"], "P2 adaptation ledger",
+                  "\n".join(o19ledger.report_lines(ledger) + ["details: " + details]))
+    if diagnostics is not None and diagnostics.verbose:
+        diagnostics.record("adaptation_planned", phase="P2", operation="write the adaptation ledger",
+                           **o19ledger.trace_fields(ledger))
     return ledger
 
 

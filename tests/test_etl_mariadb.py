@@ -206,9 +206,13 @@ class TestCopyMariaDB(unittest.TestCase):
         source = o19etl.introspect_columns(self.plain, self.src)["sample"]
         self.run.src_info = {"sample": source}
         self.assertEqual(o19etl.unknown_columns(self.entry, source), [])
+        self.assertEqual(o19etl.adaptive_report_lines("sample", self.entry, source), [
+            "sample.code: filled from the dump's code (varchar(10) into CARLOS's "
+            "varchar(20)); CARLOS has it from update-2018-01-08.sql"])
         self.entry, notes = o19etl.effective_entry("sample", self.entry, source)
         self.assertEqual(self.entry["cols"], ["id", "name", "code"])
-        self.assertIn("update-2018-01-08.sql", " ".join(notes))
+        self.assertEqual(notes, [])
+        self.assertEqual(self.entry[o19debug.ADAPTIVE_ENTRY_KEY]["code"]["source_charset"], "utf8mb4")
 
         self.copy()
 
@@ -216,6 +220,38 @@ class TestCopyMariaDB(unittest.TestCase):
                                     "ORDER BY id".format(self.dst)),
                          [["1", "first", "A1"], ["2", "second", "none"]])
         self.assertTrue(self.state["done"])
+
+    def test_should_trace_a_failed_copy_with_its_adaptive_columns_and_no_values(self):
+        # CARLOS's newer unique index meets two equal codes from the dump:
+        # the refusal must name the adaptive column and its declarations so
+        # it can be read without the database, and must carry no value
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code VARCHAR(20), "
+                   "ADD UNIQUE KEY uq_code (code)".format(self.dst))
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code VARCHAR(10)".format(self.src))
+        self.seed("(1,'private-alpha','PRIVATE-77'),(2,'private-beta','PRIVATE-77')")
+        self.entry["adaptive"] = {"code": {"origin": "update-2018-01-08.sql",
+                                           "type": "varchar(20)"}}
+        self.columns = o19etl.introspect_columns(self.plain, self.dst)["sample"]
+        source = o19etl.introspect_columns(self.plain, self.src)["sample"]
+        self.run.src_info = {"sample": source}
+        self.entry, _notes = o19etl.effective_entry("sample", self.entry, source)
+        self.run.diagnostics = o19debug.Diagnostics(
+            self.ledger.name, o19import.append_private, verbose=False, mode="import",
+            resume=False, version="test", manifest="test", timeout=10)
+
+        self.assert_collision_refused()
+
+        text = Path(self.ledger.name, o19debug.FILENAME).read_text()
+        error = json.loads(text)
+        self.assertEqual((error["event"], error["operation"], error["mariadb_errno"]),
+                         ("failed", "insert copied rows", 1062))
+        self.assertEqual(error["source_column_by_target"]["code"], "code")
+        self.assertEqual(error["adaptive_columns"], {"code": {
+            "source_column": "code", "source_type": "varchar(10)",
+            "source_charset": "utf8mb4", "carlos_type": "varchar(20)",
+            "origin": "update-2018-01-08.sql"}})
+        for value in ("PRIVATE-77", "private-alpha", "private-beta"):
+            self.assertNotIn(value, text)
 
     def test_should_leave_an_adaptive_column_of_another_type_to_the_archive(self):
         self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code VARCHAR(20)".format(self.dst))
@@ -225,6 +261,20 @@ class TestCopyMariaDB(unittest.TestCase):
         self.assertEqual(o19etl.unknown_columns(self.entry, source), ["code"])
         entry, _notes = o19etl.effective_entry("sample", self.entry, source)
         self.assertEqual(entry["cols"], ["id", "name"])
+        self.assertNotIn(o19debug.ADAPTIVE_ENTRY_KEY, entry)
+
+    def test_should_leave_a_wider_adaptive_column_to_the_archive(self):
+        # a VARCHAR(40) could carry a value CARLOS's VARCHAR(20) cannot hold;
+        # copied, it would meet the width check's refusal, which no --accept
+        # clears, so it keeps the archive path it had before the rule
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code VARCHAR(20)".format(self.dst))
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code VARCHAR(40)".format(self.src))
+        self.entry["adaptive"] = {"code": {"origin": "", "type": "varchar(20)"}}
+        source = o19etl.introspect_columns(self.plain, self.src)["sample"]
+        self.assertEqual(o19etl.unknown_columns(self.entry, source), ["code"])
+        self.assertEqual(o19etl.adaptive_report_lines("sample", self.entry, source), [
+            "sample.code: not filled from the dump's code (a varchar(40) can hold "
+            "values CARLOS's varchar(20) cannot); archived as an unknown column instead"])
 
     def assert_zero_auto_increment_key_is_preserved(self, chunked):
         self.plain("ALTER TABLE `{0}`.sample MODIFY id INT NOT NULL AUTO_INCREMENT".format(self.dst))

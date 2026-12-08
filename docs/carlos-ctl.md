@@ -232,16 +232,37 @@ all read from names and declared types, never from a row:
   copied into CARLOS's column of the same name when the manifest marks
   that column adaptive (a plainly copied table; not a key, generated,
   login or foreign-key column; inherited from OSCAR's lineage rather
-  than added by a CARLOS migration) and the source's declared type holds
-  every value unchanged: the same type, an integer into one that holds
-  its range, or text into text and bytes into bytes, whose lengths the
-  width check measures first. Such a column needs no sign-off. Any other
-  column keeps the `unknown-as-archive` treatment; one CARLOS has under
-  the same name is listed by `columns-need-ruling` with the reason.
+  than added by a CARLOS migration) and the source's declaration holds
+  every value it can carry unchanged: the same type; an integer into one
+  that holds its range; text into text that holds as many characters (a
+  CHAR only from a CHAR, which drops trailing spaces) or, for the TEXT
+  types, as many bytes once in utf8mb4, a character set other than
+  utf8/utf8mb4 counted at four bytes for each byte it stores; bytes into
+  bytes that hold as many (a BINARY only from the same BINARY, which
+  pads). The rule reads the declarations alone, so a copied column can
+  never meet the width check's refusal, which no `--accept` clears; a
+  column that might keeps the `unknown-as-archive` treatment it had
+  before. Such a column needs no sign-off. One CARLOS has under the same
+  name that is not copied is listed by `columns-need-ruling` with the
+  reason.
 - **Adaptation ledger.** `adaptation-ledger.txt` and
   `adaptation-ledger.json`, written at P2 (dry run included), give one
   line for every staged table and every column of it that is not a
   routine copy, with the decision and why.
+
+All of it is logged where the rest of the import is. P2 prints the
+ledger's one-line summary and writes a `P2 adaptation ledger` block to
+`report.txt`: the source fingerprint, then the adapted columns and those
+awaiting a ruling, by name. P4 writes an `adaptive columns` block: each
+column the copy filled, with both declarations and the script CARLOS has
+it from, and each it archived instead, with why. In `import-debug.jsonl`
+every record of a database operation on a table with adaptive columns
+carries `adaptive_columns` (each one's source column, both declarations,
+character set and script; an ENUM or SET by its kind alone, since its
+members can be values), and a failed read of the ledger's column
+definitions is a `failed` record like any other P2 operation. With
+`--debug`, P2 adds an `adaptation_planned` record holding the ledger's
+decisions.
 
 The ETL contract is 8 from this release: an import whose copy started
 under an earlier contract finishes with the package that started it.

@@ -2099,18 +2099,29 @@ def shadow_statements(table: str, entry: dict, src_schema: str,
     return rebuild_statements(archive_schema, shadow, build)
 
 
-#: integer types by range, for adaptive_type_ok. MySQL's display width
-#: (`int(11)`) is not part of the range and is ignored.
+#: integer types by range, for adaptive_type_refusal. MySQL's display
+#: width (`int(11)`) is not part of the range and is ignored.
 ADAPTIVE_INT_RANK = {"tinyint": 1, "smallint": 2, "mediumint": 3,
                      "int": 4, "integer": 4, "bigint": 5}
-#: character types: any one fills any other, because the width check
-#: (width_problems, P2 and again before each table's copy) measures every
-#: copied value against the target column before a row is written
+#: character types, measured by what they declare (ADAPTIVE_LOB_BYTES for
+#: the four TEXT types, the declared length for CHAR and VARCHAR)
 ADAPTIVE_TEXT_TYPES = ("char", "varchar", "tinytext", "text", "mediumtext",
                        "longtext")
 #: byte-string types, the same way
 ADAPTIVE_BINARY_TYPES = ("binary", "varbinary", "tinyblob", "blob",
                          "mediumblob", "longblob")
+#: the byte capacity of the string types declared without a length
+ADAPTIVE_LOB_BYTES = {"tinytext": 255, "text": 65535,
+                      "mediumtext": 16777215, "longtext": 4294967295,
+                      "tinyblob": 255, "blob": 65535,
+                      "mediumblob": 16777215, "longblob": 4294967295}
+#: the most bytes one character takes in utf8mb4, CARLOS's character set
+ADAPTIVE_MAX_CHAR_BYTES = 4
+#: source character sets whose bytes ARE utf8mb4's, with the most bytes
+#: one of their characters takes. Any other (latin1, and an unreported
+#: one) is counted at ADAPTIVE_MAX_CHAR_BYTES for each byte it stores: a
+#: latin1 byte can become three in utf8mb4.
+ADAPTIVE_UTF8_CHARSETS = {"utf8mb4": 4, "utf8mb3": 3, "utf8": 3}
 
 
 def _type_parts(column_type):
@@ -2127,75 +2138,210 @@ def _type_parts(column_type):
     return head, "".join(rest.split()), unsigned
 
 
-def adaptive_type_ok(source_type, carlos_type):
-    """Whether a source column declared `source_type` can fill a CARLOS
-    column declared `carlos_type` with every value arriving unchanged.
+def _declared_length(rest):
+    """N of a `(N)` declaration, or None."""
+    if len(rest) > 2 and rest[0] == "(" and rest[-1] == ")" \
+            and rest[1:-1].isdigit():
+        return int(rest[1:-1])
+    return None
+
+
+def _a(type_text):
+    """A declared type with its article, as the refusal reasons say it."""
+    return ("an " if type_text[:1].lower() in "aeiou" else "a ") + type_text
+
+
+def _text_capacity(base, length, charset):
+    """(most characters, most bytes once in utf8mb4) a value of a text
+    declaration can carry; either is None when the declaration does not
+    say. A TEXT stores bytes, so it can hold as many characters as bytes."""
+    per_char = ADAPTIVE_UTF8_CHARSETS.get(str(charset or "").lower())
+    if base in ("char", "varchar"):
+        if length is None:
+            return None, None
+        return length, length * (per_char or ADAPTIVE_MAX_CHAR_BYTES)
+    size = ADAPTIVE_LOB_BYTES[base]
+    return size, size * (1 if per_char else ADAPTIVE_MAX_CHAR_BYTES)
+
+
+def adaptive_type_refusal(source_type, carlos_type, source_charset=None):
+    """Why a source column declared `source_type` (its text stored in
+    `source_charset`) cannot fill a CARLOS column declared `carlos_type`
+    with every value arriving unchanged; None when it can.
 
     The adaptive rule copies a column the manifest never mapped, so it is
-    stricter than the mapped copy: the same type; or an integer into an
-    integer that holds its whole range; or text into text, bytes into
-    bytes, whose lengths the width check measures value by value before
-    any row is written. Anything else -- a date into a string, a decimal
-    of another scale, an unknown type -- is not copied: the column keeps
-    the archive path and the operator report lists it for a ruling.
+    decided from the declarations alone, before a row is read, and it
+    takes only a column whose every possible value fits:
+
+    * the same declaration, for any type but text and bytes (below);
+    * an integer into an integer that holds its whole range;
+    * text into text that holds as many characters -- CHAR only from
+      CHAR, since it drops the trailing spaces the others keep -- or,
+      for the TEXT types, as many bytes once in utf8mb4, a character set
+      other than utf8/utf8mb4 counted at four bytes for each it stores;
+    * bytes into bytes that hold as many (BINARY only from the same
+      BINARY: it pads a shorter value).
+
+    So no copied column can meet the width check's refusal, which no
+    --accept clears: a column that might is not copied but archived as it
+    was before this rule, and what this returns is what the preflight,
+    the adaptation ledger and the report say about it. Names and types
+    only: it never sees a value.
 
     A deliberate copy lives in o19_preflight.py, which may not import
     this module; tests/test_sql_escape_contract.py holds the two to the
     same answers."""
     s_base, s_rest, s_unsigned = _type_parts(source_type)
     t_base, t_rest, t_unsigned = _type_parts(carlos_type)
-    if not s_base or not t_base:
-        return False
+    if not s_base:
+        return "the dump does not report its type"
+    if not t_base:
+        return "the manifest records no type for CARLOS's column"
+    source = " ".join(str(source_type).split())
+    carlos = " ".join(str(carlos_type).split())
+    wider = "{0} can hold values CARLOS's {1} cannot".format(_a(source), carlos)
     if s_base in ADAPTIVE_INT_RANK and t_base in ADAPTIVE_INT_RANK:
         s_rank, t_rank = ADAPTIVE_INT_RANK[s_base], ADAPTIVE_INT_RANK[t_base]
         if s_unsigned and not t_unsigned:
             # an unsigned value needs the next type up to stay positive
-            return t_rank > s_rank
-        if t_unsigned and not s_unsigned:
-            return False
-        return t_rank >= s_rank
+            fits = t_rank > s_rank
+        else:
+            # a negative value has nowhere to go in an unsigned column
+            fits = t_rank >= s_rank and not (t_unsigned and not s_unsigned)
+        return None if fits else wider
+    s_len, t_len = _declared_length(s_rest), _declared_length(t_rest)
     if s_base in ADAPTIVE_TEXT_TYPES and t_base in ADAPTIVE_TEXT_TYPES:
-        return True
+        if t_base == "char" and s_base != "char":
+            return ("CARLOS's {0} drops the trailing spaces {1} keeps"
+                    .format(carlos, _a(source)))
+        chars, octets = _text_capacity(s_base, s_len, source_charset)
+        if t_base in ("char", "varchar"):
+            fits = None not in (chars, t_len) and chars <= t_len
+        else:
+            fits = octets is not None and octets <= ADAPTIVE_LOB_BYTES[t_base]
+            if not fits and s_base not in ("char", "varchar"):
+                # what decided it is the character set, so say which
+                return ("{0} in {1} can hold values CARLOS's {2} cannot "
+                        "once in utf8mb4".format(
+                            _a(source), source_charset or "an unreported "
+                            "character set", carlos))
+        return None if fits else wider
     if s_base in ADAPTIVE_BINARY_TYPES and t_base in ADAPTIVE_BINARY_TYPES:
-        return True
-    return (s_base, s_rest, s_unsigned) == (t_base, t_rest, t_unsigned)
+        if t_base == "binary":
+            if (s_base, s_len) == ("binary", t_len):
+                return None
+            if s_base == "binary" and None not in (s_len, t_len) \
+                    and s_len > t_len:
+                return wider
+            return ("CARLOS's {0} would pad {1} value to its own length"
+                    .format(carlos, _a(source)))
+        size = (s_len if s_base in ("binary", "varbinary")
+                else ADAPTIVE_LOB_BYTES[s_base])
+        limit = t_len if t_base == "varbinary" else ADAPTIVE_LOB_BYTES[t_base]
+        fits = None not in (size, limit) and size <= limit
+        return None if fits else wider
+    if (s_base, s_rest, s_unsigned) == (t_base, t_rest, t_unsigned):
+        return None
+    return "{0} value would be converted to fit CARLOS's {1}".format(
+        _a(source), carlos)
 
 
-def adaptive_columns(entry: dict, src_cols: Dict[str, dict]
-                     ) -> List[Tuple[str, str]]:
-    """(source spelling, CARLOS column) for every `adaptive` column of a
-    copy table that this dump carries with a type that fills CARLOS's
-    unchanged (adaptive_type_ok), matched case-insensitively.
+def adaptive_type_ok(source_type, carlos_type, source_charset=None):
+    """Whether a source column can fill a CARLOS column with every value
+    arriving unchanged: adaptive_type_refusal has no reason against it."""
+    return adaptive_type_refusal(source_type, carlos_type,
+                                 source_charset) is None
+
+
+def adaptive_decisions(entry: dict, src_cols: Dict[str, dict]
+                       ) -> List[dict]:
+    """The adaptive rule's decision on every `adaptive` column of one
+    manifest entry that this dump carries, matched case-insensitively,
+    in CARLOS's spelling:
+
+      column          CARLOS's column, as the manifest names it
+      source_column   the dump's spelling of it
+      source_type     its declared type (COLUMN_TYPE) in the dump
+      source_charset  its character set, for text (None otherwise)
+      carlos_type     CARLOS's declared type, from the manifest
+      origin          the dated OSCAR script CARLOS has it from, or ''
+      refusal         None when the copy fills CARLOS's column from it;
+                      else why it does not (adaptive_type_refusal), and
+                      it stays an unknown column, archived as before
 
     The manifest generator rules which CARLOS columns may be filled this
     way (generate_manifests.py, "adaptive column mapping"); this decides
-    only whether THIS dump has the column, and in a usable type. A column
-    left out here stays an unknown column and is archived as before.
+    only whether THIS dump has the column, in a type whose every value
+    fits. A column the map already reads -- copied, renamed from or
+    dropped -- is never also an adaptive one, whatever the manifest says,
+    and a table that is not a plain copy takes none. Names and declared
+    types only: nothing here reads a row.
 
     A deliberate copy lives in o19_preflight.py, held to the same answers
     by tests/test_sql_escape_contract.py: the preflight decides from it
     what the operator signs off on, this copy what is written."""
-    if entry.get("class", "copy") != "copy":
+    rules = entry.get("adaptive") or {}
+    if not rules:
         return []
-    # a column the map already reads -- copied, renamed from or dropped --
-    # is never ALSO an adaptive one, whatever the manifest says
     mapped = {c.lower() for c in entry.get("cols", [])}
     mapped.update(entry.get("renames", {}).get(c, c).lower()
                   for c in entry.get("cols", []))
     mapped.update(c.lower() for c in entry.get("dropped", {}))
+    plain_copy = entry.get("class", "copy") == "copy"
     lower = {c.lower(): c for c in src_cols}
     out = []
-    for col, rule in sorted(entry.get("adaptive", {}).items()):
+    for col, rule in sorted(rules.items()):
         real = lower.get(col.lower())
         if real is None or col.lower() in mapped:
             continue
-        info = src_cols[real]
-        source_type = (info.get("column_type") or ""
-                       if isinstance(info, dict) else info or "")
-        carlos_type = rule.get("type", "") if isinstance(rule, dict) else ""
-        if adaptive_type_ok(source_type, carlos_type):
-            out.append((real, col))
+        info = src_cols[real] if isinstance(src_cols, dict) else None
+        if isinstance(info, dict):
+            source_type = info.get("column_type") or ""
+            charset = info.get("charset") or None
+        else:
+            source_type, charset = info or "", None
+        rule = rule if isinstance(rule, dict) else {}
+        carlos_type = rule.get("type") or ""
+        out.append({
+            "column": col, "source_column": real,
+            "source_type": source_type, "source_charset": charset,
+            "carlos_type": carlos_type, "origin": rule.get("origin") or "",
+            "refusal": (adaptive_type_refusal(source_type, carlos_type,
+                                              charset)
+                        if plain_copy else "the table is not plainly copied")})
     return out
+
+
+def adaptive_columns(entry: dict, src_cols: Dict[str, dict]
+                     ) -> List[Tuple[str, str]]:
+    """(source spelling, CARLOS column) for every `adaptive` column the
+    copy fills from this dump (adaptive_decisions, without a refusal). A
+    column left out stays an unknown column and is archived as before."""
+    return [(d["source_column"], d["column"])
+            for d in adaptive_decisions(entry, src_cols)
+            if d["refusal"] is None]
+
+
+def adaptive_report_lines(table: str, entry: dict,
+                          src_cols: Dict[str, dict]) -> List[str]:
+    """The run report's account of one table's adaptive columns: each the
+    copy fills, with both types and the script CARLOS has it from, and
+    each it leaves to the archive path, with why. Names and types only."""
+    lines = []
+    for d in adaptive_decisions(entry, src_cols):
+        if d["refusal"] is None:
+            lines.append("{0}.{1}: filled from the dump's {2} ({3} into "
+                         "CARLOS's {4}){5}".format(
+                             table, d["column"], d["source_column"],
+                             d["source_type"], d["carlos_type"],
+                             "; CARLOS has it from {0}".format(d["origin"])
+                             if d["origin"] else ""))
+        else:
+            lines.append("{0}.{1}: not filled from the dump's {2} ({3}); "
+                         "archived as an unknown column instead".format(
+                             table, d["column"], d["source_column"],
+                             d["refusal"]))
+    return lines
 
 
 def unknown_columns(entry: dict, src_cols: Dict[str, dict]) -> List[str]:
@@ -2987,7 +3133,7 @@ def _table_diagnostic(src, table, dst, target_table, entry, src_cols, dst_cols, 
 def _width_diagnostic(context, column, src_cols, dest):
     source = context["source_column_by_target"][column]
     fields = dict(context, source_column_by_target={column: source})
-    for key in ("expression_source_columns", "archive_reads_by_target"):
+    for key in ("expression_source_columns", "archive_reads_by_target", "adaptive_columns"):
         all_columns = fields.pop(key, {})
         if column in all_columns:
             fields[key] = {column: all_columns[column]}
@@ -3048,7 +3194,13 @@ def width_problems(query, table, entry, schema, dst_cols, src_cols, repaired=Non
             longest = max(longest, maximum)
         if total:
             limit, unit = target_width(dst_cols[column])
-            problems.append(f"{label}: {total} value(s) exceed the target limit of {limit} {unit} "
+            adaptive = (entry.get(o19debug.ADAPTIVE_ENTRY_KEY) or {}).get(column)
+            # adaptive_type_refusal admits only a declaration whose every
+            # value fits, so this is a server whose metadata misdescribes
+            # the column; say which rule put the column in the copy
+            origin = (f" (not in the OSCAR 19 map: filled from the dump's {adaptive['source_column']}, "
+                      f"declared {adaptive['source_type']}, by the adaptive rule)") if adaptive else ""
+            problems.append(f"{label}{origin}: {total} value(s) exceed the target limit of {limit} {unit} "
                             f"(longest {longest} {unit}) — refusing to truncate{first}")
         elif (verified is not None and column not in (repaired or ())
               and column not in entry.get("value_exprs", {}) and column not in entry.get("fk_remap", {})):
@@ -3384,23 +3536,27 @@ def effective_entry(table: str, entry: dict,
                 del remap[col]
     # a column the OSCAR 19 map does not know, carried by a clinic on
     # another line, that CARLOS has under the same name: copied into it
-    # (adaptive_columns) rather than archived beside it. Named in the
+    # (adaptive_decisions) rather than archived beside it. Named in the
     # CARLOS spelling, which is also how the copy reads it from the dump:
-    # MySQL resolves a column name case-insensitively.
-    adapted = [col for _real, col in adaptive_columns(entry, src_cols)
-               if col.lower() not in {c.lower() for c in kept}]
-    for col in adapted:
-        rule = entry.get("adaptive", {}).get(col)
-        origin = rule.get("origin") if isinstance(rule, dict) else ""
-        notes.append("{0}.{1}: filled from the dump's own column of that "
-                     "name, which the OSCAR 19 map does not carry{2}"
-                     .format(table, col,
-                             " (CARLOS has it from {0})".format(origin)
-                             if origin else ""))
+    # MySQL resolves a column name case-insensitively. Reported apart
+    # from these notes (adaptive_report_lines), which are about what the
+    # dump lacks rather than what it brings.
+    taken = {c.lower() for c in kept}
+    adapted = [d for d in adaptive_decisions(entry, src_cols)
+               if d["refusal"] is None and d["column"].lower() not in taken]
     if not skipped and not adapted and remap == entry.get("fk_remap", {}):
         return entry, notes
     adjusted = dict(entry)
-    adjusted["cols"] = kept + adapted
+    adjusted["cols"] = kept + [d["column"] for d in adapted]
+    if adapted:
+        # which of the copy's columns only the adaptive rule put there:
+        # every database operation on the table names them in the import
+        # trace (o19debug.table_fields), and a width refusal says so
+        adjusted[o19debug.ADAPTIVE_ENTRY_KEY] = dict(
+            (d["column"], dict((k, d[k]) for k in (
+                "source_column", "source_type", "source_charset",
+                "carlos_type", "origin")))
+            for d in adapted)
     if remap:
         adjusted["fk_remap"] = remap
     else:
@@ -4826,6 +4982,7 @@ def run_etl(ctx, make_password_hash: Callable[[], Tuple[str, str, str]]):
         PROTECT_CHARSET_RESIDUALS, not (progress["tables"] or progress.get("admin_provider_no")))
 
     patch_notes: List[str] = []
+    adaptive_lines: List[str] = []
     effective: Dict[str, dict] = {}
     for table, entry in o19map_schema.TABLES.items():
         if entry["class"] in ("copy", "merge") and table in src_info:
@@ -4833,9 +4990,19 @@ def run_etl(ctx, make_password_hash: Callable[[], Tuple[str, str, str]]):
                                               src_info[table], src_tables, protect_residuals)
             effective[table] = adjusted
             patch_notes.extend(notes)
+            adaptive_lines.extend(adaptive_report_lines(table, entry, src_info[table]))
     if patch_notes:
         report("patch-level variance ({0} note(s)):\n  ".format(
             len(patch_notes)) + "\n  ".join(patch_notes))
+    if adaptive_lines:
+        # the columns of another OSCAR line that CARLOS has by name: what
+        # the copy fills from them and what it archives instead, and why
+        # (P2 wrote the same decisions to adaptation-ledger.txt)
+        filled = sum(len(e.get(o19debug.ADAPTIVE_ENTRY_KEY) or {})
+                     for e in effective.values())
+        report("adaptive columns: {0} filled from the dump, {1} archived "
+               "instead:\n  ".format(filled, len(adaptive_lines) - filled)
+               + "\n  ".join(adaptive_lines))
 
     # the charset scan first (reads only): the never-truncate pre-check
     # below must measure the text as it will be stored, i.e. repaired
