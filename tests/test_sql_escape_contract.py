@@ -7,6 +7,7 @@ Run (from the repository root):
 """
 
 import ast
+import itertools
 import unittest
 from pathlib import Path
 
@@ -396,6 +397,268 @@ class TestTheUnknownColumnRuleIsOneRule(unittest.TestCase):
                 table)
             seen += 1
         self.assertGreater(seen, 50, "the manifest scan found no entries")
+
+
+class TestTheAdaptiveRuleIsTheSameRule(unittest.TestCase):
+
+    """The adaptive-column rule exists twice, like the unknown-column one.
+
+    `o19_preflight.adaptive_columns` decides which source columns the
+    operator is told will fill CARLOS's same-named columns, and so which
+    ones are left out of B2-unknown-columns and its sign-off;
+    `o19etl.adaptive_columns` decides which ones the copy writes there.
+    A column one side copies and the other archives is either preserved
+    twice or promised and never written. Behaviour, not source: the
+    standalone side takes {name: COLUMN_TYPE}, the ETL {name: info}."""
+
+    #: (source COLUMN_TYPE, CARLOS type) pairs covering every branch of
+    #: adaptive_type_refusal, both ways round; each is also offered in
+    #: every one of CHARSETS
+    TYPES = [
+        ("varchar(255)", "varchar(255)"), ("varchar(40)", "varchar(255)"),
+        ("varchar(255)", "varchar(40)"), ("text", "varchar(255)"),
+        ("char(1)", "longtext"), ("int(11)", "int(11)"), ("int", "int(11)"),
+        ("tinyint(1)", "int(11)"), ("int(11)", "tinyint(1)"),
+        ("int(10) unsigned", "int(11)"), ("int(10) unsigned", "bigint(20)"),
+        ("int(11)", "int(10) unsigned"), ("smallint(5) unsigned",
+                                          "int(11)"),
+        ("bigint(20) unsigned", "bigint(20)"), ("integer", "int(11)"),
+        ("datetime", "datetime"), ("datetime(6)", "datetime"),
+        ("timestamp", "datetime"), ("date", "datetime"),
+        ("decimal(10,2)", "decimal(10,2)"), ("decimal(10,2)",
+                                             "decimal(12,2)"),
+        ("double", "float"), ("blob", "mediumblob"), ("varbinary(20)",
+                                                      "blob"),
+        ("blob", "text"), ("text", "blob"), ("enum('a','b')",
+                                             "enum('a','b')"),
+        ("enum('a','b')", "enum('a','b','c')"), ("enum('A')", "enum('a')"),
+        ("bit(1)", "tinyint(1)"), ("tinyint(1)", "bit(1)"),
+        ("int(11) zerofill", "int(11)"), ("", "int(11)"), ("int(11)", ""),
+        (None, "int(11)"), ("varchar(10)", None),
+        # the declared-capacity branches: TEXT in bytes, CHAR and BINARY
+        # only from their own kind, and a length that does not parse
+        ("text", "text"), ("tinytext", "varchar(255)"),
+        ("tinytext", "varchar(254)"), ("varchar(63)", "tinytext"),
+        ("varchar(64)", "tinytext"), ("varchar(21845)", "text"),
+        ("mediumtext", "longtext"), ("longtext", "longtext"),
+        ("char(1)", "char(2)"), ("char(2)", "char(1)"),
+        ("varchar(1)", "char(1)"), ("tinytext", "char(255)"),
+        ("binary(16)", "binary(16)"), ("binary(8)", "binary(16)"),
+        ("binary(16)", "binary(8)"), ("varbinary(16)", "binary(16)"),
+        ("binary(16)", "varbinary(16)"), ("blob", "varbinary(65535)"),
+        ("blob", "tinyblob"), ("varchar", "varchar(10)"),
+        ("varchar(10)", "varchar"), ("enum('a')", "enum('b')"),
+        # ENUM and SET members are values, read however the list is
+        # written; ZEROFILL is unsigned; a length alone is no type
+        ("enum('Not Set','Yes')", "enum('NotSet','Yes')"),
+        ("enum('Not Set','Yes')", "enum('Not  Set','Yes')"),
+        ("enum('a', 'b')", "enum('a','b')"), ("ENUM('a','b')",
+                                              "enum('a','b')"),
+        ('enum("a","b")', "enum('a','b')"), ("enum('it''s')",
+                                             "enum('it\\'s')"),
+        ("enum('a\\\\b')", "enum('a\\\\b')"), ("enum('a,b','c')",
+                                               "enum('a','b,c')"),
+        ("enum('a','b')", "enum('b','a')"), ("enum('a'", "enum('a'"),
+        ("enum('a')x", "enum('a')"), ("enum(a,b)", "enum('a','b')"),
+        ("set('a b')", "set('ab')"), ("set('a','b')", "SET('a', 'b')"),
+        ("set('a','b')", "enum('a','b')"), ("enum", "enum"),
+        ("int(11) zerofill", "int(11) unsigned zerofill"),
+        ("int(11) unsigned zerofill", "int(11)"),
+        ("int(11)", "int(11) zerofill"), ("int(10) zerofill",
+                                          "bigint(20)"),
+        ("(10)", "int(11)"), ("int(11)", "(10)"),
+    ]
+
+    #: source character sets: none reported, a single-byte one, the two
+    #: whose bytes utf8mb4 keeps, and a spelling in capitals
+    CHARSETS = [None, "", "latin1", "utf8", "utf8mb3", "utf8mb4",
+                "UTF8MB4"]
+
+    ENTRIES = [
+        {},
+        {"cols": ["a"]},
+        {"cols": ["a"], "adaptive": {"extra": {"origin": "", "type":
+                                               "varchar(40)",
+                                               "nullable": True}}},
+        {"cols": ["a"], "adaptive": {"Extra": {"origin": "update-x.sql",
+                                               "type": "int(11)",
+                                               "nullable": True}}},
+        # a merge table never takes an adaptive column, whatever it says
+        {"class": "merge", "cols": ["a"],
+         "adaptive": {"extra": {"origin": "", "type": "varchar(40)",
+                                "nullable": True}}},
+        {"class": "copy", "cols": ["a"],
+         "adaptive": {"extra": {"origin": "", "type": "varchar(40)",
+                                "nullable": True},
+                      "other": {"origin": "", "type": "datetime",
+                                "nullable": True}}},
+        # CARLOS's column NOT NULL, or read as a primitive, or a ruling
+        # that does not say: a NULL or a zero date would not arrive as it
+        # was
+        {"cols": ["a"], "adaptive": {
+            "extra": {"origin": "", "type": "int(11)", "nullable": False},
+            "other": {"origin": "", "type": "datetime", "nullable": False}}},
+        {"cols": ["a"], "adaptive": {
+            "extra": {"origin": "", "type": "int(11)", "nullable": True,
+                      "primitive": True},
+            "other": {"origin": "", "type": "date", "nullable": "YES"}}},
+        {"cols": ["a"], "adaptive": {"extra": {"origin": "",
+                                               "type": "varchar(255)"}}},
+        # malformed rules: no type, or a bare origin string
+        {"cols": ["a"], "adaptive": {"extra": {"origin": "",
+                                               "nullable": True}}},
+        {"cols": ["a"], "adaptive": {"extra": "update-x.sql"}},
+        # an adaptive name that is also mapped: mapping wins either way
+        {"cols": ["extra"], "adaptive": {"extra": {"origin": "",
+                                                   "type": "text",
+                                                   "nullable": True}}},
+    ]
+
+    #: the dump's declaration of a column's nullability: nullable, NOT
+    #: NULL, and not reported (an inventory without IS_NULLABLE)
+    NULLABLE = [True, False, None]
+
+    #: the manifest's ruling on CARLOS's column, as adaptive_value_refusal
+    #: reads it, malformed ones included
+    RULINGS = [
+        None, "update-x.sql", {}, {"nullable": True}, {"nullable": False},
+        {"nullable": None}, {"nullable": "NO"}, {"nullable": 0},
+        {"nullable": True, "primitive": True},
+        {"nullable": False, "primitive": True},
+        {"nullable": True, "primitive": "yes"},
+    ]
+
+    #: staged columns: {name: COLUMN_TYPE}, with case twins of the rules
+    SOURCES = [
+        {},
+        {"a": "int(11)", "extra": "varchar(255)"},
+        {"a": "int(11)", "extra": "varchar(40)"},
+        {"a": "int(11)", "EXTRA": "int(11)", "other": "datetime"},
+        {"a": "int(11)", "extra": "datetime", "other": "timestamp"},
+        {"a": "int(11)", "extra": "", "vendor": "text"},
+        {"a": "int(11)", "extra": "text", "vendor": "text"},
+    ]
+
+    def test_both_sides_type_the_same_pairs_alike(self):
+        for source_type, carlos_type in self.TYPES:
+            for charset in self.CHARSETS:
+                label = "{0!r} in {1!r} into {2!r}".format(
+                    source_type, charset, carlos_type)
+                self.assertEqual(
+                    o19_preflight.adaptive_type_refusal(
+                        source_type, carlos_type, charset),
+                    o19etl.adaptive_type_refusal(
+                        source_type, carlos_type, charset), label)
+                self.assertEqual(
+                    o19_preflight.adaptive_type_ok(source_type, carlos_type,
+                                                   charset),
+                    o19etl.adaptive_type_ok(source_type, carlos_type,
+                                            charset), label)
+
+    def test_both_sides_rule_the_same_values_alike(self):
+        for source_type, carlos_type in self.TYPES:
+            for nullable in self.NULLABLE:
+                for rule in self.RULINGS:
+                    label = "{0!r} ({1!r}) into {2!r} ruled {3!r}".format(
+                        source_type, nullable, carlos_type, rule)
+                    self.assertEqual(
+                        o19_preflight.adaptive_value_refusal(
+                            source_type, carlos_type, nullable, rule),
+                        o19etl.adaptive_value_refusal(
+                            source_type, carlos_type, nullable, rule),
+                        label)
+
+    def test_both_sides_show_a_declaration_alike(self):
+        shown = [t for pair in self.TYPES for t in pair] + [
+            "varchar(10)\x00", "enum('a\nb')", "set('\x1b[31m')",
+            "int(11)\u2028", "text\U0001f600", "enum('caf\xe9')", 7]
+        for text in shown:
+            self.assertEqual(o19_preflight._shown_type(text),
+                             o19etl._shown_type(text), repr(text))
+            self.assertEqual(o19_preflight.printable(text),
+                             o19etl.printable(text), repr(text))
+
+    def test_both_sides_copy_and_call_unknown_the_same_columns(self):
+        for entry in self.ENTRIES:
+            for source in self.SOURCES:
+                for charset, nullable in itertools.product(self.CHARSETS,
+                                                           self.NULLABLE):
+                    # the preflight's inventory shape, and the ETL's
+                    inventory = dict(
+                        (c, {"column_type": t, "charset": charset or None,
+                             "nullable": nullable})
+                        for c, t in source.items())
+                    etl_cols = dict(
+                        (c, {"column_type": t, "charset": charset or None,
+                             "nullable": nullable})
+                        for c, t in source.items())
+                    label = "{0!r} over {1!r} in {2!r} ({3!r})".format(
+                        entry, source, charset, nullable)
+                    self.assertEqual(
+                        o19_preflight.adaptive_decisions(entry, inventory),
+                        o19etl.adaptive_decisions(entry, etl_cols), label)
+                    self.assertEqual(
+                        o19_preflight.adaptive_columns(entry, inventory),
+                        o19etl.adaptive_columns(entry, etl_cols), label)
+                    self.assertEqual(
+                        o19_preflight.unknown_columns(entry, inventory),
+                        o19etl.unknown_columns(entry, etl_cols), label)
+                # the bare {name: COLUMN_TYPE} form reads as no charset
+                etl_cols = dict((c, {"column_type": t})
+                                for c, t in source.items())
+                label = "{0!r} over {1!r}".format(entry, source)
+                self.assertEqual(
+                    o19_preflight.adaptive_columns(entry, source),
+                    o19etl.adaptive_columns(entry, etl_cols), label)
+                self.assertEqual(
+                    o19_preflight.unknown_columns(entry, source),
+                    o19etl.unknown_columns(entry, etl_cols), label)
+
+    def test_names_alone_copy_nothing_on_either_side(self):
+        """Without the types neither side can know a column fits, so
+        neither copies one: the column stays unknown, archived."""
+        entry = {"cols": ["a"], "adaptive": {"extra": {
+            "origin": "", "type": "varchar(255)", "nullable": True}}}
+        names = ["a", "extra"]
+        self.assertEqual(o19_preflight.adaptive_columns(entry, names), [])
+        self.assertEqual(o19etl.adaptive_columns(
+            entry, dict((c, {}) for c in names)), [])
+        self.assertEqual(o19_preflight.unknown_columns(entry, names),
+                         ["extra"])
+
+    def test_the_rule_is_exercised_over_the_shipped_manifest(self):
+        """Every adaptive column the manifest ships, offered in its own
+        CARLOS type (copied) and as a date where it is not one (not)."""
+        seen = 0
+        for table, entry in sorted(o19map_schema.TABLES.items()):
+            rules = entry.get("adaptive") or {}
+            if not rules:
+                continue
+            for col, rule in rules.items():
+                for offered in (rule["type"], "date", "geometry"):
+                    source = {col: offered, "vendor_extra_col": "text"}
+                    etl_cols = dict((c, {"column_type": t})
+                                    for c, t in source.items())
+                    self.assertEqual(
+                        o19_preflight.adaptive_columns(entry, source),
+                        o19etl.adaptive_columns(entry, etl_cols),
+                        "{0}.{1} as {2}".format(table, col, offered))
+                    self.assertEqual(
+                        o19_preflight.unknown_columns(entry, source),
+                        o19etl.unknown_columns(entry, etl_cols),
+                        "{0}.{1} as {2}".format(table, col, offered))
+                    for nullable in self.NULLABLE:
+                        typed = dict(
+                            (c, {"column_type": t, "charset": "utf8mb4",
+                                 "nullable": nullable})
+                            for c, t in source.items())
+                        self.assertEqual(
+                            o19_preflight.adaptive_decisions(entry, typed),
+                            o19etl.adaptive_decisions(entry, typed),
+                            "{0}.{1} as {2} ({3!r})".format(
+                                table, col, offered, nullable))
+                seen += 1
+        self.assertGreater(seen, 20, "the manifest ships no adaptive rules")
 
 
 class TestTheStandaloneDigestIsTheSameDigest(unittest.TestCase):

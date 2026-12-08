@@ -215,6 +215,78 @@ import cannot verify a complete repair. Dry runs show the affected columns
 and the validation report gives the retained counts.
 `--accept charset-repair` authorizes the verified per-value repairs.
 
+## OSCAR databases from other lines
+
+The import maps one OSCAR 19 commit. A clinic on an older OSCAR, or one
+that took scripts of a later line (upstream `stable`, Open-O), reaches it
+with tables and columns that commit lacks. Three things help with that,
+all read from names and declared types, never from a row:
+
+- **Source fingerprint.** The preflight's `source-fingerprint` finding
+  (informational, both modes) names the last of OSCAR's dated schema
+  scripts (`update-YYYY-MM-DD.sql`) the source has, the exceptions on
+  either side of it, and any scripts only later lines carry. The scripts
+  and the tables or columns each one left are generated into
+  `o19_preflight.py` by carlos's `generate_manifests.py`.
+- **Adaptive columns.** A source column the map does not carry is copied
+  into CARLOS's column of the same name when the manifest marks that
+  column adaptive (a plainly copied table; not a key, generated, login
+  or foreign-key column; inherited from OSCAR's lineage rather than
+  added by a CARLOS migration) and the source's declaration holds every
+  value it can carry unchanged: the same type (for an ENUM or SET, the
+  same members in the same order, each spelled exactly, since case and
+  inner spaces are part of a value); an integer into one that holds its
+  range (ZEROFILL counts as unsigned); text into text that holds as many
+  characters (a CHAR only from a CHAR, which drops trailing spaces) or,
+  for the TEXT types, as many bytes once in utf8mb4, a character set
+  other than utf8/utf8mb4 counted at four bytes for each byte it stores;
+  bytes into bytes that hold as many (a BINARY only from the same
+  BINARY, which pads). The copy must also change no value the source
+  can hold: a nullable source is not copied into a column CARLOS
+  declares NOT NULL or reads as a Java primitive (the copy would store
+  the type's zero for its NULL), and a DATE, DATETIME or TIMESTAMP is
+  not copied into a nullable CARLOS column (the copy would store a zero
+  date as NULL). The manifest records CARLOS's side of both. The rule
+  reads the declarations alone, so a copied column can never meet the
+  width check's refusal, which no `--accept` clears; a column that might
+  keeps the `unknown-as-archive` treatment it had before, every value as
+  the clinic had it. Such a column needs no sign-off. One CARLOS has
+  under the same name that is not copied is listed by
+  `columns-need-ruling` with the reason.
+- **Adaptation ledger.** `adaptation-ledger.txt` and
+  `adaptation-ledger.json`, written at P2 (dry run included), give one
+  line for every staged table and, for each table the import copies or
+  merges, for every column of it that is not a routine copy, with the
+  decision and why. A table kept whole (reference, archive, drop or
+  unknown) is its one line: every column goes where it goes. The ledger
+  also names the manifest's tables the dump lacks, apart from those P4
+  empties of the rows the CARLOS host wrote there itself.
+
+All of it is logged where the rest of the import is. P2 prints the
+ledger's one-line summary and writes a `P2 adaptation ledger` block to
+`report.txt`: the source fingerprint, then the adapted columns and those
+awaiting a ruling, by name. P4 writes an `adaptive columns planned`
+block before its prechecks and copies: each column the copy is to fill,
+with both declarations and the script CARLOS has it from, and each it is
+to archive instead, with why. The rule decides from the manifest, so a
+rehearsal plans what a packaged import plans; when the target CARLOS
+declares a column the copy fills otherwise than the manifest (a
+development build can), a separate `adaptive columns this target
+declares otherwise than the manifest` block names it with both
+declarations, since the copy writes it as the target declares it. A
+name or ENUM member from the dump is
+shown with its control characters escaped. In `import-debug.jsonl`
+every record of a database operation on a table with adaptive columns
+carries `adaptive_columns` (each one's source column, both declarations,
+character set and script; an ENUM or SET by its kind alone, since its
+members can be values), and a failed read of the ledger's column
+definitions is a `failed` record like any other P2 operation. With
+`--debug`, P2 adds an `adaptation_planned` record holding the ledger's
+decisions.
+
+The ETL contract is 8 from 1.4.0: an import whose copy started
+under an earlier contract finishes with the package that started it.
+
 ## OSCAR 19 beta8 import compatibility
 
 The beta8 pair (`carlos-ctl` 1.3.3, schema manifest format 3 and ETL contract

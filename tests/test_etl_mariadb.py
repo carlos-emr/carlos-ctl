@@ -192,6 +192,234 @@ class TestCopyMariaDB(unittest.TestCase):
         self.assertEqual(self.target_count(), 0)
         self.assertTrue(self.state["done"])
 
+    def test_should_fill_an_adaptive_column_from_the_dump_it_was_ruled_for(self):
+        # A clinic on another OSCAR line carries `code`, which the map does
+        # not read and CARLOS has under the same name. The copy fills
+        # CARLOS's column from it, a narrower source width included, and the
+        # column is no longer one to archive.
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code VARCHAR(20)".format(self.dst))
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code VARCHAR(10)".format(self.src))
+        self.seed("(1,'first','A1'),(2,'second',NULL)")
+        self.entry["adaptive"] = {"code": {"origin": "update-2018-01-08.sql",
+                                           "type": "varchar(20)", "nullable": True}}
+        self.columns = o19etl.introspect_columns(self.plain, self.dst)["sample"]
+        source = o19etl.introspect_columns(self.plain, self.src)["sample"]
+        self.run.src_info = {"sample": source}
+        self.assertEqual(o19etl.unknown_columns(self.entry, source), [])
+        self.assertEqual(o19etl.adaptive_report_lines("sample", self.entry, source), [
+            "sample.code: to be filled from the dump's code (varchar(10) into CARLOS's "
+            "varchar(20)); CARLOS has it from update-2018-01-08.sql"])
+        self.entry, notes = o19etl.effective_entry("sample", self.entry, source)
+        self.assertEqual(self.entry["cols"], ["id", "name", "code"])
+        self.assertEqual(notes, [])
+        self.assertEqual(self.entry[o19debug.ADAPTIVE_ENTRY_KEY]["code"]["source_charset"], "utf8mb4")
+
+        self.copy()
+
+        # the dump's NULL arrives as NULL, not as a stand-in value
+        self.assertEqual(self.plain("SELECT id, name, IFNULL(code, ''), code IS NULL FROM "
+                                    "`{0}`.sample ORDER BY id".format(self.dst)),
+                         [["1", "first", "A1", "0"], ["2", "second", "", "1"]])
+        self.assertTrue(self.state["done"])
+
+    def test_should_trace_a_failed_copy_with_its_adaptive_columns_and_no_values(self):
+        # CARLOS's newer unique index meets two equal codes from the dump:
+        # the refusal must name the adaptive column and its declarations so
+        # it can be read without the database, and must carry no value
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code VARCHAR(20), "
+                   "ADD UNIQUE KEY uq_code (code)".format(self.dst))
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code VARCHAR(10)".format(self.src))
+        self.seed("(1,'private-alpha','PRIVATE-77'),(2,'private-beta','PRIVATE-77')")
+        self.entry["adaptive"] = {"code": {"origin": "update-2018-01-08.sql",
+                                           "type": "varchar(20)", "nullable": True}}
+        self.columns = o19etl.introspect_columns(self.plain, self.dst)["sample"]
+        source = o19etl.introspect_columns(self.plain, self.src)["sample"]
+        self.run.src_info = {"sample": source}
+        self.entry, _notes = o19etl.effective_entry("sample", self.entry, source)
+        self.run.diagnostics = o19debug.Diagnostics(
+            self.ledger.name, o19import.append_private, verbose=False, mode="import",
+            resume=False, version="test", manifest="test", timeout=10)
+
+        self.assert_collision_refused()
+
+        text = Path(self.ledger.name, o19debug.FILENAME).read_text()
+        error = json.loads(text)
+        self.assertEqual((error["event"], error["operation"], error["mariadb_errno"]),
+                         ("failed", "insert copied rows", 1062))
+        self.assertEqual(error["source_column_by_target"]["code"], "code")
+        self.assertEqual(error["adaptive_columns"], {"code": {
+            "source_column": "code", "source_type": "varchar(10)",
+            "source_charset": "utf8mb4", "source_nullable": True,
+            "carlos_type": "varchar(20)", "carlos_nullable": True,
+            "carlos_primitive": False, "origin": "update-2018-01-08.sql"}})
+        for value in ("PRIVATE-77", "private-alpha", "private-beta"):
+            self.assertNotIn(value, text)
+
+    def test_should_leave_an_adaptive_column_of_another_type_to_the_archive(self):
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code VARCHAR(20)".format(self.dst))
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code DATE".format(self.src))
+        self.entry["adaptive"] = {"code": {"origin": "", "type": "varchar(20)",
+                                           "nullable": True}}
+        source = o19etl.introspect_columns(self.plain, self.src)["sample"]
+        self.assertEqual(o19etl.unknown_columns(self.entry, source), ["code"])
+        entry, _notes = o19etl.effective_entry("sample", self.entry, source)
+        self.assertEqual(entry["cols"], ["id", "name"])
+        self.assertNotIn(o19debug.ADAPTIVE_ENTRY_KEY, entry)
+
+    def test_should_leave_a_wider_adaptive_column_to_the_archive(self):
+        # a VARCHAR(40) could carry a value CARLOS's VARCHAR(20) cannot hold;
+        # copied, it would meet the width check's refusal, which no --accept
+        # clears, so it keeps the archive path it had before the rule
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code VARCHAR(20)".format(self.dst))
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code VARCHAR(40)".format(self.src))
+        self.entry["adaptive"] = {"code": {"origin": "", "type": "varchar(20)",
+                                           "nullable": True}}
+        source = o19etl.introspect_columns(self.plain, self.src)["sample"]
+        self.assertEqual(o19etl.unknown_columns(self.entry, source), ["code"])
+        self.assertEqual(o19etl.adaptive_report_lines("sample", self.entry, source), [
+            "sample.code: not to be filled from the dump's code (a varchar(40) can hold "
+            "values CARLOS's varchar(20) cannot); to be archived as an unknown column "
+            "instead"])
+
+    def test_should_leave_an_enum_with_other_members_to_the_archive(self):
+        # 'Not Set' is not 'NotSet': copied, the value CARLOS's list lacks
+        # would become its empty error value under the non-strict copy, a
+        # change no width check sees, so the column keeps the archive path
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN kind "
+                   "ENUM('NotSet','Yes')".format(self.dst))
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN kind ENUM('Not Set','Yes') "
+                   "CHARACTER SET latin1".format(self.src))
+        carlos = o19etl.introspect_columns(self.plain, self.dst)["sample"]["kind"]
+        self.entry["adaptive"] = {"kind": {"origin": "", "type": carlos["column_type"],
+                                           "nullable": True}}
+        source = o19etl.introspect_columns(self.plain, self.src)["sample"]
+        self.assertEqual(o19etl.unknown_columns(self.entry, source), ["kind"])
+        entry, _notes = o19etl.effective_entry("sample", self.entry, source)
+        self.assertEqual(entry["cols"], ["id", "name"])
+        self.assertNotIn(o19debug.ADAPTIVE_ENTRY_KEY, entry)
+        self.assertEqual(o19etl.adaptive_report_lines("sample", self.entry, source), [
+            "sample.kind: not to be filled from the dump's kind (an enum('Not Set','Yes') "
+            "value would be converted to fit CARLOS's enum('NotSet','Yes')); "
+            "to be archived as an unknown column instead"])
+
+    def test_should_fill_an_enum_whose_members_are_spelled_the_same(self):
+        # the same members, here in latin1 into utf8mb4: every value arrives
+        # as it was and the width check has nothing to refuse
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN kind "
+                   "ENUM('Not Set','Yes')".format(self.dst))
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN kind ENUM('Not Set', 'Yes') "
+                   "CHARACTER SET latin1".format(self.src))
+        self.seed("(1,'first','Not Set'),(2,'second','Yes'),(3,'third',NULL)")
+        self.columns = o19etl.introspect_columns(self.plain, self.dst)["sample"]
+        self.entry["adaptive"] = {"kind": {"origin": "",
+                                           "type": self.columns["kind"]["column_type"],
+                                           "nullable": self.columns["kind"]["nullable"]}}
+        source = o19etl.introspect_columns(self.plain, self.src)["sample"]
+        self.run.src_info = {"sample": source}
+        self.assertEqual(o19etl.unknown_columns(self.entry, source), [])
+        self.entry, notes = o19etl.effective_entry("sample", self.entry, source)
+        self.assertEqual(self.entry["cols"], ["id", "name", "kind"])
+        self.assertEqual(notes, [])
+        self.assertEqual(o19etl.width_problems(self.run.query, "sample", self.entry, self.src,
+                                               self.columns, source), [])
+
+        self.copy()
+
+        self.assertEqual(self.plain("SELECT id, IFNULL(kind, ''), kind IS NULL FROM "
+                                    "`{0}`.sample ORDER BY id".format(self.dst)),
+                         [["1", "Not Set", "0"], ["2", "Yes", "0"], ["3", "", "1"]])
+        self.assertTrue(self.state["done"])
+
+    def test_should_leave_a_zerofill_column_too_wide_for_a_signed_int_to_the_archive(self):
+        # the server spells it `int(11) unsigned zerofill`: its top half
+        # has no place in CARLOS's signed int(11)
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code INT(11)".format(self.dst))
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code INT(11) ZEROFILL".format(self.src))
+        self.entry["adaptive"] = {"code": {"origin": "", "type": "int(11)", "nullable": True}}
+        source = o19etl.introspect_columns(self.plain, self.src)["sample"]
+        self.assertEqual(o19etl.unknown_columns(self.entry, source), ["code"])
+        self.assertEqual(o19etl.adaptive_report_lines("sample", self.entry, source), [
+            "sample.code: not to be filled from the dump's code (an int(11) unsigned "
+            "zerofill can hold values CARLOS's int(11) cannot); to be archived as an "
+            "unknown column instead"])
+        # into a bigint every value fits, ZEROFILL or not
+        self.entry["adaptive"] = {"code": {"origin": "", "type": "bigint(20)",
+                                           "nullable": True}}
+        self.assertEqual(o19etl.unknown_columns(self.entry, source), [])
+
+    def test_should_leave_a_nullable_column_carlos_requires_to_the_archive(self):
+        # the server's own declarations: a NULL in the dump's column would
+        # become '' in CARLOS's NOT NULL one, so the rule refuses the copy
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code VARCHAR(20) NOT NULL "
+                   "DEFAULT ''".format(self.dst))
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code VARCHAR(10)".format(self.src))
+        carlos = o19etl.introspect_columns(self.plain, self.dst)["sample"]["code"]
+        self.entry["adaptive"] = {"code": {"origin": "", "type": carlos["column_type"],
+                                           "nullable": carlos["nullable"]}}
+        source = o19etl.introspect_columns(self.plain, self.src)["sample"]
+        self.assertIs(source["code"]["nullable"], True)
+        self.assertEqual(o19etl.unknown_columns(self.entry, source), ["code"])
+        self.assertEqual(o19etl.adaptive_report_lines("sample", self.entry, source), [
+            "sample.code: not to be filled from the dump's code (a nullable "
+            "varchar(10) can hold NULL, and CARLOS's varchar(20) NOT NULL cannot); "
+            "to be archived as an unknown column instead"])
+        entry, _notes = o19etl.effective_entry("sample", self.entry, source)
+        self.assertEqual(entry["cols"], ["id", "name"])
+
+    def test_should_fill_a_required_column_from_a_required_one(self):
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code VARCHAR(20) NOT NULL "
+                   "DEFAULT ''".format(self.dst))
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN code VARCHAR(10) NOT NULL "
+                   "DEFAULT 'x'".format(self.src))
+        self.seed("(1,'first','A1'),(2,'second','')")
+        self.columns = o19etl.introspect_columns(self.plain, self.dst)["sample"]
+        self.entry["adaptive"] = {"code": {"origin": "",
+                                           "type": self.columns["code"]["column_type"],
+                                           "nullable": False}}
+        source = o19etl.introspect_columns(self.plain, self.src)["sample"]
+        self.run.src_info = {"sample": source}
+        self.assertEqual(o19etl.unknown_columns(self.entry, source), [])
+        self.entry, _notes = o19etl.effective_entry("sample", self.entry, source)
+        self.assertEqual(o19etl.adaptive_drift_lines("sample", self.entry, self.columns), [])
+
+        self.copy()
+
+        self.assertEqual(self.plain("SELECT id, code FROM `{0}`.sample ORDER BY id"
+                                    .format(self.dst)), [["1", "A1"], ["2", ""]])
+
+    def test_should_leave_a_date_whose_zero_would_become_null_to_the_archive(self):
+        # a NOT NULL source DATE still holds 0000-00-00, which the copy
+        # stores as NULL in CARLOS's nullable DATE
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN seen DATE".format(self.dst))
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN seen DATE NOT NULL".format(self.src))
+        self.entry["adaptive"] = {"seen": {"origin": "", "type": "date", "nullable": True}}
+        source = o19etl.introspect_columns(self.plain, self.src)["sample"]
+        self.assertIs(source["seen"]["nullable"], False)
+        self.assertEqual(o19etl.unknown_columns(self.entry, source), ["seen"])
+        self.assertEqual(o19etl.adaptive_report_lines("sample", self.entry, source), [
+            "sample.seen: not to be filled from the dump's seen (a date can hold a zero "
+            "date, which the copy stores as NULL in CARLOS's nullable date); to be "
+            "archived as an unknown column instead"])
+
+    def test_should_keep_a_zero_date_in_a_date_carlos_requires(self):
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN seen DATE NOT NULL "
+                   "DEFAULT '1970-01-01'".format(self.dst))
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN seen DATE NOT NULL".format(self.src))
+        self.plain("SET SESSION sql_mode = ''; INSERT INTO `{0}`.sample (id, name, seen) "
+                   "VALUES (1,'first','0000-00-00'),(2,'second','2019-03-01')".format(self.src))
+        self.columns = o19etl.introspect_columns(self.plain, self.dst)["sample"]
+        self.entry["adaptive"] = {"seen": {"origin": "", "type": "date", "nullable": False}}
+        source = o19etl.introspect_columns(self.plain, self.src)["sample"]
+        self.run.src_info = {"sample": source}
+        self.assertEqual(o19etl.unknown_columns(self.entry, source), [])
+        self.entry, _notes = o19etl.effective_entry("sample", self.entry, source)
+
+        self.copy()
+
+        self.assertEqual(self.plain("SELECT id, CAST(seen AS CHAR), seen IS NULL FROM "
+                                    "`{0}`.sample ORDER BY id".format(self.dst)),
+                         [["1", "0000-00-00", "0"], ["2", "2019-03-01", "0"]])
+
     def assert_zero_auto_increment_key_is_preserved(self, chunked):
         self.plain("ALTER TABLE `{0}`.sample MODIFY id INT NOT NULL AUTO_INCREMENT".format(self.dst))
         self.seed("(0,'zero'),(7,'seven')")

@@ -734,7 +734,14 @@ and completion of these operations. Follow a long-running check with
 Each attempt has its own ID and records the installed carlos-ctl and
 carlos-emr versions. Records include UTC time, elapsed seconds,
 schema, table and column names, and the inclusive key range when applicable.
-A resumed copy reports its last recorded checkpoint. The trace identifies
+A resumed copy reports its last recorded checkpoint. Records of an
+operation on a table with columns filled by the adaptive rule name those
+columns with their source column, declarations, character set and the
+dated OSCAR script CARLOS has them from;
+.B \-\-debug
+also records the adaptation ledger's decisions at P2
+.RB ( adaptation_planned ).
+The trace identifies
 TEXT and BLOB widths proven from the column definitions. A direct column
 width measurement includes its read-only count query and target limit. For MariaDB
 error 1030, the trace gives the server error codes and a time-bounded
@@ -881,7 +888,25 @@ Sign-off classes for
 (tables the manifest does not know are preserved whole, in
 .I o19_archive
 and as
-.BR import_archived_ <table>),
+.BR import_archived_ <table>;
+columns it does not know are preserved as
+.BR import_archived_ <column>.
+A source column CARLOS has under the same name is instead copied into
+that column, needing no sign-off, when the manifest marks it adaptive
+and the source's declaration holds every value it can carry unchanged
+(text measured in characters, or for TEXT types in utf8mb4 bytes; an
+ENUM or SET only with the same members, each spelled exactly; so the
+width check can never refuse it) and the copy changes none of them (a
+nullable source never goes into a column CARLOS declares NOT NULL or
+reads as a Java primitive, and a date never into a nullable one, where
+a zero date would become NULL); the
+preflight lists those
+.RB ( adaptive-columns )
+and the same\-named columns it leaves to this sign-off
+.RB ( columns-need-ruling ),
+and
+.I adaptation-ledger.txt
+gives the reason for each),
 .B dropped-columns
 (columns CARLOS has no home for are preserved on the live table as
 .BR import_archived_ <column>,
@@ -1071,12 +1096,24 @@ and
 .B \-\-resume
 continues from),
 .I report.txt
-(the running phase log),
+(the running phase log, with the adaptation ledger's summary at P2,
+the adaptive columns P4 plans to fill or archive, and any of those the
+target declares otherwise than the manifest the plan was decided from),
 .I import-debug.jsonl
 (database diagnostics from the run and its attempts),
 .I preflight.txt
 and
 .IR preflight.json ,
+the root\-only
+.I adaptation-ledger.txt
+and
+.I adaptation-ledger.json
+(written at P2, dry run included: one line for every staged table and,
+for each table copied or merged, for every column of it that is not a
+routine copy, with the decision
+and why \(em copied into CARLOS's same\-named column, needing a ruling,
+archived, dropped or absent \(em and the source's OSCAR patch level;
+names, types and dated scripts, never a row value),
 .I preflight-documents-details.txt
 (the root\-only list of missing source files found during preflight),
 .I o19-digests.json
