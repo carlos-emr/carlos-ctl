@@ -1803,6 +1803,24 @@ class TestIntrospectColumns(unittest.TestCase):
         self.assertIsNone(got["t"]["id"]["collation"])
         self.assertTrue(got["t"]["id"]["auto_increment"])
 
+    def test_it_records_a_generated_column_from_extra_word_by_word(self):
+        """MariaDB 10.2+ and MySQL 5.7+ answer `VIRTUAL GENERATED` or
+        `STORED GENERATED`, MariaDB 10.0 and 10.1 `VIRTUAL` or
+        `PERSISTENT`. MySQL 8's `DEFAULT_GENERATED` is an expression
+        default on a column any INSERT writes, so it is not one."""
+        extras = {"v": "VIRTUAL GENERATED", "s": "STORED GENERATED",
+                  "p": "PERSISTENT", "old": "VIRTUAL",
+                  "d": "DEFAULT_GENERATED",
+                  "u": "DEFAULT_GENERATED on update CURRENT_TIMESTAMP",
+                  "m": "on update current_timestamp()",
+                  "id": "auto_increment", "n": ""}
+        got = o19etl.introspect_columns(self.query([
+            ["t", c, "varchar", "varchar(20)", "YES", 20, "\\0NONE", e,
+             80, "utf8mb4", "utf8mb4_general_ci"]
+            for c, e in sorted(extras.items())]), "stage")["t"]
+        self.assertEqual(sorted(c for c in got if got[c]["generated"]),
+                         ["old", "p", "s", "v"])
+
     def test_a_string_default_is_recorded_as_its_value(self):
         """MariaDB answers COLUMN_DEFAULT as a quoted EXPRESSION, and
         `enum_fallback` escapes what is recorded here a second time. Left

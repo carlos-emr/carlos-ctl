@@ -184,6 +184,17 @@ def repair_expr(expr: str, exact: bool = False, protect_charset_residuals: bool 
 # introspection
 # --------------------------------------------------------------------------
 
+def _generated_extra(extra: str) -> bool:
+    """Whether information_schema.COLUMNS.EXTRA describes a generated
+    column: `VIRTUAL GENERATED` or `STORED GENERATED` (MariaDB 10.2+,
+    MySQL 5.7+), or `VIRTUAL` or `PERSISTENT` (MariaDB 10.0 and 10.1).
+    Read word by word, because MySQL 8 reports an expression default
+    (`DEFAULT CURRENT_TIMESTAMP`) as `DEFAULT_GENERATED`, a column any
+    INSERT writes."""
+    return bool({"GENERATED", "VIRTUAL", "PERSISTENT"}
+                & set(str(extra or "").upper().split()))
+
+
 def introspect_columns(query, schema: str) -> Dict[str, Dict[str, dict]]:
     """{table: {column: {type, column_type, nullable, char_len, default,
     extra, primitive}}} from information_schema."""
@@ -237,6 +248,11 @@ def introspect_columns(query, schema: str) -> Dict[str, Dict[str, dict]]:
             "has_default": has_default,
             "default": value,
             "auto_increment": "auto_increment" in extra.lower(),
+            # a generated column takes no written value: the server keeps
+            # computing its own and answers an INSERT naming it with
+            # warning 1906 (an error under a strict sql_mode). Only the
+            # target side is read for it (adaptive_target_refusal).
+            "generated": _generated_extra(extra),
             # the column's OWN charset, not its table's: what an
             # `import_archived_` twin must be declared in to hold the
             # same bytes at the same capacity (archived_column_type)
@@ -2590,9 +2606,18 @@ def adaptive_target_refusal(rule: dict, live: dict) -> Optional[str]:
     schema). A text column must also be in ADAPTIVE_TARGET_CHARSET, as
     CARLOS declares it, since that is what _text_capacity counted in; one
     whose character set the target does not report is refused too, as a
-    server always reports one."""
+    server always reports one.
+
+    A generated column is refused whatever its declaration: the server
+    computes its value, so the copy cannot write the dump's. MariaDB
+    keeps the computed value and answers with warning 1906, which aborts
+    P4 only after the rows before it were written."""
     source_type = rule.get("source_type") or ""
     live_type = (live.get("column_type") or "").strip()
+    if live.get("generated"):
+        return ("this target computes it (a generated column), so no copy "
+                "can write the dump's value, and the server would keep "
+                "its own")
     if not _type_parts(live_type)[0]:
         return "this target does not report its type"
     reason = adaptive_type_refusal(source_type, live_type,
@@ -2647,11 +2672,11 @@ def adaptive_target_refusals(table: str, entry: dict,
                              dst_cols: Dict[str, dict]) -> List[str]:
     """etl_precheck_problems' lines for the columns the adaptive rule
     fills (effective_entry) that THIS target declares so that a value
-    would change (adaptive_target_refusal). P4 refuses them before its
-    first write rather than copy them otherwise than planned: the
-    preflight told the operator each arrives unchanged, and moving one
-    to the archive path here would archive a column the operator's
-    sign-off never covered."""
+    would change, or computes itself (adaptive_target_refusal). P4
+    refuses them before its first write rather than copy them otherwise
+    than planned: the preflight told the operator each arrives
+    unchanged, and moving one to the archive path here would archive a
+    column the operator's sign-off never covered."""
     lines = []
     for col, rule, live in _adaptive_targets(entry, dst_cols):
         reason = adaptive_target_refusal(rule, live)
@@ -4127,7 +4152,8 @@ def etl_precheck_problems(ctx, plain, query, src_schema: str,
                             "schema: {1}".format(table, ", ".join(absent)))
             continue
         # a column the adaptive rule fills, declared on this target so
-        # that a value would change (adaptive_target_refusal)
+        # that a value would change, or generated, so that the copy
+        # cannot write it at all (adaptive_target_refusal)
         problems.extend(adaptive_target_refusals(table, entry,
                                                  dst_info[table]))
         gone = missing_merge_keys(entry, src_info[table])

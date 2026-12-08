@@ -1895,10 +1895,25 @@ def write_adaptation_ledger(ctx, report: Dict) -> Optional[Dict]:
     Never fatal. The ledger explains the plan; it decides nothing, and a
     run must not die for want of an explanation. A metadata read (the
     client failing to start included), a build or a write that fails is
-    logged, and the run goes on without one."""
+    logged, and the run goes on without one. Its block in report.txt is
+    no more required than the files: run_p2 records its verdict there
+    first, and a workspace with no room left for the block loses the
+    ledger's files too, giving back the space the rest of P2 needs."""
     paths = [os.path.join(ctx["state_dir"], name)
              for name in (o19ledger.JSON_FILE, o19ledger.TEXT_FILE)]
     diagnostics = ctx.get("diagnostics")
+
+    def note(body: str) -> bool:
+        # report.txt's block, best-effort like the ledger itself: a full
+        # disk (or quota) must not cost P2 its result. Only the error's
+        # type and the OS's message reach the log, never a value.
+        try:
+            report_append(ctx["state_dir"], "P2 adaptation ledger", body)
+        except OSError as exc:
+            log("adaptation ledger: its block could not be added to "
+                "report.txt ({0}: {1})".format(type(exc).__name__, exc))
+            return False
+        return True
 
     staging = [path + ".partial" for path in paths]
 
@@ -1927,8 +1942,7 @@ def write_adaptation_ledger(ctx, report: Dict) -> Optional[Dict]:
         discard()
         log("adaptation ledger not written: could not read the staged "
             "column definitions ({0})".format(o19etl._query_reason(exc)))
-        report_append(ctx["state_dir"], "P2 adaptation ledger",
-                      "not written: the staged column definitions could not be read")
+        note("not written: the staged column definitions could not be read")
         return None
     fingerprint = next((f.get("data") for f in report.get("findings", ())
                         if f.get("id") == "source-fingerprint"), None)
@@ -1949,13 +1963,19 @@ def write_adaptation_ledger(ctx, report: Dict) -> Optional[Dict]:
         discard()
         reason = "{0}: {1}".format(type(exc).__name__, exc)
         log("adaptation ledger not written: " + reason)
-        report_append(ctx["state_dir"], "P2 adaptation ledger",
-                      "not written: " + reason)
+        note("not written: " + reason)
         return None
     details = os.path.join(ctx["state_dir"], o19ledger.TEXT_FILE)
+    if not note("\n".join(o19ledger.report_lines(ledger)
+                          + ["details: " + details])):
+        # the files just published are the likeliest thing to have filled
+        # the workspace, and P2 still has its content check and its state
+        # to write: they give the space back, as an unwritten ledger would
+        discard()
+        log("adaptation ledger not kept: its files are removed to leave "
+            "the workspace's space to the rest of P2")
+        return None
     log("{0} (details: {1})".format(o19ledger.summary(ledger), details))
-    report_append(ctx["state_dir"], "P2 adaptation ledger",
-                  "\n".join(o19ledger.report_lines(ledger) + ["details: " + details]))
     if diagnostics is not None and diagnostics.verbose:
         diagnostics.record("adaptation_planned", phase="P2", operation="write the adaptation ledger",
                            **o19ledger.trace_fields(ledger))
@@ -2080,13 +2100,15 @@ def run_p2(ctx) -> Dict:
                   json.dumps(report, indent=1, sort_keys=True))
     write_private(os.path.join(ctx["state_dir"], "preflight.txt"), text)
     sys.stdout.write(text)
-    # before the verdict can end the run: a no-go is exactly when the
-    # operator needs the table-by-table account of what differs
-    write_adaptation_ledger(ctx, report)
+    # the verdict is what P2 must record; the ledger after it is optional
+    # output (write_adaptation_ledger), which a full workspace may refuse
     report_append(ctx["state_dir"], "P2 preflight",
                   "verdict: {0}; acknowledged: {1}".format(
                       report["verdict"],
                       ", ".join(report["acknowledged"]) or "none"))
+    # before the verdict can end the run: a no-go is exactly when the
+    # operator needs the table-by-table account of what differs
+    write_adaptation_ledger(ctx, report)
     if overflows:
         # Also reach operators who redirect stdout or only see the last
         # message. These lines contain counts and lengths, never row values.

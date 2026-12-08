@@ -528,6 +528,26 @@ class TestTheValueRule(unittest.TestCase):
         # each is the precheck's to refuse, so none is drift as well
         self.assertEqual(o19etl.adaptive_drift_lines("t", entry, live), [])
 
+    def test_a_generated_target_is_refused_whatever_it_declares(self):
+        # the same declaration as the manifest's, so only the generation
+        # tells the two apart: the server would keep computing `made`
+        entry = {o19debug.ADAPTIVE_ENTRY_KEY: {
+            "made": self.planned("varchar(100)", "varchar(100)"),
+            "kept": self.planned("varchar(100)", "varchar(100)")}}
+        live = {"made": dict(self.target("varchar(100)"), generated=True),
+                "kept": dict(self.target("varchar(100)"), generated=False)}
+        self.assertEqual(o19etl.adaptive_target_refusals("t", entry, live), [
+            "t.made: the adaptive rule planned to fill it from the dump's c "
+            "as the manifest declares it, varchar(100) NULL, but this "
+            "target declares it varchar(100) NULL: this target computes it "
+            "(a generated column), so no copy can write the dump's value, "
+            "and the server would keep its own. Import into a CARLOS "
+            "database at the schema the installed manifest describes"])
+        self.assertEqual(o19etl.adaptive_drift_lines("t", entry, live), [])
+        # an introspection without the flag (an older caller's) is writable
+        del live["made"]["generated"]
+        self.assertEqual(o19etl.adaptive_target_refusals("t", entry, live), [])
+
     def test_a_refusal_never_shows_an_enum_member(self):
         entry = {o19debug.ADAPTIVE_ENTRY_KEY: {"kind": self.planned(
             "enum('Private Note','No')", "enum('Private Note','No')")}}

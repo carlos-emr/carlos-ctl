@@ -347,6 +347,40 @@ class TestCopyMariaDB(unittest.TestCase):
             "every value still arrives unchanged, and the copy writes it as this "
             "target declares it"])
 
+    def test_should_refuse_a_generated_target_before_the_copy_writes(self):
+        # `made` is declared as the manifest declares it, but this target
+        # computes it: the copy cannot write the dump's value, and the
+        # server's warning 1906 would abort P4 only after earlier writes
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN made VARCHAR(40) AS "
+                   "(CONCAT(name, '!')) VIRTUAL, ADD COLUMN kept VARCHAR(40)"
+                   .format(self.dst))
+        self.plain("ALTER TABLE `{0}`.sample ADD COLUMN made VARCHAR(40), "
+                   "ADD COLUMN kept VARCHAR(40)".format(self.src))
+        self.seed("(1,'first','dump value','kept value')")
+        self.entry["adaptive"] = {c: {"origin": "", "type": "varchar(40)",
+                                      "nullable": True} for c in ("made", "kept")}
+        source = o19etl.introspect_columns(self.plain, self.src)["sample"]
+        self.columns = o19etl.introspect_columns(self.plain, self.dst)["sample"]
+        self.assertEqual([c for c in ("id", "name", "made", "kept")
+                          if self.columns[c]["generated"]], ["made"])
+        self.assertFalse(source["made"]["generated"])
+        self.run.src_info = {"sample": source}
+        self.entry, _notes = o19etl.effective_entry("sample", self.entry, source)
+        self.assertEqual(self.entry["cols"], ["id", "name", "kept", "made"])
+        self.assertEqual(o19etl.adaptive_target_refusals("sample", self.entry, self.columns), [
+            "sample.made: the adaptive rule planned to fill it from the dump's made as "
+            "the manifest declares it, varchar(40) NULL, but this target declares it "
+            "varchar(40) NULL: this target computes it (a generated column), so no "
+            "copy can write the dump's value, and the server would keep its own. "
+            "Import into a CARLOS database at the schema the installed manifest "
+            "describes"])
+        self.assertEqual(o19etl.adaptive_drift_lines("sample", self.entry, self.columns), [])
+
+        # what the refusal spares the operator: the server's own answer
+        with self.assertRaises(o19etl.QueryError) as raised:
+            self.copy()
+        self.assertIn("1906", str(raised.exception))
+
     def test_should_fill_an_enum_whose_members_are_spelled_the_same(self):
         # the same members, here in latin1 into utf8mb4: every value arrives
         # as it was and the width check has nothing to refuse

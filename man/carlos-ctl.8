@@ -906,7 +906,8 @@ reads as a Java primitive, and a date never into a nullable one, where
 a zero date would become NULL); P4 refuses, before its first write, a
 target that declares such a column so that a value would change, as a
 development or hand\-altered database can (another type or
-nullability, or text not in utf8mb4); the
+nullability, text not in utf8mb4, or a generated column, which no copy
+can write); the
 preflight lists those
 .RB ( adaptive-columns )
 and the same\-named columns it leaves to this sign-off

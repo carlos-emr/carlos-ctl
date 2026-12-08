@@ -261,14 +261,19 @@ all read from names and declared types, never from a row:
   merges, for every column of it that is not a routine copy, with the
   decision and why. A table kept whole (reference, archive, drop or
   unknown) is its one line: every column goes where it goes. The ledger
-  also names the manifest's tables the dump lacks, in two groups: those
-  whose CARLOS rows stand, and those P4 empties of the rows the CARLOS
-  host wrote there itself.
+  also names the manifest's tables the dump lacks. `adaptation-ledger.txt`
+  lists them in two groups: those whose CARLOS rows stand, under
+  `CARLOS's own (empty or seeded) tables stand:`, and those P4 empties of
+  the rows the CARLOS host wrote there itself, under `emptied instead:`.
+  `adaptation-ledger.json` lists every one in `manifest_tables_absent`
+  and the ones P4 empties in `manifest_tables_absent_cleared`, and
+  `counts` carries both numbers.
 
 All of it is logged where the rest of the import is. P2 prints the
 ledger's one-line summary and writes a `P2 adaptation ledger` block to
-`report.txt`: the source fingerprint, then the adapted columns and those
-awaiting a ruling, by name. P4 writes an `adaptive columns planned`
+`report.txt`, after the `P2 preflight` block that records its verdict:
+the source fingerprint, then the adapted columns and those awaiting a
+ruling, by name. P4 writes an `adaptive columns planned`
 block before its prechecks and copies: each column the copy is to fill,
 with both declarations and the script CARLOS has it from, and each it is
 to archive instead, with why. The rule decides from the manifest, so a
@@ -279,7 +284,8 @@ requires a text column to be in utf8mb4, as CARLOS declares it. A
 target that declares one so that a value would change (a narrower
 type, a NOT NULL that would fill a NULL, a nullable date that would
 empty a zero date, text in another character set: a development build
-or a hand-altered database can) is refused among P4's pre-checks,
+or a hand-altered database can), or that computes it (a generated
+column, which no copy can write), is refused among P4's pre-checks,
 before the first write, with both declarations and why. One that
 differs without changing a value, a wider type say, is named in an
 `adaptive columns this target declares otherwise than the manifest`
@@ -299,6 +305,9 @@ operation given its own small context (schema metadata, row counts, a
 range's bounds) carries none. A failed read of the ledger's column
 definitions, the client failing to start included, is a `failed`
 record like any other P2 operation, and P2 goes on without a ledger.
+So does a workspace with no room left for the ledger's block in
+`report.txt`: P2 has recorded its verdict first, and removes the
+ledger's files to give their space back.
 With `--debug`, P2 adds an `adaptation_planned` record holding the
 ledger's decisions.
 

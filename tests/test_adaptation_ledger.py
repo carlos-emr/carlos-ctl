@@ -519,6 +519,88 @@ class TestTheLedgerIsWrittenAtP2(unittest.TestCase):
             self.assertIn("== P2 adaptation ledger ==\nnot written", text)
             self.assertIn("== P2 preflight ==\nverdict: go;", text)
 
+    @staticmethod
+    def full_for_the_ledger(real):
+        """report_append as a workspace left full by the ledger's own
+        files: the verdict's block fits, the ledger's does not."""
+        def append(state_dir, title, body):
+            if title == "P2 adaptation ledger":
+                raise OSError(28, "No space left on device")
+            return real(state_dir, title, body)
+        return append
+
+    def test_a_block_that_does_not_fit_gives_the_space_back(self):
+        with tempfile.TemporaryDirectory() as d:
+            ctx = {"query": None, "state_dir": d, "province": "on"}
+            with mock.patch.object(o19etl, "introspect_columns",
+                                   return_value=STAGED), \
+                    mock.patch.object(o19import.o19map_schema, "TABLES",
+                                      TABLES), \
+                    mock.patch.object(o19import, "report_append",
+                                      self.full_for_the_ledger(
+                                          o19import.report_append)), \
+                    mock.patch.object(o19import, "log") as log:
+                self.assertIsNone(o19import.write_adaptation_ledger(
+                    ctx, {"findings": []}))
+            self.assertEqual([c[0][0] for c in log.call_args_list], [
+                "adaptation ledger: its block could not be added to "
+                "report.txt (OSError: [Errno 28] No space left on device)",
+                "adaptation ledger not kept: its files are removed to "
+                "leave the workspace's space to the rest of P2"])
+            self.assertEqual(os.listdir(d), [])
+
+    def test_a_not_written_block_that_does_not_fit_is_logged_not_fatal(self):
+        with tempfile.TemporaryDirectory() as d:
+            ctx = {"query": None, "state_dir": d, "province": "on"}
+            with mock.patch.object(o19etl, "introspect_columns",
+                                   side_effect=RuntimeError("denied")), \
+                    mock.patch.object(o19import, "report_append",
+                                      self.full_for_the_ledger(
+                                          o19import.report_append)), \
+                    mock.patch.object(o19import, "log") as log:
+                self.assertIsNone(o19import.write_adaptation_ledger(
+                    ctx, {"findings": []}))
+            self.assertIn("could not be added to report.txt",
+                          log.call_args[0][0])
+
+    def test_p2_records_its_verdict_when_the_ledger_block_does_not_fit(self):
+        # the ledger's files leave too little room for its block: P2 has
+        # already recorded the verdict, and still returns its result
+        report = {"verdict": "go", "exit_code": 0, "acknowledged": [],
+                  "required_accepts": [], "findings": []}
+        with tempfile.TemporaryDirectory() as d:
+            ctx = {"state_dir": d, "state": {"phases": {}},
+                   "query": lambda sql, db=None: [], "province": "on",
+                   "accepted": [], "properties": None, "dry_run": True}
+            with mock.patch.object(o19import.o19_preflight, "run_checks",
+                                   lambda *a, **k: report), \
+                    mock.patch.object(o19import.o19_preflight, "render_text",
+                                      lambda r: "PREFLIGHT TEXT\n"), \
+                    mock.patch.object(o19import, "preflight_width_problems",
+                                      return_value=[]), \
+                    mock.patch.object(o19etl, "introspect_columns",
+                                      side_effect=lambda query, schema:
+                                      STAGED if schema == o19import.STAGING_SCHEMA
+                                      else {}), \
+                    mock.patch.object(o19import.o19map_schema, "TABLES",
+                                      TABLES), \
+                    mock.patch.object(o19import, "report_append",
+                                      self.full_for_the_ledger(
+                                          o19import.report_append)), \
+                    mock.patch.object(o19import, "content_transfer_check",
+                                      lambda ctx: {"summary": "clean"}), \
+                    mock.patch.object(o19import, "report_content_transfer",
+                                      lambda ctx, content: None), \
+                    mock.patch.object(o19import, "log"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                returned = o19import.run_p2(ctx)
+            self.assertIs(returned, report)
+            with open(os.path.join(d, "report.txt")) as fh:
+                self.assertEqual(fh.read(), "== P2 preflight ==\n"
+                                 "verdict: go; acknowledged: none\n\n")
+            for name in (o19ledger.TEXT_FILE, o19ledger.JSON_FILE):
+                self.assertFalse(os.path.exists(os.path.join(d, name)))
+
     def test_a_ledger_that_cannot_be_built_is_logged_not_fatal(self):
         with tempfile.TemporaryDirectory() as d:
             # an earlier run's pair must not stand in for this run's

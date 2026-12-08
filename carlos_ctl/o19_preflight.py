@@ -73,7 +73,7 @@ import subprocess
 import sys
 
 # === BEGIN GENERATED DATA (generate_manifests.py) ===
-SCHEMA_MAP_VERSION = 'o19map-9+0d112e86'
+SCHEMA_MAP_VERSION = 'o19map-9+be2bc4fd'
 O19_PROFILE = 'on'
 SUPPORTED_PROVINCES = ['on', 'bc']
 REQUIRED_TABLES = [
@@ -982,7 +982,7 @@ APPOINTMENT_STATUS_RULES = {
     'carlos_added': ['f', 'h'],
 }
 PROFILE_BC = {
-    'SCHEMA_MAP_VERSION': 'o19map-9+a0c2c525',
+    'SCHEMA_MAP_VERSION': 'o19map-9+958f564b',
     'O19_PROFILE': 'bc',
     'PATIENT_DATA_TABLES': [
         'DrugDispensing',
@@ -1732,7 +1732,7 @@ PROFILES = {'bc': PROFILE_BC}
 #: that left nothing visible, or whose objects a later one removed,
 #: is only counted (SCHEMA_PATCH_UNMARKED). Read by
 #: check_source_fingerprint.
-SCHEMA_PATCH_UNMARKED = 260
+SCHEMA_PATCH_UNMARKED = 258
 SCHEMA_PATCHES = (
     ('update-2006-12-05.sql', 'oscar', '', (
         'formrourke2006.p1_signature2w', 'formrourke2006.p1_signature1w',
@@ -1756,7 +1756,7 @@ SCHEMA_PATCHES = (
     ('update-2007-05-29.sql', 'oscar', 'on', (
         'billing_on_favourite.deleted',
     )),
-    ('update-2007-06-11.sql', 'oscar', '', ('ctl_billingtype',)),
+    ('update-2007-06-11.sql', 'oscar', 'on', ('ctl_billingtype',)),
     ('update-2007-06-26.sql', 'oscar', 'bc', (
         'formbcnewborn.pg1_bloodrh', 'formbcnewborn.pg1_delromdonormilk',
     )),
@@ -1774,7 +1774,7 @@ SCHEMA_PATCHES = (
     ('update-2007-08-16(2).sql', 'oscar', '', (
         'measurementsext', 'measurementmap', 'incominglabrules',
     )),
-    ('update-2007-08-16.sql', 'oscar', '', ('formlabreq07',)),
+    ('update-2007-08-16.sql', 'oscar', 'on', ('formlabreq07',)),
     ('update-2007-09-18.sql', 'oscar', '', ('demographic_merged',)),
     ('update-2007-10-09.sql', 'oscar', '', (
         'hl7textmessage.fileuploadcheck_id',
@@ -1798,7 +1798,7 @@ SCHEMA_PATCHES = (
     )),
     ('update-2008-01-29.sql', 'oscar', '', ('studylogin.current1',)),
     ('update-2008-01-30.sql', 'oscar', '', ('document.public1',)),
-    ('update-2008-02-21.sql', 'oscar', '', ('formbcar2007',)),
+    ('update-2008-02-21.sql', 'oscar', 'bc', ('formbcar2007',)),
     ('update-2008-03-03.sql', 'oscar', '', ('provider_facility',)),
     ('update-2008-03-06.sql', 'oscar', '', ('tickler.program_id',)),
     ('update-2008-03-07.sql', 'oscar', '', ('document.program_id',)),
@@ -1813,7 +1813,7 @@ SCHEMA_PATCHES = (
     ('update-2008-03-24.sql', 'oscar', '', ('formchf',)),
     ('update-2008-03-31.sql', 'oscar', '', ('user_ds_message_prefs',)),
     ('update-2008-04-04.sql', 'oscar', '', ('hash_audit.pkid',)),
-    ('update-2008-04-06.sql', 'oscar', '', (
+    ('update-2008-04-06.sql', 'oscar', 'bc', (
         'formbcar2007.ar2_epds1', 'formbcar2007.ar2_epds4',
         'formbcar2007.ar2_epds7', 'formbcar2007.ar2_epds10',
         'formbcar2007.ar2_tweakw', 'formbcar2007.ar2_tweakk',
@@ -1822,7 +1822,7 @@ SCHEMA_PATCHES = (
         'lst_orgcd', 'secrole.description', 'secuserrole',
         'secobjectname.description', 'secobjectname.orgapplicable',
     )),
-    ('update-2008-04-22.sql', 'oscar', '', (
+    ('update-2008-04-22.sql', 'oscar', 'on', (
         'formlabreq07.fobt_nonccc', 'formlabreq07.fobt_ccc',
     )),
     ('update-2008-05-09.sql', 'oscar', '', (
@@ -1842,8 +1842,8 @@ SCHEMA_PATCHES = (
         'drugs.patient_compliance', 'drugs.last_refill_date',
         'favorites.drug_form',
     )),
-    ('update-2008-12-16.sql', 'oscar', '', ('formbcar2007.ar2_urinecstxt',)),
-    ('update-2009-01-14.sql', 'oscar', '', (
+    ('update-2008-12-16.sql', 'oscar', 'bc', ('formbcar2007.ar2_urinecstxt',)),
+    ('update-2009-01-14.sql', 'oscar', 'on', (
         'formlabreq07.psa_total', 'formlabreq07.psa_free',
         'formlabreq07.psa_insured', 'formlabreq07.psa_uninsured',
     )),
@@ -1851,7 +1851,7 @@ SCHEMA_PATCHES = (
         'allergies.start_date', 'document.reviewer', 'document.reviewdatetime',
         'casemgmt_note_link', 'casemgmt_note_ext',
     )),
-    ('update-2009-01-26.sql', 'oscar', '', (
+    ('update-2009-01-26.sql', 'oscar', 'on', (
         'formlabreq07.copy2clinician', 'formlabreq07.copylname',
         'formlabreq07.copyfname', 'formlabreq07.copyaddress',
     )),
@@ -1875,6 +1875,7 @@ SCHEMA_PATCHES = (
     ('update-2009-03-14.sql', 'oscar', '', ('document.responsible',)),
     ('update-2009-03-14b.sql', 'oscar', '', ('radetail.claim_no',)),
     ('update-2009-03-16.sql', 'oscar', '', ('demographicsets.archive',)),
+    ('update-2009-03-19.sql', 'oscar', '', ('log.demographic_no',)),
     ('update-2009-06-06.sql', 'oscar', '', (
         'dsguidelines', 'dsguidelineprovidermap',
     )),
@@ -1884,15 +1885,14 @@ SCHEMA_PATCHES = (
     ('update-2009-06-12.sql', 'oscar', '', (
         'billingservice.termination_date',
     )),
+    ('update-2009-06-15.sql', 'oscar', '', ('log.data',)),
     ('update-2009-07-02.sql', 'oscar', '', (
         'provider.signed_confidentiality',
     )),
     ('update-2009-07-31.sql', 'oscar', 'bc', ('billingmaster.wcb_id',)),
     ('update-2009-08-20.sql', 'oscar', '', ('dx_associations',)),
     ('update-2009-08-20b.sql', 'oscar', '', ('dxresearch.association',)),
-    ('update-2009-10-02.sql', 'oscar', '', (
-        'site', 'providersite', 'billing_on_cheader1.clinic',
-    )),
+    ('update-2009-10-02.sql', 'oscar', '', ('site', 'providersite')),
     ('update-2009-10-22.sql', 'oscar', '', (
         'drugs.archived_reason', 'drugs.archived_date',
         'drugs.hide_from_drug_profile',
@@ -1923,7 +1923,6 @@ SCHEMA_PATCHES = (
     ('update-2010-06-29-2.sql', 'oscar', '', (
         'gstcontrol.id', 'billingperclimit.id',
     )),
-    ('update-2010-07-07.sql', 'oscar', '', ('log',)),
     ('update-2010-09-05.sql', 'oscar', '', ('providerpreference',)),
     ('update-2010-10-07.sql', 'oscar', '', (
         'demographic.lastupdateuser', 'demographic.lastupdatedate',
@@ -1936,6 +1935,7 @@ SCHEMA_PATCHES = (
     )),
     ('update-2010-11-04.sql', 'oscar', '', ('document.appointment_no',)),
     ('update-2010-11-06.sql', 'oscar', '', ('queue_document_link.status',)),
+    ('update-2010-11-10-2.sql', 'oscar', '', ('eyeform',)),
     ('update-2010-11-12.1.sql', 'oscar', '', (
         'professionalspecialists.annotation',
         'consultationrequests.followupdate',
@@ -1951,14 +1951,14 @@ SCHEMA_PATCHES = (
     ('update-2011-01-18.sql', 'oscar', '', ('consultationrequestext',)),
     ('update-2011-02-15.sql', 'oscar', '', ('casemgmt_note.appointmentno',)),
     ('update-2011-02-22.sql', 'oscar', '', ('measurements.appointmentno',)),
-    ('update-2011-03-14.sql', 'oscar', '', ('eyeformconsultationreport',)),
+    ('update-2011-03-10.sql', 'oscar', '', ('eyeformconsultationreport',)),
     ('update-2011-03-15.sql', 'oscar', '', (
         'providerpreference.defaultdonotdeletebilling',
         'providerpreference.defaultdxcode',
     )),
     ('update-2011-03-22.sql', 'oscar', '', (
         'eyeformfollowup', 'eyeformprocedurebook', 'eyeformtestbook',
-        'eyeform', 'eyeformocularprocedure', 'eyeformmacro',
+        'eyeformocularprocedure', 'eyeformspecshistory', 'eyeformmacro',
     )),
     ('update-2011-04-01.sql', 'oscar', '', ('demographiccontact', 'contact')),
     ('update-2011-04-11.1.sql', 'oscar', '', ('ctl_billingservice.id',)),
@@ -1999,8 +1999,8 @@ SCHEMA_PATCHES = (
         'drugs.refill_duration',
     )),
     ('update-2011-06-18.sql', 'oscar', '', (
-        'hrmdocument', 'hrmdocumentsubclass', 'hrmdocumenttodemographic',
-        'hrmdocumenttoprovider', 'hrmsubclass', 'dataexport',
+        'hrmcategory', 'hrmdocument', 'hrmdocumentsubclass',
+        'hrmdocumenttodemographic', 'hrmdocumenttoprovider', 'dataexport',
     )),
     ('update-2011-06-19.sql', 'oscar', '', (
         'demographic.patient_status_date',
@@ -2028,7 +2028,7 @@ SCHEMA_PATCHES = (
     ('update-2011-06-29.sql', 'oscar', '', ('casemgmt_note_link.other_id',)),
     ('update-2011-07-12.sql', 'oscar', '', ('flowsheetusercreated',)),
     ('update-2011-07-19.sql', 'oscar', '', (
-        'hrmdocument.hrmcategoryid', 'hrmcategory',
+        'hrmdocument.hrmcategoryid', 'hrmcategory.subclassnamemnemonic',
     )),
     ('update-2011-07-26.sql', 'oscar', '', ('issue.sortorderid',)),
     ('update-2011-07-27.sql', 'oscar', '', (
@@ -2051,7 +2051,7 @@ SCHEMA_PATCHES = (
         'demographic.roster_termination_reason',
         'demographicarchive.roster_termination_reason',
     )),
-    ('update-2011-10-20.sql', 'oscar', '', ('formlabreq10',)),
+    ('update-2011-10-20.sql', 'oscar', 'on', ('formlabreq10',)),
     ('update-2011-10-21.sql', 'oscar', '', ('phrverification',)),
     ('update-2011-10-23.sql', 'oscar', '', ('document.sourcefacility',)),
     ('update-2011-10-24.sql', 'oscar', '', (
@@ -2119,7 +2119,7 @@ SCHEMA_PATCHES = (
     ('update-2012-03-21.sql', 'oscar', '', (
         'appointmentarchive.creatorsecurityid',
     )),
-    ('update-2012-03-26.sql', 'oscar', '', ('batch_billing',)),
+    ('update-2012-03-26.sql', 'oscar', 'on', ('batch_billing',)),
     ('update-2012-03-27.sql', 'oscar', '', (
         'appointment.bookingsource', 'appointmentarchive.bookingsource',
     )),
@@ -2141,7 +2141,7 @@ SCHEMA_PATCHES = (
     ('update-2012-04-16.sql', 'oscar', '', ('vacancy_template',)),
     ('update-2012-04-24.sql', 'oscar', '', (
         'criteria_type', 'criteria_type_option', 'criteria',
-        'criteria_selection_option',
+        'criteria_selection_option', 'vacancy',
     )),
     ('update-2012-04-29.sql', 'oscar', '', ('mygroupaccessrestriction',)),
     ('update-2012-05-06.sql', 'oscar', '', (
@@ -2159,14 +2159,11 @@ SCHEMA_PATCHES = (
         'billingreferral.country',
     )),
     ('update-2012-05-09.sql', 'oscar', '', ('episode',)),
-    ('update-2012-05-18.sql', 'oscar', '', (
-        'billing_on_payment', 'billing_on_ext.payment_id',
-    )),
+    ('update-2012-05-18.sql', 'oscar', '', ('billing_on_payment',)),
     ('update-2012-05-21.1.sql', 'oscar', '', ('formonarenhanced',)),
-    ('update-2012-05-29.sql', 'oscar', 'on', (
-        'formonar.pg1_labextra1name', 'formonar.pg1_labextra1value',
-        'formonar.pg2_labextra1name', 'formonar.pg2_labextra1value',
-        'formonar.pg1_commentsar1_2', 'formonar.pg1_lockpage',
+    ('update-2012-05-29.sql', 'oscar', '', (
+        'vacancy.id', 'vacancy.templateid', 'vacancy.dateclosed',
+        'vacancy.reasonclosed', 'vacancy.emailnotificationaddressescsv',
     )),
     ('update-2012-05-30-hsfo2.sql', 'oscar', '', (
         'form_hsfo2_visit', 'hsfo2_patient', 'hsfo2_system',
@@ -2202,7 +2199,9 @@ SCHEMA_PATCHES = (
         'providerpreference.erxusername', 'providerpreference.erxpassword',
         'providerpreference.erxfacility', 'providerpreference.erxtrainingmode',
     )),
-    ('update-2012-06-29.sql', 'oscar', '', ('vacancy',)),
+    ('update-2012-06-29.sql', 'oscar', '', (
+        'vacancy.wlprogramid', 'vacancy.datecreated',
+    )),
     ('update-2012-07-06.sql', 'oscar', '', ('mygroup.default_billing_form',)),
     ('update-2012-07-10.sql', 'oscar', '', ('formonarenhanced.sent_to_born',)),
     ('update-2012-07-11.sql', 'oscar', '', ('pagemonitor.pageid',)),
@@ -2214,7 +2213,7 @@ SCHEMA_PATCHES = (
         'eyeform_macro_def', 'eyeform_macro_billing',
     )),
     ('update-2012-08-09.sql', 'oscar', '', ('formintakehx',)),
-    ('update-2012-08-23.sql', 'oscar', '', ('billing_on_premium',)),
+    ('update-2012-08-23.sql', 'oscar', 'on', ('billing_on_premium',)),
     ('update-2012-09-18.sql', 'oscar', '', ('formcounseling',)),
     ('update-2012-09-28.sql', 'oscar', '', ('formnoshowpolicy',)),
     ('update-2012-10-01.sql', 'oscar', '', (
@@ -2222,11 +2221,12 @@ SCHEMA_PATCHES = (
     )),
     ('update-2012-10-17.sql', 'oscar', '', ('workflow',)),
     ('update-2012-10-19.sql', 'oscar', '', ('formselfassessment',)),
-    ('update-2012-10-22.sql', 'oscar', '', ('frm_labreq_preset',)),
-    ('update-2012-10-23.sql', 'oscar', '', (
+    ('update-2012-10-22.sql', 'oscar', 'on', ('frm_labreq_preset',)),
+    ('update-2012-10-23.sql', 'oscar', 'on', (
         'formlabreq10.patientchartno', 'formlabreq07.patientchartno',
     )),
-    ('update-2012-10-25.sql', 'oscar', '', ('formpositionhazard',)),
+    ('update-2012-10-25.sql', 'oscar', 'on', ('formpositionhazard',)),
+    ('update-2012-10-31.sql', 'oscar', '', ('validations.maxvalue1',)),
     ('update-2012-11-09.sql', 'oscar', '', (
         'vacancy.vacancyname', 'vacancy_client_match',
     )),
@@ -2253,8 +2253,7 @@ SCHEMA_PATCHES = (
         'vacancy_client_match.proportion',
     )),
     ('update-2013-01-30.sql', 'oscar', '', ('default_issue',)),
-    ('update-2013-02-01.sql', 'oscar', '', ('validations',)),
-    ('update-2013-02-02.sql', 'oscar', '', ('formlabreq10.letterhead',)),
+    ('update-2013-02-02.sql', 'oscar', 'on', ('formlabreq10.letterhead',)),
     ('update-2013-02-22.sql', 'oscar', '', (
         'facility.assignnewvacancyticklerprovider',
         'facility.assignnewvacancyticklerdemographic',
@@ -2509,9 +2508,7 @@ SCHEMA_PATCHES = (
         'hrmdocument.recipientid', 'hrmdocument.recipientproviderno',
         'hrmdocument.subclassname', 'hrmlogentry',
     )),
-    ('update-2019-03-12.sql', 'later', '', (
-        'olisproviderpreferences.lastrun', 'olisresults', 'olisquerylog',
-    )),
+    ('update-2019-03-12.sql', 'later', '', ('olisresults', 'olisquerylog')),
     ('update-2019-03-28.sql', 'later', '', (
         'groupmembers_tbl.facilityid',
         'groupmembers_tbl.destinationfacilityid',
