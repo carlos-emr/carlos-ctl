@@ -52,7 +52,7 @@ from typing import (Callable, Dict, Iterator, List, Optional,
 
 from . import (o19_preflight, o19billing, o19bundle, o19debug, o19digest, o19docs,
                o19etl, o19host, o19ledger, o19manifest, o19map_props, o19map_schema,
-               o19report, o19sql, o19sources, schema_contract)
+               o19payments, o19report, o19sql, o19sources, schema_contract)
 from .util import (die, genpw, genrandom, log, run, warn)
 
 #: The deployment this import runs on. Every substrate question -- where
@@ -2119,6 +2119,12 @@ def run_p2(ctx) -> Dict:
             report["findings"].append(o19_preflight.finding(
                 "historical-billing-filenames", o19_preflight.ADVISORY, line,
                 "See billing-files-details.txt for the source files and generation IDs."))
+    if o19payments.staged(staged_tables):
+        target_tables = o19etl.schema_tables(query, ctx["target_db"])
+        for problem in o19payments.manifest_problems(o19map_schema.TABLES, staged_tables, target_tables):
+            report["findings"].append(o19_preflight.finding(
+                "billing-payments-package-contract", o19_preflight.BLOCKER,
+                "the installed application manifest lacks the OSCAR 19 payment conversion", problem))
     has_consent = any(name.lower() == o19etl.CONSENT_TABLE.lower()
                       for name in staged_tables)
     if (has_consent and (not consent or consent.get("class") != "copy"
@@ -2507,6 +2513,11 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
     # accepted content differences: cleanup would otherwise lose originals.
     ok.extend(billing_ok)
     bad.extend(billing_bad)
+    # converted OSCAR 19 payments: the helpers the copy read, re-proven
+    payments_ok, payments_bad = o19payments.verify(
+        ctx["query"], STAGING_SCHEMA, archive, src_info, dst_info, o19map_schema.TABLES)
+    ok.extend(payments_ok)
+    bad.extend(payments_bad)
     # the KEYS of every differing row, for the private details file. A
     # primary key joins straight back to a patient, an appointment or a
     # bill, so the report gets the count and this file gets the keys.
@@ -2961,6 +2972,7 @@ def import_report(ctx, progress: Dict, parity_ok: Sequence[str],
              for column, count in sorted(retained_text.items())]))
     for title, key in (("surrogate ids reassigned on merge", "idmap"),
                        ("historical billing filenames and file reconciliation", "billing"),
+                       ("OSCAR 19 correction-page payments", o19payments.REPORT),
                        ("dangling foreign keys in the source", "fk"),
                        ("consent records (one live record per "
                         "patient and consent type)", "consent"),
