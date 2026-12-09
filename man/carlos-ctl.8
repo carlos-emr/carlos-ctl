@@ -952,6 +952,12 @@ it),
 .B carry-credentials
 (the dump carries live OAuth consumer secrets or signing keys, copied
 verbatim; rotate or verify them before go-live),
+.B locked-notes
+(the dump has notes OSCAR 19 locked with a password. CARLOS has no note
+lock, so after cutover those notes are readable by everyone who can read
+the chart. Each note, its locked flag and its old plain-text password are
+copied unchanged and nothing is encrypted or lost; agree this with the
+clinic before accepting),
 .B content-transfer
 (the restored staging schema does not match the content digests the
 clinic took before the dump \(em a broken dump, transfer or restore,
@@ -1025,9 +1031,10 @@ takes its own flags \(em
 .BR \-\-accept ", " \-\-json " and " \-\-digests
 \(em not this verb's, and its
 .B \-\-accept
-knows only the eight classes an assessment can acknowledge: archived\-forms,
+knows only the nine classes an assessment can acknowledge: archived\-forms,
 unknown\-as\-archive, olis\-gone, dropped\-columns, carry\-credentials,
-charset\-repair, keep\-unrepairable\-text and appointment\-status\-codes.
+charset\-repair, keep\-unrepairable\-text, appointment\-status\-codes and
+locked\-notes.
 .B \-\-digests
 .I PATH
 writes a content digest of every table (0600) for the clinic to ship in

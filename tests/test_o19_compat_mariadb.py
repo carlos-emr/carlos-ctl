@@ -549,6 +549,7 @@ class TestO19Compatibility(unittest.TestCase):
         self.assertEqual(count, 1)
         self.assertTrue(findings[0]["id"].startswith("B4-"))
         self.assertEqual(findings[0]["severity"], pf.BLOCKER)
+        self.assertEqual(findings[0]["accept"], pf.LOCKED_NOTES_ACCEPT)
 
     def test_locked_literal_NULL_password_remains_blocked(self):
         # Upstream accepts any nonblank password and compares it literally.
