@@ -515,16 +515,61 @@ class TestVerdicts(unittest.TestCase):
                       "dropped-columns", "olis-gone", "charset-repair"])
         self.assertEqual(report["verdict"], "no-go")
 
-    def test_locked_notes_are_a_hard_no_go(self):
+    def locked_note_db(self, count=3):
+        return FakeDb(base_tables(),
+                      where_counts={("casemgmt_note", "locked = '1'"): count})
+
+    def test_locked_notes_stop_the_import_until_the_clinic_accepts_them(self):
+        report = pf.run_checks(self.locked_note_db(), properties=clean_props())
+        self.assertEqual(report["verdict"], "go-with-acknowledgements")
+        self.assertEqual(report["exit_code"], 1)
+        self.assertEqual(report["required_accepts"], ["locked-notes"])
+        finding = {f["id"]: f for f in report["findings"]}["B4-encrypted-notes"]
+        self.assertEqual(finding["severity"], pf.BLOCKER)
+        self.assertEqual(finding["accept"], pf.LOCKED_NOTES_ACCEPT)
+        self.assertEqual(finding["data"], {"locked_notes": 3})
+        self.assertIn("3 locked casemgmt note(s)", finding["title"])
+
+    def test_the_locked_note_finding_says_what_carlos_will_do_with_them(self):
+        report = pf.run_checks(self.locked_note_db(), properties=clean_props())
+        finding = {f["id"]: f for f in report["findings"]}["B4-encrypted-notes"]
+        detail = " ".join(finding["detail"].split())
+        # the operator is told, before accepting, what the clinic is agreeing to
+        self.assertIn("CARLOS cannot lock a note", detail)
+        self.assertIn("everyone who can read the patient's notes", detail)
+        self.assertIn("locked flag and its old password unchanged", detail)
+        self.assertIn("--accept locked-notes", pf.render_text(report))
+
+    def test_accepting_locked_notes_acknowledges_the_blocker(self):
+        report = pf.run_checks(self.locked_note_db(), properties=clean_props(),
+                               accepted=["locked-notes"])
+        self.assertEqual(report["verdict"], "go")
+        self.assertEqual(report["exit_code"], 0)
+        self.assertIn("B4-encrypted-notes", report["acknowledged"])
+        self.assertEqual(report["required_accepts"], [])
+
+    def test_no_other_sign_off_clears_locked_notes(self):
+        others = [i for i in pf.ACCEPT_IDS if i != "locked-notes"]
+        report = pf.run_checks(self.locked_note_db(), properties=clean_props(),
+                               accepted=others)
+        self.assertEqual(report["verdict"], "go-with-acknowledgements")
+        self.assertEqual(report["required_accepts"], ["locked-notes"])
+
+    def test_accepting_locked_notes_clears_nothing_else(self):
         props = clean_props()
-        report = pf.run_checks(
-            FakeDb(base_tables(),
-                   where_counts={("casemgmt_note",
-                                  "locked = '1'"): 3}),
-            properties=props)
+        props["ldap.enabled"] = "true"
+        report = pf.run_checks(self.locked_note_db(), properties=props,
+                               accepted=["locked-notes"])
         self.assertEqual(report["verdict"], "no-go")
-        ids = {f["id"]: f for f in report["findings"]}
-        self.assertEqual(ids["B4-encrypted-notes"]["severity"], pf.BLOCKER)
+        report = pf.run_checks(FakeDb(base_tables(formONAR=12)),
+                               properties=clean_props(), accepted=["locked-notes"])
+        self.assertEqual(report["required_accepts"], ["archived-forms"])
+
+    def test_a_chart_without_locked_notes_needs_no_sign_off(self):
+        report = pf.run_checks(self.locked_note_db(0), properties=clean_props())
+        self.assertEqual(report["verdict"], "go")
+        self.assertNotIn("B4-encrypted-notes",
+                         {f["id"] for f in report["findings"]})
 
     def test_stock_note_password_property_alone_is_not_a_blocker(self):
         # casemgmt.note.password.enabled=true is the shipped O19 default:
@@ -547,7 +592,7 @@ class TestVerdicts(unittest.TestCase):
                           "olis-gone", "dropped-columns",
                           "carry-credentials", "charset-repair",
                           "keep-unrepairable-text",
-                          "appointment-status-codes"})
+                          "appointment-status-codes", "locked-notes"})
 
     def test_ambiguous_oauth_identifiers_are_not_clearable_by_credential_acceptance(self):
         report = pf.run_checks(FakeDb(base_tables(ServiceAccessToken=2),

@@ -22,6 +22,11 @@ carlos-ctl (1.4.0) resolute; urgency=medium
     nullability the copy would fill or empty, text not in utf8mb4, or a
     generated column, which no copy can write. Require ETL contract 8
     before continuing a partial copy.
+  * Let an operator import charts that have locked notes. The preflight no
+    longer stops with no way forward: it reports how many notes are locked,
+    says that CARLOS has no note lock and shows these notes to everyone who
+    can read the chart, and clears with --accept locked-notes. The notes,
+    their locked flag and their old passwords are copied unchanged.
 
  -- CARLOS EMR Maintainers <michael@maplecreekmedical.ca>  Tue, 08 Dec 2026 17:42:38 -0500
 

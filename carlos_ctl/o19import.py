@@ -78,6 +78,7 @@ ACCEPT_CLASSES = (
     o19docs.MISSING_DOCUMENTS_ACCEPT,
     o19_preflight.KEEP_UNREPAIRABLE_TEXT,
     o19_preflight.APPOINTMENT_STATUS_ACCEPT,
+    o19_preflight.LOCKED_NOTES_ACCEPT,
     o19billing.LATEST_GENERATION_ACCEPT,
     # M22 content integrity: a DISAGREEMENT and a GAP are separate
     # sign-offs. The first says the bytes differ from what the clinic
