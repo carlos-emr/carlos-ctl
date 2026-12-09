@@ -37,7 +37,7 @@ import time
 from contextlib import nullcontext
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from . import o19billing, o19debug, o19digest, o19map_schema, o19_preflight, o19payments, schema_contract
+from . import o19billing, o19debug, o19digest, o19map_schema, o19_preflight, schema_contract
 from .util import sql_escape, warn
 
 # Version 7 requires consent approval before copy and explicit administrative role grants.
@@ -4116,8 +4116,6 @@ def etl_precheck_problems(ctx, plain, query, src_schema: str,
     problems.extend(unknown_manifest_classes(o19map_schema.TABLES))
     problems.extend(o19billing.precheck(query, src, dst_info, src_info, effective,
                                       province=ctx.get("province", "on")))
-    # OSCAR 19 correction-page payments are converted through the manifest
-    problems.extend(o19payments.precheck(src_info, dst_info, effective))
     # only a ranked COPY applies the rule: a merge never builds the
     # helper, so a Consent entry of any other shape is refused too
     consent = effective.get(CONSENT_TABLE)
@@ -5614,8 +5612,6 @@ def run_etl(ctx, make_password_hash: Callable[[], Tuple[str, str, str]]):
                 o19billing.prepare(run, table, entry, tstate, dcols, billing_plan)
                 if billing_plan is not None:
                     entry = dict(entry, **{o19billing.GENERATION_FILES: True})
-            if table in o19payments.TABLES and o19payments.active(src_info, dst_info, effective):
-                o19payments.prepare(run, table, entry, tstate)
             ranked = table == CONSENT_TABLE and consent_live_ranked(entry)
             if ranked:
                 etl_consent_live(run, entry, tstate, dcols)
