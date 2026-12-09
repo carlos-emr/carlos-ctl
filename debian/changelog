@@ -1,3 +1,30 @@
+carlos-ctl (1.4.0) resolute; urgency=medium
+
+  * Name the OSCAR line and patch level a source schema shows in a new
+    informational preflight finding.
+  * Copy a source column the OSCAR 19 map lacks into CARLOS's same-named
+    column when the manifest marks it adaptive and CARLOS's column takes
+    every value the source declaration allows, unchanged: no wider type
+    (a SMALLINT is not copied into a TINYINT), no NULL where CARLOS cannot
+    keep one, and no date where a zero date would become NULL. List the
+    others for a ruling and archive them as before.
+  * Write an adaptation ledger at P2 with the decision for every staged table
+    and for every column of a copied or merged table that is not a routine
+    copy. A ledger that cannot be read, written or summarised in report.txt
+    is logged and never stops P2, which records its verdict first. Write it
+    only when the workspace keeps 16 MiB free after it for the rest of P2,
+    and retire an interrupted write's files at cleanup.
+  * Log adaptive columns on the console, in report.txt and in
+    import-debug.jsonl like the rest of the import, showing a declared ENUM
+    or SET by its kind and member count. Report any the target declares
+    otherwise than the manifest, and refuse before P4's first write one
+    whose declaration there would change a value: a narrower type, a
+    nullability the copy would fill or empty, text not in utf8mb4, or a
+    generated column, which no copy can write. Require ETL contract 8
+    before continuing a partial copy.
+
+ -- CARLOS EMR Maintainers <michael@maplecreekmedical.ca>  Tue, 08 Dec 2026 17:42:38 -0500
+
 carlos-ctl (1.3.9) resolute; urgency=medium
 
   * Recognize reviewed pre-copy transitions that add an index. Require the
