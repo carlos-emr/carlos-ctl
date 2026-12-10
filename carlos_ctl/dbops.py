@@ -1164,6 +1164,11 @@ def cmd_demo_data(argv) -> int:
             "only after fixing the cause (without the marker a re-run will "
             "refuse on the populated database).")
 
+    # The document files are copied before the conversion: a conversion that
+    # fails must not strand the demo half set up (a re-run takes the
+    # already-loaded path above, which seeds files but converts nothing).
+    _demo_seed_document_files()
+
     from . import phones  # late: phones imports this module
     if phones.feature() is not None:
         # The dump predates the stored form; convert it now that the marker
@@ -1172,11 +1177,11 @@ def cmd_demo_data(argv) -> int:
             phones.run_conversion("convert", "demo-data",
                                   clinic_prefix=phones.deployed_prefix())
         except SystemExit:
-            warn("the demonstration data is loaded but its phone numbers were "
-                 "not converted; run `carlos-ctl phone-convert`")
+            warn("the demonstration data and its document files are loaded, "
+                 "but its phone numbers were not converted. Nothing else "
+                 "remains: run `carlos-ctl phone-convert` (re-running "
+                 "demo-data would not convert them).")
             raise
-
-    _demo_seed_document_files()
 
     log("demonstration dataset loaded: ~3000 FAKE- patients, demo providers, "
         "60 fake referral specialists, and synthetic Administration fixtures.")

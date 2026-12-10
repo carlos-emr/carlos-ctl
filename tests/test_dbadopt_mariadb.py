@@ -146,6 +146,7 @@ class TestSeedMovesMariaDB(unittest.TestCase):
                 mock.patch.object(dbadopt.config, "load", return_value=mock.Mock(
                     db_name=self.database, schema_province="on")), \
                 mock.patch.object(dbadopt.dbops, "db_root", self.db_root), \
+                mock.patch.object(dbadopt.phones, "feature", return_value=None), \
                 mock.patch.object(dbadopt, "_run_script") as mutate, \
                 mock.patch.object(dbadopt.dbops, "run_flyway") as stamp, \
                 contextlib.redirect_stdout(output):

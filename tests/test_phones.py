@@ -506,7 +506,8 @@ class DemoDataPhonesTest(unittest.TestCase):
                 mock.patch.object(dbops, "run_flyway", return_value=0), \
                 mock.patch.object(dbops, "_demo_assemble_stream"), \
                 mock.patch.object(dbops, "db_root", side_effect=fake_db_root), \
-                mock.patch.object(dbops, "_demo_seed_document_files"), \
+                mock.patch.object(dbops, "_demo_seed_document_files",
+                                  side_effect=lambda: events.append("seed")), \
                 mock.patch.object(dbops, "log", side_effect=lambda m: events.append("log")), \
                 mock.patch.object(dbops, "warn", side_effect=self.warnings.append), \
                 mock.patch.object(phones, "feature",
@@ -527,7 +528,8 @@ class DemoDataPhonesTest(unittest.TestCase):
         self.assertEqual(converts[0][1:3], ("convert", "demo-data"))
         self.assertEqual(converts[0][3], {"clinic_prefix": "604-"})
         at = self.events.index(converts[0])
-        self.assertLess(self.events.index("marker"), at)
+        self.assertLess(self.events.index("marker"), self.events.index("seed"))
+        self.assertLess(self.events.index("seed"), at)
         self.assertEqual(self.events[at + 1:].count("log"), 2)
 
     def test_demo_data_already_loaded_runs_nothing(self):
@@ -544,6 +546,8 @@ class DemoDataPhonesTest(unittest.TestCase):
         self._invoke(conversion_fails=True)
         self.assertEqual(self.code, 1)
         self.assertTrue(any("carlos-ctl phone-convert" in w for w in self.warnings))
+        self.assertIn("seed", self.events)
+        self.assertNotIn("log", self.events[self.events.index("seed"):])
 
 
 if __name__ == "__main__":

@@ -629,6 +629,9 @@ class TestDryRunDrivesTheWholePlan(unittest.TestCase):
             mock.patch.object(dbadopt, "_client", fake_client),
             mock.patch.object(dbadopt, "need_root"),
             mock.patch.object(dbadopt.dbops, "require_db_root"),
+            # Independent of whether the manifest in use carries the phone
+            # conversion marker: these tests are about the adoption itself.
+            mock.patch.object(dbadopt.phones, "feature", return_value=None),
             mock.patch.object(dbadopt.dbops, "run_flyway",
                               side_effect=AssertionError("dry run must not stamp")),
             mock.patch.object(dbadopt, "MIGRATION_ROOT", REPO_MIGRATIONS),
@@ -778,12 +781,28 @@ class TestDbBaselinePhoneCounts(unittest.TestCase):
 
     @unittest.skipUnless(os.path.isdir(REPO_MIGRATIONS), "source checkout only")
     def test_db_baseline_without_the_marker_is_unchanged(self):
-        with_marker = self._run(["--dry-run"], feature=False)
-        self.conversion.assert_not_called()
-        self.assertNotIn("phone", with_marker)
-        printed = self._run([], feature=False)
-        self.assertIn("adopted. Now run: carlos-ctl db-migrate\n", printed)
-        self.assertNotIn("phone", printed)
+        # The whole transcript, as it was before the phone code existed. Only
+        # the counts depend on the migrations in the checkout, so digits are
+        # normalised; every word and line break is pinned.
+        golden = {
+            "--dry-run": (
+                "carlos-ctl: genesis: N table(s), N column(s) from "
+                "VN__baseline_schema.sql, VN.N.N__on_schema.sql\n"
+                "carlos-ctl: PLAN: N reconciliation statement(s) would run (N "
+                "genesis column(s) are missing today), then 'flyway baseline'. "
+                "Nothing was changed.\n"),
+            "": (
+                "carlos-ctl: genesis: N table(s), N column(s) from "
+                "VN__baseline_schema.sql, VN.N.N__on_schema.sql\n"
+                "carlos-ctl: reconciled: N table(s) and N column(s) added; N "
+                "table(s) checked\n"
+                "carlos-ctl: adopted. Now run: carlos-ctl db-migrate\n"),
+        }
+        for flag, expected in golden.items():
+            with self.subTest(flag=flag):
+                printed = self._run([flag] if flag else [], feature=False)
+                self.conversion.assert_not_called()
+                self.assertEqual(re.sub(r"\d+", "N", printed), expected)
 
     @unittest.skipUnless(os.path.isdir(REPO_MIGRATIONS), "source checkout only")
     def test_db_baseline_stamp_only_launches_nothing(self):
