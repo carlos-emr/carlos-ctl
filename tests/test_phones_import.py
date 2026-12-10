@@ -55,12 +55,22 @@ class _Base(unittest.TestCase):
             fh.write("phoneprefix = 604-\n")
         self.queries = []
         self.host = _Host()
-        self.state_saved = []
+        self.run_rows = []
+        # every launch writes one run row, as the real conversion does
+        launch = self.host.phone_conversion
+
+        def launch_and_record(mode, route, **kw):
+            self.run_rows.append(7 + len(self.run_rows))
+            return launch(mode, route, **kw)
+
+        self.host.phone_conversion = launch_and_record
 
     def query(self, sql, db=None):
         self.queries.append(sql)
         if RUN_ID_SQL in sql:
-            return [["7"]]
+            # the first import run is the converting one
+            assert "MIN(id)" in sql, sql
+            return [[str(min(self.run_rows))]] if self.run_rows else [["NULL"]]
         return [["12"]]
 
     def ctx(self, **extra):
@@ -190,6 +200,9 @@ class RunPhonesTest(_Base):
         self.assertEqual(len(self.host.calls), 2)
         a = first["state"]["phases"]["phones"]
         b = again["state"]["phases"]["phones"]
+        # the repeat added an empty run row; the ledger still names the first
+        self.assertEqual(self.run_rows, [7, 8])
+        self.assertEqual(b["run_id"], 7)
         self.assertEqual((a["run_id"], a["appended"]), (b["run_id"], b["appended"]))
 
     def test_dev_target_is_not_converted_and_says_so(self):
@@ -199,11 +212,15 @@ class RunPhonesTest(_Base):
         self.assertEqual(self.host.calls, [])
         self.assertNotIn("phones", ctx["state"]["phases"])
         self.assertIn("NOT converted", self.err.getvalue())
+        self.assertIn("legacy form", self.err.getvalue())
+        self.assertIn("No carlos-ctl command", self.err.getvalue())
+        self.assertNotIn("phone-convert", self.err.getvalue())
         self.append.assert_called_once()
 
     def test_failed_launch_leaves_no_ledger_entry(self):
         ctx = self.ctx()
         self.host.phone_conversion = mock.Mock(side_effect=SystemExit(1))
+        self.run_rows = []
         with self.patched(), self.assertRaises(SystemExit):
             o19import.run_phones(ctx)
         self.assertNotIn("phones", ctx["state"]["phases"])
@@ -263,7 +280,7 @@ class HelpersTest(unittest.TestCase):
 class VerbOrderTest(unittest.TestCase):
     """The real `_cmd_import_o19` with every phase faked."""
 
-    BASE = ["--mariadb-arg=--protocol=socket", "--skip-documents",
+    BASE = ["--skip-documents",
             "--admin-user", "brk", "--dump", "/x", "--properties", "/y"]
 
     def setUp(self):
@@ -273,8 +290,11 @@ class VerbOrderTest(unittest.TestCase):
         self.addCleanup(o19import._WORKSPACE_LOCK.clear)
         self.events = []
 
-    def run_verb(self, argv, section, dry_run=False):
-        ctx = {"state_dir": self.root, "state": {"phases": {}},
+    def run_verb(self, argv, section, dry_run=False, state=None):
+        if state is not None:
+            o19import.save_state(os.path.join(self.root, "ws"), state)
+        ctx = {"state_dir": os.path.join(self.root, "ws"),
+               "state": dict(state or {"phases": {}}),
                "province": "on", "dev_target": False, "dry_run": dry_run,
                "query": mock.Mock(), "target_db": "carlos",
                "properties": "/y", "local_area_code": None}
@@ -295,7 +315,14 @@ class VerbOrderTest(unittest.TestCase):
             stack.enter_context(mock.patch.object(
                 phones, "feature", return_value=section))
             stack.enter_context(mock.patch.object(
-                o19import, "_make_ctx", return_value=ctx))
+                o19import.os, "geteuid", return_value=0))
+
+            def make_ctx(args, import_mode):
+                self.args = args
+                ctx["local_area_code"] = args.local_area_code
+                return ctx
+            stack.enter_context(mock.patch.object(
+                o19import, "_make_ctx", side_effect=make_ctx))
             stack.enter_context(mock.patch.object(
                 o19import, "webapp_running_refusal", return_value=None))
             for name in ("run_p0", "run_p3", "run_p1", "run_p4", "run_p5",
@@ -342,6 +369,64 @@ class VerbOrderTest(unittest.TestCase):
         self.assertNotIn(code, (0, None))
         self.assertIn("not an area code", message)
         self.assertEqual(self.events, [])
+
+    def test_dev_target_refuses_an_area_code_before_anything_runs(self):
+        for flag in (["--dev-target"], ["--mariadb-arg=--protocol=socket"]):
+            with self.subTest(flag=flag):
+                self.events.clear()
+                code, message = self.run_verb(
+                    self.BASE + flag + ["--local-area-code", "604"], SECTION)
+                self.assertNotIn(code, (0, None))
+                self.assertIn("cannot be used with --dev-target", message)
+                self.assertEqual(self.events, [])
+
+    def test_the_area_code_is_recorded_when_the_import_starts(self):
+        self.run_verb(self.BASE + ["--local-area-code", "604"], SECTION)
+        saved = o19import.load_state(os.path.join(self.root, "ws"))
+        self.assertEqual(saved["phone_area_code"], "604")
+
+    def test_no_area_code_records_none(self):
+        self.run_verb(self.BASE, SECTION)
+        saved = o19import.load_state(os.path.join(self.root, "ws"))
+        self.assertNotIn("phone_area_code", saved)
+
+    def test_a_dry_run_records_nothing(self):
+        self.run_verb(self.BASE + ["--dry-run", "--local-area-code", "604"],
+                      SECTION, dry_run=True)
+        saved = o19import.load_state(os.path.join(self.root, "ws"))
+        self.assertNotIn("phone_area_code", saved)
+
+    RUNNING = {"phases": {"backup": {"status": "done"}},
+               "phone_area_code": "604", "accepted": [], "inputs": {}}
+
+    def test_resume_without_the_option_uses_the_recorded_area_code(self):
+        code, _ = self.run_verb(self.BASE + ["--resume"], SECTION,
+                                state=dict(self.RUNNING))
+        self.assertEqual(code, 0)
+        self.assertEqual(self.args.local_area_code, "604")
+
+    def test_resume_with_the_same_area_code_continues(self):
+        code, _ = self.run_verb(
+            self.BASE + ["--resume", "--local-area-code", "604"], SECTION,
+            state=dict(self.RUNNING))
+        self.assertEqual(code, 0)
+
+    def test_resume_with_a_conflicting_area_code_dies_before_any_phase(self):
+        code, message = self.run_verb(
+            self.BASE + ["--resume", "--local-area-code", "416"], SECTION,
+            state=dict(self.RUNNING))
+        self.assertNotIn(code, (0, None))
+        self.assertIn("differs from the 604 recorded", message)
+        self.assertEqual(self.events, [])
+
+    def test_a_fresh_start_over_a_failed_one_takes_the_new_area_code(self):
+        # state with no phase is not a run: nothing carries over
+        code, _ = self.run_verb(
+            self.BASE + ["--local-area-code", "416"], SECTION,
+            state={"phases": {}, "phone_area_code": "604", "accepted": [],
+                   "inputs": {}})
+        self.assertEqual(code, 0)
+        self.assertEqual(self.args.local_area_code, "416")
 
     def test_parser_takes_the_area_code_for_an_import_only(self):
         args = o19import._parser("x", import_mode=True).parse_args(

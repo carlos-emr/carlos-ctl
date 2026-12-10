@@ -2725,7 +2725,8 @@ def run_phones(ctx) -> None:
 
     The conversion runs inside the deployed CARLOS against its own database,
     so a --dev-target import (another database) is never converted and says
-    so. The ledger records the run id and the rows the step added as read
+    so. The run id is the FIRST import run: every launch writes a run row,
+    and a repeat after a crash adds an empty one. The ledger records the run id and the rows the step added as read
     back from the database, never from the report, so a resumed import finds
     them again; a repeated launch changes nothing (contract, route
     `import`), which is what makes re-running an unfinished step safe."""
@@ -2737,8 +2738,9 @@ def run_phones(ctx) -> None:
         return
     if ctx["dev_target"]:
         message = ("phone numbers NOT converted: --dev-target imports into a "
-                   "database the deployed CARLOS does not use. Run "
-                   "`carlos-ctl phone-convert` against the real database.")
+                   "database the deployed CARLOS does not use, so its phone "
+                   "numbers stay in their legacy form. No carlos-ctl command "
+                   "converts a development target.")
         warn(message)
         report_append(ctx["state_dir"], "Phone numbers", message)
         return
@@ -2749,7 +2751,7 @@ def run_phones(ctx) -> None:
         stale_tables=stale)
     query, target = ctx["query"], ctx["target_db"]
     archive = section.get("archive_table") or "phone_number_original"
-    rows = query("SELECT MAX(id) FROM `{0}`.`{1}` WHERE kind='run' "
+    rows = query("SELECT MIN(id) FROM `{0}`.`{1}` WHERE kind='run' "
                  "AND route='import'".format(target, archive))
     run_id = rows[0][0] if rows and rows[0] else None
     if not (isinstance(run_id, str) and run_id.isdigit()):
@@ -5113,6 +5115,11 @@ def _cmd_import_o19(argv) -> int:
             die(str(exc))
     if args.local_area_code is not None:
         # before any phase: a bad value must never cost a half-run import
+        if args.dev_target or args.mariadb_arg:
+            die("--local-area-code cannot be used with --dev-target: the "
+                "phone conversion runs in the deployed CARLOS against its "
+                "own database, so a development target's phone numbers "
+                "cannot be converted by any carlos-ctl command")
         if phones.feature() is None:
             die("the installed CARLOS has no phone conversion, so "
                 "--local-area-code has nothing to do; upgrade CARLOS first")
@@ -5128,6 +5135,19 @@ def _cmd_import_o19(argv) -> int:
         state, args.resume, etl_started(HOST.state_dir))
     if refusal:
         die(refusal)
+    # the area code belongs to the run, not to the invocation: a --resume
+    # that omits it continues with the recorded one, and one that names a
+    # different one is refused rather than guessed at. State holding no
+    # phase is not a run (a dry run or a failed start), so nothing carries.
+    recorded_area = (state.get("phone_area_code")
+                     if set(state.get("phases", {})) - {"stage"} else None)
+    if (args.local_area_code and recorded_area
+            and args.local_area_code != recorded_area):
+        die("--local-area-code {0} differs from the {1} recorded when this "
+            "import started; resume with {1} (or without the option)"
+            .format(args.local_area_code, recorded_area))
+    if not args.local_area_code and recorded_area:
+        args.local_area_code = recorded_area
     if not args.dry_run:
         refusal = webapp_running_refusal()
         if refusal:
@@ -5145,6 +5165,13 @@ def _cmd_import_o19(argv) -> int:
     log("import-o19 (experimental) — manifest {0}, province {1}{2}".format(
         o19map_schema.SCHEMA_MAP_VERSION, ctx["province"],
         ", DEV TARGET" if ctx["dev_target"] else ""))
+    if not args.dry_run and ctx["state"].get("phone_area_code") != args.local_area_code:
+        # a three-digit area code is configuration, not PHI
+        if args.local_area_code:
+            ctx["state"]["phone_area_code"] = args.local_area_code
+        else:
+            ctx["state"].pop("phone_area_code", None)
+        save_state(ctx["state_dir"], ctx["state"])
 
     run_p0(ctx)
     if not args.dry_run:
