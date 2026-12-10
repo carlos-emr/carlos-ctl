@@ -5165,7 +5165,8 @@ def _cmd_import_o19(argv) -> int:
     log("import-o19 (experimental) — manifest {0}, province {1}{2}".format(
         o19map_schema.SCHEMA_MAP_VERSION, ctx["province"],
         ", DEV TARGET" if ctx["dev_target"] else ""))
-    if not args.dry_run and ctx["state"].get("phone_area_code") != args.local_area_code:
+    if (not args.dry_run and (args.local_area_code or state.get("phone_area_code"))
+            and ctx["state"].get("phone_area_code") != args.local_area_code):
         # a three-digit area code is configuration, not PHI
         if args.local_area_code:
             ctx["state"]["phone_area_code"] = args.local_area_code
