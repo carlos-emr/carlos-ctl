@@ -15,7 +15,7 @@ import os
 import sys
 from typing import List, Optional
 
-from . import config, dbadopt, dbops, provision, util, validate, waf
+from . import config, dbadopt, dbops, phones, provision, util, validate, waf
 from .util import LIB, die, need_root, require_carlos_emr
 
 _USAGE = """carlos-ctl — administration for a CARLOS EMR host
@@ -56,6 +56,11 @@ _USAGE = """carlos-ctl — administration for a CARLOS EMR host
                                   into an EMPTY, freshly migrated database
                                   (refuses on any database with patients;
                                   NEVER for production systems)
+  carlos-ctl phone-convert        convert every stored phone and fax number to
+                                  E.164 (BACK UP FIRST; stop CARLOS first;
+                                  --dry-run to see the counts, changing
+                                  nothing; --local-area-code NNN completes
+                                  seven-digit numbers)
 
   carlos-ctl cds-import           bulk OntarioMD CDS XML/ZIP/directory import
                                   with dry run, opt-in merge and durable
@@ -293,6 +298,7 @@ _VERBS = {
     "db-repair": dbops.make_flyway_cmd("repair"),
     "db-apply-settings": dbops.cmd_db_apply_settings,
     "demo-data": dbops.cmd_demo_data,
+    "phone-convert": phones.cmd_phone_convert,
     "cds-import": _cmd_cds_import,
     "cds-export": _cmd_cds_export,
     "cert": _cmd_cert,

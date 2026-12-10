@@ -17,14 +17,11 @@ import subprocess
 from typing import Dict, List, Optional, Sequence
 
 from . import dbops, o19manifest
-from .util import die, prop_get, run
+from .o19host import Host
+from .util import die, log, need_root, prop_get, run, warn
 
 CLI_CLASS = "io.github.carlos_emr.carlos.phone.conversion.PhoneNumberConversionCli"
 DEFAULT_PREFIX = "905-"
-#: The verb the warning names. A later task adds it to cli._VERBS; until then
-#: the name is not written as a backticked command in this source, which the
-#: verb-reference test would reject as pointing at a verb that does not exist.
-CONVERT_VERB = "phone-convert"
 
 
 def feature() -> Optional[Dict]:
@@ -32,7 +29,13 @@ def feature() -> Optional[Dict]:
     A missing or unreadable manifest means the installed CARLOS predates it."""
     try:
         data = o19manifest.load("o19map-schema")
-    except (o19manifest.ManifestError, OSError):
+    except o19manifest.ManifestError:
+        return None
+    except FileNotFoundError:
+        return None
+    except OSError:
+        warn("the phone conversion marker could not be read, so the installed "
+             "CARLOS is treated as having no phone conversion")
         return None
     section = data.get("PHONE_CONVERSION") if isinstance(data, dict) else None
     if isinstance(section, dict) and section.get("version") == 1:
@@ -87,12 +90,78 @@ def run_conversion(mode: str, route: str, *, area_code: Optional[str] = None,
 
 def not_stored_lines(report: Dict) -> List[str]:
     """The warning for values not in the stored form: counts only."""
+    count = report.get("notStored")
+    if not isinstance(count, int) or isinstance(count, bool):
+        die("the phone number conversion report is malformed (no notStored count)")
     lines = [
-        f"{report.get('notStored', 0):,} phone and fax values in this database "
+        f"{count:,} phone and fax values in this database "
         "are not in the stored form.",
-        f"See what a conversion would do with `carlos-ctl {CONVERT_VERB} --dry-run`, "
-        f"then run `carlos-ctl {CONVERT_VERB}`.",
+        "See what a conversion would do with `carlos-ctl phone-convert --dry-run`, "
+        "then run `carlos-ctl phone-convert`.",
     ]
     for entry in report.get("byField", []):
-        lines.append(f"  {entry['table']}.{entry['field']}: {entry['count']:,}")
+        try:
+            lines.append(f"  {entry['table']}.{entry['field']}: {entry['count']:,}")
+        except (KeyError, TypeError, ValueError):
+            die("the phone number conversion report is malformed (a byField entry)")
     return lines
+
+
+def cmd_phone_convert(argv) -> int:
+    """Convert every stored phone and fax number to E.164 (or preview it)."""
+    dry_run = False
+    area_code: Optional[str] = None
+    args = list(argv)
+    while args:
+        arg = args.pop(0)
+        if arg in ("-h", "--help", "help"):
+            from . import cli  # late: cli imports this module
+            print(cli._verb_usage("phone-convert"))
+            return 0
+        elif arg == "--dry-run":
+            dry_run = True
+        elif arg == "--local-area-code":
+            if not args:
+                die("--local-area-code needs a three digit area code")
+            area_code = args.pop(0)
+        elif arg.startswith("--local-area-code="):
+            area_code = arg.split("=", 1)[1]
+        else:
+            die(f"unknown option: {arg}")
+
+    need_root("phone-convert")
+    if feature() is None:
+        die("the installed CARLOS has no phone conversion; upgrade CARLOS first")
+    if area_code is not None and not valid_area_code(area_code):
+        die("--local-area-code: not an area code (three digits, first 2-9, "
+            "and not a service code such as 911)")
+    if not dry_run:
+        refusal = Host().app_running_refusal()
+        if refusal:
+            die(f"{refusal}; stop CARLOS before converting (carlos-ctl stop)")
+    if dbops.run_flyway("validate") != 0:
+        die("the schema is not fully migrated (flyway validate failed above); "
+            "run `carlos-ctl db-migrate` first")
+
+    mode = "dry-run" if dry_run else "convert"
+    if not dry_run:
+        warn("this rewrites every phone and fax number in the database. Take a "
+             "database backup first (carlos-ctl backup full); the originals are "
+             "also kept in the phone_number_original table.")
+    report = run_conversion(mode, "operator-command", area_code=area_code,
+                            clinic_prefix=deployed_prefix())
+    _print_summary(report, dry_run)
+    return 0
+
+
+def _print_summary(report: Dict, dry_run: bool) -> None:
+    """Counts only: no value, no identifier."""
+    log(("would change" if dry_run else "changed")
+        + f" {report.get('changed', 0):,} values")
+    for title, key in (("by kind", "byKind"), ("by fix", "byFix")):
+        counts = report.get(key)
+        if isinstance(counts, dict):
+            for name, count in counts.items():
+                log(f"  {title} {name}: {count}")
+    log(f"  seven-digit values: {report.get('sevenDigit', 0)}")
+    log(f"  clinic prefix: {report.get('clinicPrefix', '')}")

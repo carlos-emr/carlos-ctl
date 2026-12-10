@@ -138,6 +138,154 @@ class PhonesLaunchTest(unittest.TestCase):
             self.assertEqual(Host().phone_conversion("check", "import", schema="x"), {"ok": 1})
         rc.assert_called_once_with("check", "import", schema="x")
 
+    def test_launch_dies_without_the_webapp_lib_directory(self):
+        webapp = tempfile.mkdtemp(prefix="phones-nolib-")
+        self.addCleanup(shutil.rmtree, webapp, True)
+        out = io.StringIO()
+        with mock.patch.object(dbops, "WEBAPP", webapp), \
+                mock.patch.object(phones, "run") as launched, \
+                contextlib.redirect_stderr(out), self.assertRaises(SystemExit):
+            phones.run_conversion("check", "operator-command")
+        launched.assert_not_called()
+        self.assertIn("is not an exploded CARLOS webapp", out.getvalue())
+
+    def test_deployed_prefix_defaults_when_the_value_is_blank(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "carlos.properties")
+            with open(path, "w", encoding="latin-1") as fh:
+                fh.write("phoneprefix =   \n")
+            with mock.patch.object(dbops, "PROPERTIES", path):
+                self.assertEqual(phones.deployed_prefix(), "905-")
+
+    def test_feature_is_none_for_another_version(self):
+        with mock.patch.object(phones.o19manifest, "load",
+                               return_value={"PHONE_CONVERSION": {"version": 2}}):
+            self.assertIsNone(phones.feature())
+
+    def test_feature_is_none_when_the_section_is_not_a_dict(self):
+        with mock.patch.object(phones.o19manifest, "load",
+                               return_value={"PHONE_CONVERSION": [1]}):
+            self.assertIsNone(phones.feature())
+
+    def test_feature_is_silent_when_the_manifest_directory_is_missing(self):
+        err = io.StringIO()
+        with mock.patch.object(phones.o19manifest, "load", side_effect=FileNotFoundError()), \
+                contextlib.redirect_stderr(err):
+            self.assertIsNone(phones.feature())
+        self.assertEqual(err.getvalue(), "")
+
+    def test_feature_warns_on_any_other_os_error(self):
+        err = io.StringIO()
+        with mock.patch.object(phones.o19manifest, "load",
+                               side_effect=PermissionError("/secret/path")), \
+                contextlib.redirect_stderr(err):
+            self.assertIsNone(phones.feature())
+        self.assertIn("WARNING", err.getvalue())
+        self.assertNotIn("/secret/path", err.getvalue())
+
+    def test_warning_dies_on_a_malformed_by_field_entry(self):
+        for entry in ({"table": "demographic", "field": "phone"}, {"field": "x", "count": 1},
+                      {"table": "t", "count": 1}):
+            with self.subTest(entry=entry), contextlib.redirect_stderr(io.StringIO()) as err, \
+                    self.assertRaises(SystemExit):
+                phones.not_stored_lines({"notStored": 1, "byField": [entry]})
+            self.assertIn("malformed", err.getvalue())
+
+    def test_warning_dies_when_not_stored_is_missing(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            phones.not_stored_lines({"byField": []})
+        self.assertIn("malformed", err.getvalue())
+
+
+class PhoneConvertVerbTest(unittest.TestCase):
+
+    REPORT = {"changed": 1204, "sevenDigit": 31, "clinicPrefix": "905-",
+              "byKind": {"converted": 1100, "cleared": 40}, "byFix": {"A": 4, "B": 3}}
+
+    def _invoke(self, argv, feature=True, refusal=None, validate=0, prefix="604-"):
+        self.out, self.err = io.StringIO(), io.StringIO()
+        self.warnings = []
+        host = mock.Mock()
+        host.app_running_refusal.return_value = refusal
+        self.host = host
+        with mock.patch.object(phones, "need_root"), \
+                mock.patch.object(phones, "feature", return_value={"version": 1} if feature else None), \
+                mock.patch.object(phones, "Host", return_value=host), \
+                mock.patch.object(phones.dbops, "run_flyway", return_value=validate) as fw, \
+                mock.patch.object(phones, "deployed_prefix", return_value=prefix), \
+                mock.patch.object(phones, "warn", side_effect=self.warnings.append), \
+                mock.patch.object(phones, "run_conversion", return_value=dict(self.REPORT)) as rc, \
+                contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.err):
+            self.flyway = fw
+            self.rc = rc
+            try:
+                self.code = phones.cmd_phone_convert(argv)
+            except SystemExit as e:
+                self.code = e.code
+
+    def _refused(self, text):
+        self.assertNotEqual(self.code, 0)
+        self.assertIn(text, self.err.getvalue())
+        self.rc.assert_not_called()
+
+    def test_refuses_without_the_marker(self):
+        self._invoke([], feature=False)
+        self._refused("the installed CARLOS has no phone conversion")
+
+    def test_refuses_while_the_service_runs(self):
+        self._invoke([], refusal="carlos-emr is active")
+        self._refused("carlos-emr is active")
+
+    def test_refuses_with_a_migration_pending(self):
+        self._invoke([], validate=1)
+        self._refused("run `carlos-ctl db-migrate` first")
+
+    def test_refuses_a_bad_area_code(self):
+        self._invoke(["--local-area-code", "911"])
+        self._refused("not an area code")
+
+    def test_refuses_an_unknown_option(self):
+        self._invoke(["--force"])
+        self._refused("unknown option: --force")
+
+    def test_dry_run_changes_nothing(self):
+        self._invoke(["--dry-run"], refusal="carlos-emr is active")
+        self.assertEqual(self.code, 0)
+        self.rc.assert_called_once()
+        self.assertEqual(self.rc.call_args.args, ("dry-run", "operator-command"))
+        self.host.app_running_refusal.assert_not_called()
+        self.flyway.assert_called_once_with("validate")
+        self.assertEqual(self.warnings, [])
+        text = self.out.getvalue()
+        for needle in ("converted: 1100", "A: 4", "seven-digit values: 31",
+                       "clinic prefix: 905-"):
+            self.assertIn(needle, text)
+
+    def test_dry_run_still_checks_the_marker_the_area_code_and_migrations(self):
+        self._invoke(["--dry-run"], feature=False)
+        self._refused("no phone conversion")
+        self._invoke(["--dry-run", "--local-area-code", "211"])
+        self._refused("not an area code")
+        self._invoke(["--dry-run"], validate=1)
+        self._refused("db-migrate")
+
+    def test_convert_passes_area_code_and_prefix(self):
+        self._invoke(["--local-area-code", "604"])
+        self.assertEqual(self.code, 0)
+        self.rc.assert_called_once_with("convert", "operator-command",
+                                        area_code="604", clinic_prefix="604-")
+
+    def test_convert_warns_to_back_up_first(self):
+        self._invoke([])
+        self.assertTrue(any("backup" in w for w in self.warnings))
+        self.rc.assert_called_once()
+
+    def test_help_prints_usage_and_runs_nothing(self):
+        self._invoke(["--help"])
+        self.assertEqual(self.code, 0)
+        self.assertIn("phone-convert", self.out.getvalue())
+        self.rc.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
