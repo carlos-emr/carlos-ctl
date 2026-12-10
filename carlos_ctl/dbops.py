@@ -24,6 +24,7 @@ import glob
 import os
 import subprocess
 import sys
+from typing import Optional
 
 from . import config, reporting, util
 from .util import (
@@ -526,13 +527,10 @@ def _find_java() -> str:
     die("no Java 25 runtime found; install openjdk-25-jre-headless")
 
 
-def run_flyway(command: str) -> int:
-    """The engine, driver and migration files all come from the deployed WAR:
-    nothing else guarantees the history this writes is the history the
-    application's boot gate validates against."""
+def java_env() -> dict:
+    """The environment of a Java launch from the deployed webapp: the
+    database connection as FLYWAY_URL / FLYWAY_USER / FLYWAY_PASSWORD."""
     s = config.load()
-    if not os.path.isdir(os.path.join(WEBAPP, "WEB-INF", "lib")):
-        die(f"{WEBAPP} is not an exploded CARLOS webapp")
     user = (prop_get(PROPERTIES, "db_username") or "").strip()
     if not user:
         die(f"db_username missing from {PROPERTIES} — run 'carlos-ctl db-users'")
@@ -547,6 +545,19 @@ def run_flyway(command: str) -> int:
         FLYWAY_USER=user,
         FLYWAY_PASSWORD=password,
     )
+    return env
+
+
+def run_flyway(command: str, extra_env: Optional[dict] = None) -> int:
+    """The engine, driver and migration files all come from the deployed WAR:
+    nothing else guarantees the history this writes is the history the
+    application's boot gate validates against."""
+    s = config.load()
+    if not os.path.isdir(os.path.join(WEBAPP, "WEB-INF", "lib")):
+        die(f"{WEBAPP} is not an exploded CARLOS webapp")
+    env = java_env()
+    if extra_env:
+        env.update(extra_env)
     cp = run([
         _find_java(),
         "-cp",
