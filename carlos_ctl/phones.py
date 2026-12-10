@@ -22,6 +22,9 @@ from .util import die, log, need_root, prop_get, run, warn
 
 CLI_CLASS = "io.github.carlos_emr.carlos.phone.conversion.PhoneNumberConversionCli"
 DEFAULT_PREFIX = "905-"
+#: natural key of the tables the conversion adds rows to (phone_preference and
+#: phoneComment in demographicExt), for counting rows with no staging twin
+ADDED_ROW_KEYS = {"demographicExt": ["demographic_no", "key_val"]}
 
 
 def feature() -> Optional[Dict]:
@@ -58,6 +61,32 @@ def deployed_prefix() -> str:
     """The clinic's phoneprefix from the deployed properties, else 905-."""
     value = (prop_get(dbops.PROPERTIES, "phoneprefix") or "").strip()
     return value or DEFAULT_PREFIX
+
+
+def bundle_prefix(properties: Optional[Dict]) -> str:
+    """The clinic's phoneprefix from the import bundle's parsed
+    oscar.properties, else 905-."""
+    value = ((properties or {}).get("phoneprefix") or "").strip()
+    return value or DEFAULT_PREFIX
+
+
+def stale_tables(section: Dict, tables: Dict) -> List[str]:
+    """The contact tables an import replaces with the clinic's copy.
+
+    These are the tables of the marker's contact_columns, contact_keys and
+    whole_columns whose manifest class is not `merge`: a merge-class table
+    (property) keeps CARLOS's own rows, so archive rows of earlier runs for
+    it are still true. A table the manifest does not know is never copied
+    by an import and is left out. Order is first appearance, no repeats."""
+    found: List[str] = []
+    for name in ("contact_columns", "contact_keys", "whole_columns"):
+        for table in section.get(name) or {}:
+            entry = tables.get(table)
+            if entry is None or entry.get("class") == "merge":
+                continue
+            if table not in found:
+                found.append(table)
+    return found
 
 
 def run_conversion(mode: str, route: str, *, area_code: Optional[str] = None,
@@ -165,30 +194,38 @@ def warn_not_stored(report: Dict) -> None:
     warn("\n".join(not_stored_lines(report)))
 
 
-def print_summary(report: Dict, dry_run: bool) -> None:
+def summary_lines(report: Dict, dry_run: bool) -> List[str]:
     """Counts, table and field names and reasons only: never a value or an
-    identifier. Shared by phone-convert and the db-baseline dry-run report."""
-    log(("would change" if dry_run else "changed")
-        + f" {report.get('changed', 0):,} values")
+    identifier."""
+    lines = [("would change" if dry_run else "changed")
+             + f" {report.get('changed', 0):,} values"]
     for title, key in (("by kind", "byKind"), ("by fix", "byFix")):
         counts = report.get(key)
         if isinstance(counts, dict):
             for name, count in counts.items():
-                log(f"  {title} {name}: {count}")
+                lines.append(f"  {title} {name}: {count}")
     for title, key in (("emptied", "emptied"), ("added", "addedRows")):
         counts = report.get(key)
         if isinstance(counts, dict):
             for name, count in counts.items():
-                log(f"  {title} {name}: {count}")
+                lines.append(f"  {title} {name}: {count}")
     if "zerosOrX" in report:
-        log(f"  zeros or X: {report['zerosOrX']}")
+        lines.append(f"  zeros or X: {report['zerosOrX']}")
     for entry in report.get("skipped") or []:
         try:
-            log(f"  skipped {entry['table']}.{entry['field']}: {entry['reason']}")
+            lines.append(f"  skipped {entry['table']}.{entry['field']}: {entry['reason']}")
         except (KeyError, TypeError):
             die("the phone number conversion report is malformed (a skipped entry)")
-    log(f"  seven-digit phone numbers: {report.get('sevenDigit', 0)}")
-    log(f"  phoneprefix: {report.get('clinicPrefix', '')}")
+    lines.append(f"  seven-digit phone numbers: {report.get('sevenDigit', 0)}")
+    lines.append(f"  phoneprefix: {report.get('clinicPrefix', '')}")
+    return lines
+
+
+def print_summary(report: Dict, dry_run: bool) -> None:
+    """Shared by phone-convert, the db-baseline dry-run report and the
+    import step."""
+    for line in summary_lines(report, dry_run):
+        log(line)
     not_stored = report.get("notStored")
     if (not dry_run and isinstance(not_stored, int)
             and not isinstance(not_stored, bool) and not_stored > 0):

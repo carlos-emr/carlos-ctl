@@ -5709,14 +5709,19 @@ ROLES_STEP_TABLES = tuple(o19map_schema.REQUIRED_TABLES)
 
 
 def appended_row_count_sql(table: str, src_schema: str,
-                           dst_schema: str, dst_cols=None) -> Optional[str]:
+                           dst_schema: str, dst_cols=None,
+                           keys=None) -> Optional[str]:
     """Counts target rows in `table` with no staging twin on the keys the
     roles post-step legitimately appends by, or None for a table it does
     not append to.
 
     Parity tolerates this delta, but only up to what the roles ledger
-    recorded -- an unbounded tolerance would absorb a duplicate."""
-    keys = APPENDED_ROW_KEYS.get(table)
+    recorded -- an unbounded tolerance would absorb a duplicate.
+
+    `keys` names the natural key for a table outside the roles step (the
+    phone conversion's added demographicExt rows); the roles table stays
+    the default and APPENDED_ROW_KEYS stays roles-only."""
+    keys = keys or APPENDED_ROW_KEYS.get(table)
     if not keys:
         return None
     join = " AND ".join("d.`{0}` <=> {1}".format(k, target_key_expr("s.`{0}`".format(k), (dst_cols or {}).get(k, {}))) for k in keys)

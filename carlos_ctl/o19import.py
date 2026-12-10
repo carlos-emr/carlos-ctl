@@ -52,7 +52,7 @@ from typing import (Callable, Dict, Iterator, List, Optional,
 
 from . import (o19_preflight, o19billing, o19bundle, o19debug, o19digest, o19docs,
                o19etl, o19host, o19ledger, o19manifest, o19map_props, o19map_schema,
-               o19report, o19sql, o19sources, schema_contract)
+               o19report, o19sql, o19sources, phones, schema_contract)
 from .util import (die, genpw, genrandom, log, run, warn)
 
 #: The deployment this import runs on. Every substrate question -- where
@@ -2707,6 +2707,86 @@ def run_p6(ctx) -> None:
     o19props.run_props(ctx)
 
 
+def _phone_inputs(ctx):
+    """The area code and the bundle's phoneprefix for the conversion."""
+    props = {}
+    if ctx.get("properties"):
+        try:
+            props = o19_preflight.parse_properties(ctx["properties"])
+        except (ValueError, OSError) as exc:
+            die("cannot parse {0} as a java.util.Properties file ({1})"
+                .format(ctx["properties"], exc))
+    return ctx.get("local_area_code"), phones.bundle_prefix(props)
+
+
+def run_phones(ctx) -> None:
+    """Convert the copied phone and fax numbers to E.164 (between props and
+    verify). Silent when the installed CARLOS has no phone conversion.
+
+    The conversion runs inside the deployed CARLOS against its own database,
+    so a --dev-target import (another database) is never converted and says
+    so. The ledger records the run id and the rows the step added as read
+    back from the database, never from the report, so a resumed import finds
+    them again; a repeated launch changes nothing (contract, route
+    `import`), which is what makes re-running an unfinished step safe."""
+    section = phones.feature()
+    if section is None:
+        return
+    if phase_done(ctx["state"], "phones"):
+        log("phones: already converted — skipping")
+        return
+    if ctx["dev_target"]:
+        message = ("phone numbers NOT converted: --dev-target imports into a "
+                   "database the deployed CARLOS does not use. Run "
+                   "`carlos-ctl phone-convert` against the real database.")
+        warn(message)
+        report_append(ctx["state_dir"], "Phone numbers", message)
+        return
+    area_code, prefix = _phone_inputs(ctx)
+    stale = phones.stale_tables(section, o19map_schema.TABLES)
+    report = HOST.phone_conversion(
+        "convert", "import", area_code=area_code, clinic_prefix=prefix,
+        stale_tables=stale)
+    query, target = ctx["query"], ctx["target_db"]
+    archive = section.get("archive_table") or "phone_number_original"
+    rows = query("SELECT MAX(id) FROM `{0}`.`{1}` WHERE kind='run' "
+                 "AND route='import'".format(target, archive))
+    run_id = rows[0][0] if rows and rows[0] else None
+    if not (isinstance(run_id, str) and run_id.isdigit()):
+        die("the phone number conversion left no run on record in {0}; "
+            "re-run with --resume".format(archive))
+    appended = {}
+    for table in sorted(section.get("added_row_keys") or {}):
+        sql = o19etl.appended_row_count_sql(
+            table, STAGING_SCHEMA, target, keys=phones.ADDED_ROW_KEYS.get(table))
+        if sql is None:
+            die("no natural key is declared to count the rows the phone "
+                "conversion added to {0}".format(table))
+        appended[table] = int(query(sql)[0][0])
+    report_append(ctx["state_dir"], "Phone numbers",
+                  "\n".join(phones.summary_lines(report, False)))
+    phones.print_summary(report, False)
+    mark_done(ctx["state_dir"], ctx["state"], "phones",
+              run_id=int(run_id), appended=appended, report=report)
+
+
+def run_phones_dry_run(ctx) -> None:
+    """The dry run's phone count over the staged dump: counts only."""
+    if phones.feature() is None:
+        return
+    title = "Phone numbers (dry run)"
+    if ctx["dev_target"]:
+        report_append(ctx["state_dir"], title,
+                      "not run: --dev-target has no deployed CARLOS to count with")
+        return
+    area_code, prefix = _phone_inputs(ctx)
+    report = HOST.phone_conversion(
+        "dry-run", "import", schema=STAGING_SCHEMA, clinic_prefix=prefix,
+        area_code=area_code)
+    report_append(ctx["state_dir"], title,
+                  "\n".join(phones.summary_lines(report, True)))
+
+
 def write_private(path: str, text: str) -> None:
     """Write `text` to `path` at 0600, creating or truncating.
 
@@ -3907,6 +3987,11 @@ def _parser(prog: str, import_mode: bool) -> argparse.ArgumentParser:
                              "--accept flags are NOT recorded, and a "
                              "workspace whose import is in progress is "
                              "refused")
+        ap.add_argument("--local-area-code", metavar="NNN", default=None,
+                        help="the clinic's own area code: a seven-digit "
+                             "phone or fax number is completed with it when "
+                             "the stored phone numbers are converted to "
+                             "E.164 (needs a CARLOS with phone conversion)")
         ap.add_argument("--resume", action="store_true",
                         help="continue a previous run from its recorded "
                              "state (required whenever state exists)")
@@ -4758,6 +4843,7 @@ def _make_ctx(args, import_mode: bool,
         "admin_user": getattr(args, "admin_user", None),
         "role_templates": role_templates,
         "fixups_dir": getattr(args, "fixups_dir", None),
+        "local_area_code": getattr(args, "local_area_code", None),
     }
     mode = "preflight" if not import_mode else "dry-run" if ctx["dry_run"] else "import"
     ctx["diagnostics"] = o19debug.Diagnostics(
@@ -5025,6 +5111,14 @@ def _cmd_import_o19(argv) -> int:
             o19etl.validate_admin_user(args.admin_user)
         except ValueError as exc:
             die(str(exc))
+    if args.local_area_code is not None:
+        # before any phase: a bad value must never cost a half-run import
+        if phones.feature() is None:
+            die("the installed CARLOS has no phone conversion, so "
+                "--local-area-code has nothing to do; upgrade CARLOS first")
+        if not phones.valid_area_code(args.local_area_code):
+            die("--local-area-code: not an area code (three digits, first "
+                "2-9, and not a service code such as 911)")
     state = load_state(HOST.state_dir)
     refusal = require_resume_for_existing_state(
         state, args.resume, args.dry_run)
@@ -5060,12 +5154,14 @@ def _cmd_import_o19(argv) -> int:
     if args.dry_run:
         from . import o19props
         o19props.run_props(ctx)  # report-only in dry-run (fragment flagged)
+        run_phones_dry_run(ctx)
         log("dry run complete — reports in {0}; nothing was written beyond "
             "the throwaway staging schema".format(ctx["state_dir"]))
         return int(report["exit_code"])
     run_p4(ctx)
     run_p5(ctx)
     run_p6(ctx)
+    run_phones(ctx)
     run_p7(ctx)
     log("import complete (experimental). Remaining operator steps:\n  "
         + "\n  ".join("{0}. {1}".format(i, step)
