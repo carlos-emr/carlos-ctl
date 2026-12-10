@@ -60,10 +60,26 @@ class PhonesLaunchTest(unittest.TestCase):
         with mock.patch.object(phones.o19manifest, "load", return_value={"TABLES": {}}):
             self.assertIsNone(phones.feature())
 
-    def test_feature_is_none_when_the_manifest_cannot_be_loaded(self):
+    def test_feature_is_none_and_silent_when_the_manifest_directory_is_missing(self):
+        err = io.StringIO()
         with mock.patch.object(phones.o19manifest, "load",
-                               side_effect=phones.o19manifest.ManifestError("gone")):
+                               side_effect=phones.o19manifest.ManifestError("not found")), \
+                mock.patch.object(phones.o19manifest, "manifest_dir",
+                                  return_value="/nonexistent/o19-manifest"), \
+                contextlib.redirect_stderr(err):
             self.assertIsNone(phones.feature())
+        self.assertEqual(err.getvalue(), "")
+
+    def test_feature_warns_when_the_manifest_is_unusable(self):
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(phones.o19manifest, "manifest_dir", return_value=d), \
+                mock.patch.object(phones.o19manifest, "load", side_effect=
+                                  phones.o19manifest.ManifestError("bad: SECRET-CONTENT")), \
+                contextlib.redirect_stderr(err):
+            self.assertIsNone(phones.feature())
+        self.assertIn("WARNING", err.getvalue())
+        self.assertNotIn("SECRET-CONTENT", err.getvalue())
 
     def test_feature_returns_the_section_for_version_1(self):
         section = {"version": 1, "archive_table": "phone_number_original"}
@@ -257,8 +273,8 @@ class PhoneConvertVerbTest(unittest.TestCase):
         self.flyway.assert_called_once_with("validate")
         self.assertEqual(self.warnings, [])
         text = self.out.getvalue()
-        for needle in ("converted: 1100", "A: 4", "seven-digit values: 31",
-                       "clinic prefix: 905-"):
+        for needle in ("converted: 1100", "A: 4", "seven-digit phone numbers: 31",
+                       "phoneprefix: 905-"):
             self.assertIn(needle, text)
 
     def test_dry_run_still_checks_the_marker_the_area_code_and_migrations(self):
@@ -276,15 +292,258 @@ class PhoneConvertVerbTest(unittest.TestCase):
                                         area_code="604", clinic_prefix="604-")
 
     def test_convert_warns_to_back_up_first(self):
-        self._invoke([])
-        self.assertTrue(any("backup" in w for w in self.warnings))
-        self.rc.assert_called_once()
+        order = []
+        with mock.patch.object(phones, "warn",
+                               side_effect=lambda w: order.append(("warn", w))):
+            self._invoke_with_order(order)
+        kinds = [k for k, _ in order]
+        self.assertLess(kinds.index("warn"), kinds.index("convert"))
+        self.assertTrue(any("backup" in w for k, w in order if k == "warn"))
+
+    def _invoke_with_order(self, order):
+        host = mock.Mock()
+        host.app_running_refusal.return_value = None
+
+        def fake_run_conversion(mode, route, **kw):
+            order.append(("convert", mode))
+            return dict(self.REPORT)
+
+        with mock.patch.object(phones, "need_root"), \
+                mock.patch.object(phones, "feature", return_value={"version": 1}), \
+                mock.patch.object(phones, "Host", return_value=host), \
+                mock.patch.object(phones.dbops, "run_flyway", return_value=0), \
+                mock.patch.object(phones, "deployed_prefix", return_value="905-"), \
+                mock.patch.object(phones, "run_conversion", side_effect=fake_run_conversion), \
+                contextlib.redirect_stdout(io.StringIO()):
+            phones.cmd_phone_convert([])
+
+    def test_usage_says_dry_run_does_not_need_carlos_stopped(self):
+        from carlos_ctl import cli
+        text = " ".join(cli._verb_usage("phone-convert").split())
+        self.assertIn("--dry-run", text)
+        self.assertIn("does not need CARLOS stopped", text)
+
+    def test_convert_warns_with_the_not_stored_lines_when_values_remain(self):
+        report = dict(self.REPORT, notStored=3, byField=[
+            {"table": "demographic", "field": "phone", "kind": "not-stored", "count": 3}])
+        self.out, self.err = io.StringIO(), io.StringIO()
+        self.warnings = []
+        host = mock.Mock()
+        host.app_running_refusal.return_value = None
+        with mock.patch.object(phones, "need_root"), \
+                mock.patch.object(phones, "feature", return_value={"version": 1}), \
+                mock.patch.object(phones, "Host", return_value=host), \
+                mock.patch.object(phones.dbops, "run_flyway", return_value=0), \
+                mock.patch.object(phones, "deployed_prefix", return_value="905-"), \
+                mock.patch.object(phones, "warn", side_effect=self.warnings.append), \
+                mock.patch.object(phones, "run_conversion", return_value=report), \
+                contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.err):
+            phones.cmd_phone_convert([])
+        self.assertIn("\n".join(phones.not_stored_lines(report)), self.warnings)
+
+    def test_summary_prints_skipped_emptied_added_rows_and_zeros_without_values(self):
+        report = dict(self.REPORT, zerosOrX=3, emptied={"text-moved": 9},
+                      addedRows={"demographicExt.phone_preference": 12},
+                      skipped=[{"table": "site", "field": "fax", "reason": "column missing"}])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            phones.print_summary(report, dry_run=True)
+        text = out.getvalue()
+        for needle in ("site.fax: column missing", "emptied text-moved: 9",
+                       "added demographicExt.phone_preference: 12", "zeros or X: 3"):
+            self.assertIn(needle, text)
+
+    def test_summary_dies_on_a_malformed_skipped_entry(self):
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            phones.print_summary(dict(self.REPORT, skipped=[{"table": "site"}]), dry_run=True)
+        self.assertIn("malformed", err.getvalue())
+
+    def test_summary_does_not_warn_on_a_dry_run(self):
+        warnings = []
+        with mock.patch.object(phones, "warn", side_effect=warnings.append), \
+                contextlib.redirect_stdout(io.StringIO()):
+            phones.print_summary(dict(self.REPORT, notStored=5, byField=[]), dry_run=True)
+        self.assertEqual(warnings, [])
 
     def test_help_prints_usage_and_runs_nothing(self):
         self._invoke(["--help"])
         self.assertEqual(self.code, 0)
         self.assertIn("phone-convert", self.out.getvalue())
         self.rc.assert_not_called()
+
+
+class DbMigrateTest(unittest.TestCase):
+
+    def _invoke(self, argv, feature=True, flyway=0, check=None):
+        self.out, self.err = io.StringIO(), io.StringIO()
+        self.warnings = []
+        check = check if check is not None else {"notStored": 0, "byField": []}
+        with mock.patch.object(dbops, "need_root"), \
+                mock.patch.object(dbops, "warn"), \
+                mock.patch.object(phones, "feature",
+                                  return_value={"version": 1} if feature else None), \
+                mock.patch.object(phones, "deployed_prefix", return_value="905-"), \
+                mock.patch.object(phones, "warn", side_effect=self.warnings.append), \
+                mock.patch.object(dbops, "run_flyway", return_value=flyway) as fw, \
+                mock.patch.object(phones, "run_conversion", return_value=check) as rc, \
+                contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.err):
+            self.flyway, self.rc = fw, rc
+            try:
+                self.code = dbops.cmd_db_migrate(argv)
+            except SystemExit as e:
+                self.code = e.code
+
+    def test_db_migrate_without_the_marker_is_unchanged(self):
+        self._invoke([], feature=False)
+        self.assertEqual(self.code, 0)
+        self.flyway.assert_called_once_with("migrate")
+        self.rc.assert_not_called()
+        self.assertEqual(self.warnings, [])
+        self.assertNotIn("phone", self.out.getvalue() + self.err.getvalue())
+
+    def test_db_migrate_area_code_without_the_marker_refuses(self):
+        self._invoke(["--local-area-code", "604"], feature=False)
+        self.assertNotEqual(self.code, 0)
+        self.assertIn("the installed CARLOS has no phone conversion", self.err.getvalue())
+        self.flyway.assert_not_called()
+
+    def test_db_migrate_sets_prefix_always_and_area_code_when_given(self):
+        self._invoke([])
+        self.flyway.assert_called_once_with(
+            "migrate", extra_env={"CARLOS_PHONE_PREFIX": "905-"})
+        self._invoke(["--local-area-code", "604"])
+        self.flyway.assert_called_once_with(
+            "migrate", extra_env={"CARLOS_PHONE_PREFIX": "905-",
+                                  "CARLOS_PHONE_LOCAL_AREA_CODE": "604"})
+        self._invoke(["--local-area-code=604"])
+        self.assertEqual(self.flyway.call_args.kwargs["extra_env"]["CARLOS_PHONE_LOCAL_AREA_CODE"], "604")
+
+    def test_db_migrate_refuses_a_bad_area_code(self):
+        self._invoke(["--local-area-code", "911"])
+        self.assertNotEqual(self.code, 0)
+        self.assertIn("not an area code", self.err.getvalue())
+        self.flyway.assert_not_called()
+
+    def test_db_migrate_checks_after_a_good_migration(self):
+        self._invoke([])
+        self.assertEqual(self.code, 0)
+        self.rc.assert_called_once_with("check", "operator-command")
+        self.assertEqual(self.warnings, [])
+
+    def test_db_migrate_warns_and_still_succeeds_when_values_remain(self):
+        report = {"notStored": 3, "byField": [
+            {"table": "demographic", "field": "phone", "kind": "not-stored", "count": 3}]}
+        self._invoke([], check=report)
+        self.assertEqual(self.code, 0)
+        self.assertEqual(self.warnings, ["\n".join(phones.not_stored_lines(report))])
+
+    def test_db_migrate_does_not_check_after_a_failed_migration(self):
+        self._invoke([], flyway=1)
+        self.assertEqual(self.code, 1)
+        self.rc.assert_not_called()
+
+    def test_db_migrate_keeps_its_result_when_the_check_itself_fails(self):
+        with mock.patch.object(phones, "run_conversion", side_effect=SystemExit(1)):
+            self._invoke_check_failure()
+        self.assertEqual(self.code, 0)
+        self.assertTrue(any("could not run" in w for w in self.warnings))
+
+    def _invoke_check_failure(self):
+        self.out, self.err = io.StringIO(), io.StringIO()
+        self.warnings = []
+        with mock.patch.object(dbops, "need_root"), mock.patch.object(dbops, "warn"), \
+                mock.patch.object(phones, "feature", return_value={"version": 1}), \
+                mock.patch.object(phones, "deployed_prefix", return_value="905-"), \
+                mock.patch.object(phones, "warn", side_effect=self.warnings.append), \
+                mock.patch.object(dbops, "run_flyway", return_value=0), \
+                contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.err):
+            self.code = dbops.cmd_db_migrate([])
+
+    def test_db_migrate_refuses_an_unknown_option(self):
+        self._invoke(["--frobnicate"])
+        self.assertNotEqual(self.code, 0)
+        self.assertIn("unknown option", self.err.getvalue())
+        self.flyway.assert_not_called()
+
+    def test_db_migrate_help_runs_nothing(self):
+        self._invoke(["--help"])
+        self.assertEqual(self.code, 0)
+        self.flyway.assert_not_called()
+        self.assertIn("db-migrate", self.out.getvalue())
+
+
+class DemoDataPhonesTest(unittest.TestCase):
+
+    def _invoke(self, loaded=False, feature=True, conversion_fails=False):
+        self.events = []
+        events = self.events
+        state = tempfile.mkdtemp(prefix="demo-state-")
+        self.addCleanup(shutil.rmtree, state, True)
+
+        def fake_count(s, sql, what):
+            return 1 if "information_schema" in sql and loaded else 0
+
+        def fake_db_root(args, **kw):
+            if len(args) > 2 and "CREATE TABLE" in args[2]:
+                events.append("marker")
+            return mock.Mock(returncode=0, stderr="")
+
+        def fake_conversion(mode, route, **kw):
+            events.append(("convert", mode, route, kw))
+            if conversion_fails:
+                raise SystemExit(1)
+            return {}
+
+        settings = argparse.Namespace(db_name="carlos", schema_province="on")
+        self.warnings = []
+        with mock.patch.object(dbops, "need_root"), \
+                mock.patch.object(dbops, "require_db_root"), \
+                mock.patch.object(dbops.config, "load", return_value=settings), \
+                mock.patch.object(dbops, "STATE", state), \
+                mock.patch("os.path.isfile", return_value=True), \
+                mock.patch.object(dbops, "_demo_count", side_effect=fake_count), \
+                mock.patch.object(dbops, "run_flyway", return_value=0), \
+                mock.patch.object(dbops, "_demo_assemble_stream"), \
+                mock.patch.object(dbops, "db_root", side_effect=fake_db_root), \
+                mock.patch.object(dbops, "_demo_seed_document_files"), \
+                mock.patch.object(dbops, "log", side_effect=lambda m: events.append("log")), \
+                mock.patch.object(dbops, "warn", side_effect=self.warnings.append), \
+                mock.patch.object(phones, "feature",
+                                  return_value={"version": 1} if feature else None), \
+                mock.patch.object(phones, "deployed_prefix", return_value="604-"), \
+                mock.patch.object(phones, "run_conversion", side_effect=fake_conversion), \
+                contextlib.redirect_stderr(io.StringIO()):
+            try:
+                self.code = dbops.cmd_demo_data([])
+            except SystemExit as e:
+                self.code = e.code
+
+    def test_demo_data_runs_the_conversion_after_its_load(self):
+        self._invoke()
+        self.assertEqual(self.code, 0)
+        converts = [e for e in self.events if isinstance(e, tuple)]
+        self.assertEqual(len(converts), 1)
+        self.assertEqual(converts[0][1:3], ("convert", "demo-data"))
+        self.assertEqual(converts[0][3], {"clinic_prefix": "604-"})
+        at = self.events.index(converts[0])
+        self.assertLess(self.events.index("marker"), at)
+        self.assertEqual(self.events[at + 1:].count("log"), 2)
+
+    def test_demo_data_already_loaded_runs_nothing(self):
+        self._invoke(loaded=True)
+        self.assertEqual(self.code, 0)
+        self.assertFalse([e for e in self.events if isinstance(e, tuple)])
+
+    def test_demo_data_without_the_marker_is_unchanged(self):
+        self._invoke(feature=False)
+        self.assertEqual(self.code, 0)
+        self.assertFalse([e for e in self.events if isinstance(e, tuple)])
+
+    def test_demo_data_names_the_way_forward_when_the_conversion_fails(self):
+        self._invoke(conversion_fails=True)
+        self.assertEqual(self.code, 1)
+        self.assertTrue(any("carlos-ctl phone-convert" in w for w in self.warnings))
 
 
 if __name__ == "__main__":

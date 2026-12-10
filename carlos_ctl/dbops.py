@@ -574,10 +574,54 @@ def run_flyway(command: str, extra_env: Optional[dict] = None) -> int:
 
 
 def cmd_db_migrate(argv) -> int:
+    from . import phones  # late: phones imports this module
+    area_code = None
+    args = list(argv)
+    while args:
+        arg = args.pop(0)
+        if arg in ("-h", "--help", "help"):
+            from . import cli  # late: cli imports this module
+            print(cli._verb_usage("db-migrate"))
+            return 0
+        elif arg == "--local-area-code":
+            if not args:
+                die("--local-area-code needs a three digit area code")
+            area_code = args.pop(0)
+        elif arg.startswith("--local-area-code="):
+            area_code = arg.split("=", 1)[1]
+        else:
+            die(f"unknown option: {arg}")
     need_root("db-migrate")
+    converting = phones.feature() is not None
+    if area_code is not None:
+        if not converting:
+            die("the installed CARLOS has no phone conversion; "
+                "--local-area-code does not apply")
+        if not phones.valid_area_code(area_code):
+            die("--local-area-code: not an area code (three digits, first 2-9, "
+                "and not a service code such as 911)")
     warn("apply migrations only AFTER a backup you have verified. DDL is not "
          "transactional in MariaDB; a failed migration can leave a partial schema.")
-    return run_flyway("migrate")
+    if not converting:
+        return run_flyway("migrate")
+    # The phone conversion migration reads these from the JVM's environment.
+    extra_env = {"CARLOS_PHONE_PREFIX": phones.deployed_prefix()}
+    if area_code is not None:
+        extra_env["CARLOS_PHONE_LOCAL_AREA_CODE"] = area_code
+    rc = run_flyway("migrate", extra_env=extra_env)
+    if rc != 0:
+        return rc
+    # The migration never refuses a value; say what it left. A check that
+    # cannot run must not turn a migration that succeeded into a failure.
+    try:
+        report = phones.run_conversion("check", "operator-command")
+        if report.get("notStored"):
+            phones.warn_not_stored(report)
+    except SystemExit:
+        phones.warn("the migration succeeded, but the check for phone and fax "
+                    "values not in the stored form could not run; run "
+                    "`carlos-ctl phone-convert --dry-run`")
+    return rc
 
 
 def make_flyway_cmd(action: str):
@@ -1119,6 +1163,18 @@ def cmd_demo_data(argv) -> int:
             f"be written: {cp.stderr.strip()} — re-run 'carlos-ctl demo-data' "
             "only after fixing the cause (without the marker a re-run will "
             "refuse on the populated database).")
+
+    from . import phones  # late: phones imports this module
+    if phones.feature() is not None:
+        # The dump predates the stored form; convert it now that the marker
+        # table says the load is complete.
+        try:
+            phones.run_conversion("convert", "demo-data",
+                                  clinic_prefix=phones.deployed_prefix())
+        except SystemExit:
+            warn("the demonstration data is loaded but its phone numbers were "
+                 "not converted; run `carlos-ctl phone-convert`")
+            raise
 
     _demo_seed_document_files()
 

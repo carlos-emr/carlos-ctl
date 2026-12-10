@@ -35,7 +35,9 @@ _USAGE = """carlos-ctl — administration for a CARLOS EMR host
                                   pass through, e.g. carlos-ctl db < f.sql)
   carlos-ctl db-info              show the schema migration state
   carlos-ctl db-validate          verify the schema matches the deployed WAR
-  carlos-ctl db-migrate           apply pending migrations (BACK UP FIRST)
+  carlos-ctl db-migrate           apply pending migrations (BACK UP FIRST;
+                                  --local-area-code NNN completes seven-digit
+                                  phone numbers)
   carlos-ctl db-baseline          adopt an existing pre-Flyway (OSCAR 19 /
                                   OpenO) database: reconcile the live schema
                                   up to the genesis the stamp asserts, prepare
@@ -59,7 +61,8 @@ _USAGE = """carlos-ctl — administration for a CARLOS EMR host
   carlos-ctl phone-convert        convert every stored phone and fax number to
                                   E.164 (BACK UP FIRST; stop CARLOS first;
                                   --dry-run to see the counts, changing
-                                  nothing; --local-area-code NNN completes
+                                  nothing, and does not need CARLOS stopped;
+                                  --local-area-code NNN completes
                                   seven-digit numbers)
 
   carlos-ctl cds-import           bulk OntarioMD CDS XML/ZIP/directory import
@@ -326,7 +329,7 @@ _VERBS = {
 # destroy-data, backup, db, ...) answer for their arguments themselves.
 _NO_ARGUMENT_VERBS = frozenset({
     "bootstrap-admin", "cert-renew", "check", "db-apply-settings",
-    "db-dump", "db-info", "db-migrate", "db-repair",
+    "db-dump", "db-info", "db-repair",
     "db-validate", "init-config", "restart", "rotate", "start", "status",
     "stop",
 })

@@ -30,6 +30,12 @@ def feature() -> Optional[Dict]:
     try:
         data = o19manifest.load("o19map-schema")
     except o19manifest.ManifestError:
+        # No manifest directory at all is a CARLOS that predates the feature:
+        # silent. A directory whose manifest cannot be used is worth one short
+        # line (never its contents, which can name paths and values).
+        if os.path.isdir(o19manifest.manifest_dir()):
+            warn("the OSCAR 19 import manifest could not be used, so the "
+                 "installed CARLOS is treated as having no phone conversion")
         return None
     except FileNotFoundError:
         return None
@@ -150,12 +156,18 @@ def cmd_phone_convert(argv) -> int:
              "also kept in the phone_number_original table.")
     report = run_conversion(mode, "operator-command", area_code=area_code,
                             clinic_prefix=deployed_prefix())
-    _print_summary(report, dry_run)
+    print_summary(report, dry_run)
     return 0
 
 
-def _print_summary(report: Dict, dry_run: bool) -> None:
-    """Counts only: no value, no identifier."""
+def warn_not_stored(report: Dict) -> None:
+    """One warning naming the values still not in the stored form."""
+    warn("\n".join(not_stored_lines(report)))
+
+
+def print_summary(report: Dict, dry_run: bool) -> None:
+    """Counts, table and field names and reasons only: never a value or an
+    identifier. Shared by phone-convert and the db-baseline dry-run report."""
     log(("would change" if dry_run else "changed")
         + f" {report.get('changed', 0):,} values")
     for title, key in (("by kind", "byKind"), ("by fix", "byFix")):
@@ -163,5 +175,21 @@ def _print_summary(report: Dict, dry_run: bool) -> None:
         if isinstance(counts, dict):
             for name, count in counts.items():
                 log(f"  {title} {name}: {count}")
-    log(f"  seven-digit values: {report.get('sevenDigit', 0)}")
-    log(f"  clinic prefix: {report.get('clinicPrefix', '')}")
+    for title, key in (("emptied", "emptied"), ("added", "addedRows")):
+        counts = report.get(key)
+        if isinstance(counts, dict):
+            for name, count in counts.items():
+                log(f"  {title} {name}: {count}")
+    if "zerosOrX" in report:
+        log(f"  zeros or X: {report['zerosOrX']}")
+    for entry in report.get("skipped") or []:
+        try:
+            log(f"  skipped {entry['table']}.{entry['field']}: {entry['reason']}")
+        except (KeyError, TypeError):
+            die("the phone number conversion report is malformed (a skipped entry)")
+    log(f"  seven-digit phone numbers: {report.get('sevenDigit', 0)}")
+    log(f"  phoneprefix: {report.get('clinicPrefix', '')}")
+    not_stored = report.get("notStored")
+    if (not dry_run and isinstance(not_stored, int)
+            and not isinstance(not_stored, bool) and not_stored > 0):
+        warn_not_stored(report)
