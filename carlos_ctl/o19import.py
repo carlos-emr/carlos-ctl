@@ -2477,16 +2477,29 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
     archive = ctx.get("archive_schema", ARCHIVE_SCHEMA)
     progress = o19etl.load_progress(ctx["state_dir"])
     generations = o19billing.generation_tables(progress)
+    # what the phone conversion step did, which only P7 is told: at P4 the
+    # step has not run, and without a done `phones` phase nothing changes
+    phone, phone_bad = _phone_verification(ctx, phase)
+    appended = progress.get("roles", {}).get("appended")
+    appended_where = None
+    if phone:
+        appended = dict(appended or {})
+        for table, n in phone["appended"].items():
+            appended[table] = int(appended.get(table, 0)) + n
+        appended_where = phone["appended_where"]
     ok, bad = o19etl.row_parity(
         ctx["query"], STAGING_SCHEMA, ctx["target_db"],
         admin_user=(progress.get("admin_user") or ctx.get("admin_user")),
         admin_provider_no=progress.get("admin_provider_no"),
-        appended=progress.get("roles", {}).get("appended"),
+        appended=appended,
         dst_info=o19etl.introspect_columns(ctx["query"], ctx["target_db"]),
         archive_schema=archive,
         pruned_property_prefixes=o19_preflight.DROPPED_PROP_PREFIXES,
         pruned_property_keys=o19_preflight.DROPPED_PROP_KEYS,
-        billing_generations=generations)
+        billing_generations=generations, appended_where=appended_where)
+    # structural, like the mapping checks below: an archive that does not
+    # hold what OSCAR 19 held is never a content difference to sign off
+    bad.extend(phone_bad)
     kept_ok, kept_bad = o19etl.preserved_parity(
         ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive, archived_copy_tables=generations)
     # the same tables again, by VALUE this time: the three parity checks
@@ -2539,6 +2552,15 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
         post_copy["document"] = (o19docs.placeholder_predicate(document_placeholders, "s"),
                                  o19docs.placeholder_values("s"))
     protect_residuals = progress.get(o19etl.PROTECT_CHARSET_RESIDUALS, False)
+    merge_post_copy = None
+    if phone:
+        phone_ok, phone_value_bad = _phone_value_checks(
+            ctx, phone, post_copy, src_info, dst_info, progress.get("repairs"),
+            protect_residuals)
+        ok.extend(phone_ok)
+        bad.extend(phone_value_bad)
+        phone_bad = phone_bad + phone_value_bad
+        merge_post_copy = post_copy
     copy_read_errors = []
     copy_ok, copy_bad = o19etl.copy_content_parity(
         ctx.get("query_etl", ctx["query"]), STAGING_SCHEMA, ctx["target_db"],
@@ -2558,7 +2580,7 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
         details=details,
         pruned_property_prefixes=o19_preflight.DROPPED_PROP_PREFIXES,
         pruned_property_keys=o19_preflight.DROPPED_PROP_KEYS,
-        protect_charset_residuals=protect_residuals)
+        protect_charset_residuals=protect_residuals, post_copy=merge_post_copy)
     preserved_bad = content_bad
     content_ok = content_ok + copy_ok + merge_ok
     content_bad = content_bad + copy_bad + merge_bad
@@ -2573,7 +2595,7 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
         body = ("content verification findings (at most {0} entries per check)\n"
                 .format(o19etl.DETAIL_ROWS)
                 + "\n".join(details) + "\n")
-    elif content_bad or copy_read_errors or dx_bad or mapping_bad:
+    elif content_bad or copy_read_errors or dx_bad or mapping_bad or phone_bad:
         # a check can FAIL without naming rows: the count query itself
         # errored, or the check is a whole-table digest with no keys to
         # give. Writing "clean" beside a FAILED verification would say
@@ -2592,7 +2614,7 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
     # to say carries no pointer: "clean" is nothing to send a reviewer to
     # open, but a failure with no keys still needs explaining.
     ctx.pop("content_details", None)
-    if details or content_bad or copy_read_errors or dx_bad or mapping_bad:
+    if details or content_bad or copy_read_errors or dx_bad or mapping_bad or phone_bad:
         ctx["content_details"] = path
     if content_bad and "content-migration" in (ctx.get("accepted") or ()):
         # a recorded sign-off: the operator was shown the mismatches and
@@ -2621,6 +2643,67 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
         archive_schema=ctx["archive_schema"], billing_generations=generations)
     return (ok + kept_ok + col_ok + content_ok,
             bad + kept_bad + col_bad + content_bad)
+
+
+def _phone_verification(ctx, phase: str) -> Tuple[Optional[Dict], List[str]]:
+    """(what the phone step did, problems) for `_row_parity`.
+
+    None unless this is P7 and the ledger holds a done `phones` phase: an
+    import without the marker, or whose step has not run, verifies exactly
+    as it did before the step existed. A done step whose marker is gone (or
+    whose ledger is unreadable) is a problem, never a quiet return to the
+    old checks: those would report every converted value as a mismatch with
+    no word of why."""
+    if phase != "P7":
+        return None, []
+    ledger = ((ctx.get("state") or {}).get("phases") or {}).get("phones") or {}
+    if ledger.get("status") != "done":
+        return None, []
+    section = phones.feature()
+    if section is None:
+        return None, ["phone conversion: the import converted phone numbers, but "
+                      "the installed CARLOS no longer has the phone conversion "
+                      "marker, so the conversion cannot be verified"]
+    try:
+        run_id = int(ledger["run_id"])
+        appended = {str(t): int(n) for t, n in (ledger.get("appended") or {}).items()}
+        appended_where = phones.added_row_predicates(section)
+    except (KeyError, TypeError, ValueError) as exc:
+        return None, ["phone conversion: its record in the import state cannot be "
+                      "used to verify it ({0})".format(
+                          exc if isinstance(exc, ValueError) else "malformed ledger")]
+    return {"section": section, "run_id": run_id, "appended": appended,
+            "appended_where": appended_where}, []
+
+
+def _phone_value_checks(ctx, phone: Dict, post_copy: Dict, src_info, dst_info,
+                        repairs, protect_residuals) -> Tuple[List[str], List[str]]:
+    """Add the phone step's expectations to `post_copy` (in place) and run
+    the two checks of its own: archived originals and added notes rows."""
+    section, run_id = phone["section"], phone["run_id"]
+    target = ctx["target_db"]
+    archive_table = section.get("archive_table") or "phone_number_original"
+    try:
+        expected = phones.post_copy(
+            section, run_id, archive_table, dst_schema=target,
+            dst_keys=o19etl.primary_key_columns(ctx["query"], target),
+            dst_info=dst_info)
+    except ValueError as exc:
+        return [], ["phone conversion: {0}".format(exc)]
+    clash = sorted(set(expected) & set(post_copy))
+    if clash:
+        return [], ["phone conversion: {0} already has a documented post-copy "
+                    "change, so the conversion's cannot be added".format(
+                        ", ".join(clash))]
+    post_copy.update(expected)
+    query = ctx.get("query_etl", ctx["query"])
+    ok, bad = phones.archived_original_parity(
+        query, section, run_id, STAGING_SCHEMA, target,
+        ctx.get("archive_schema", ARCHIVE_SCHEMA), src_info, dst_info,
+        repairs=repairs, protect_charset_residuals=protect_residuals)
+    notes_ok, notes_bad = phones.added_note_parity(
+        query, section, run_id, STAGING_SCHEMA, target, dst_info)
+    return ok + notes_ok, bad + notes_bad
 
 
 def run_p4(ctx) -> None:
@@ -2759,8 +2842,9 @@ def run_phones(ctx) -> None:
             "re-run with --resume".format(archive))
     appended = {}
     for table in sorted(section.get("added_row_keys") or {}):
-        sql = o19etl.appended_row_count_sql(
-            table, STAGING_SCHEMA, target, keys=phones.ADDED_ROW_KEYS.get(table))
+        # the same count P7's row parity makes (o19etl.APPENDED_ROW_KEYS):
+        # one definition of "a row this step added"
+        sql = o19etl.appended_row_count_sql(table, STAGING_SCHEMA, target)
         if sql is None:
             die("no natural key is declared to count the rows the phone "
                 "conversion added to {0}".format(table))

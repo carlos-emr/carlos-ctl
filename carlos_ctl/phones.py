@@ -14,7 +14,7 @@ import json
 import os
 import re
 import subprocess
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import dbops, o19manifest
 from .o19host import Host
@@ -22,9 +22,16 @@ from .util import die, log, need_root, prop_get, run, warn
 
 CLI_CLASS = "io.github.carlos_emr.carlos.phone.conversion.PhoneNumberConversionCli"
 DEFAULT_PREFIX = "905-"
-#: natural key of the tables the conversion adds rows to (phone_preference and
-#: phoneComment in demographicExt), for counting rows with no staging twin
-ADDED_ROW_KEYS = {"demographicExt": ["demographic_no", "key_val"]}
+#: (key column, value column) of the key/value tables the marker names in
+#: `contact_keys`, `notes_keys` and `added_row_keys`: the archive's
+#: `field_name` is the key, and the value column is what the step changes
+KEY_VALUE_COLUMNS = {"demographicExt": ("key_val", "value"),
+                     "property": ("name", "value")}
+#: archive kinds whose value was NOT changed (the spec's kinds table): the
+#: stored value must still be the copy's own, whatever value_after holds
+UNCHANGED_KINDS = ("left", "noted")
+#: the name P7's row count gives the ledger of the rows the step added
+STEP = "phone conversion"
 
 
 def feature() -> Optional[Dict]:
@@ -230,3 +237,433 @@ def print_summary(report: Dict, dry_run: bool) -> None:
     if (not dry_run and isinstance(not_stored, int)
             and not isinstance(not_stored, bool) and not_stored > 0):
         warn_not_stored(report)
+
+
+# ---------------------------------------------------------------------------
+# what the import's verification (o19import._row_parity, phase P7) is told
+# ---------------------------------------------------------------------------
+#
+# The step rewrote contact values in the target after the copy and archived
+# each original in the marker's archive table, one row per column value of
+# the run. P7's value checks expect, for a value that has such a row, the
+# row's "after"; a second check shows each row's "before" is the value the
+# copy wrote. Together: what is stored is either what the copy wrote or the
+# recorded conversion of exactly that. The SQL here names tables, columns
+# and counts only: no value is ever read into Python or reported.
+
+def _literal(text: str) -> str:
+    from .util import sql_escape
+    return "'{0}'".format(sql_escape(str(text)))
+
+
+def _binary_text(expr: str) -> str:
+    """`expr` as utf8mb4 bytes: equality with no collation, so case,
+    accents and a trailing space all count."""
+    return "BINARY CONVERT({0} USING utf8mb4)".format(expr)
+
+
+def _exact_text(expr: str) -> str:
+    """`expr` as a utf8mb4 string under an EXPLICIT binary collation, so a
+    CASE mixing it with the copy's own expression (latin1 staging, another
+    utf8mb4 collation) never raises an illegal mix of collations."""
+    return "CONVERT({0} USING utf8mb4) COLLATE utf8mb4_bin".format(expr)
+
+
+def table_fields(section: Dict) -> Dict[str, Dict[str, List[str]]]:
+    """`{table: {"columns": [...], "keys": [...]}}` from the marker: the
+    columns the step changes (contact, whole and notes columns) and, for a
+    key/value table, the keys whose value it changes.
+
+    A key/value table this module has no columns for is refused (ValueError)
+    rather than left out: a marker naming one is a CARLOS this carlos-ctl
+    cannot verify, and saying so beats a check that quietly does less."""
+    out: Dict[str, Dict[str, List[str]]] = {}
+    for name in ("contact_columns", "whole_columns", "notes_columns"):
+        for table, columns in (section.get(name) or {}).items():
+            spec = out.setdefault(table, {"columns": [], "keys": []})
+            spec["columns"] += [c for c in columns if c not in spec["columns"]]
+    for name in ("contact_keys", "notes_keys"):
+        for table, keys in (section.get(name) or {}).items():
+            if table not in KEY_VALUE_COLUMNS:
+                raise ValueError("{0}: the phone conversion marker names keys of a "
+                                 "table whose key and value columns carlos-ctl does "
+                                 "not know".format(table))
+            spec = out.setdefault(table, {"columns": [], "keys": []})
+            spec["keys"] += [k for k in keys if k not in spec["keys"]]
+    for table, spec in out.items():
+        if spec["keys"] and KEY_VALUE_COLUMNS[table][1] in spec["columns"]:
+            raise ValueError("{0}: the phone conversion marker names {1} both as "
+                             "a column and as the value of its keys".format(
+                                 table, KEY_VALUE_COLUMNS[table][1]))
+    return out
+
+
+def _archive_ref(dst_schema: str, arch_table: str) -> str:
+    from .o19etl import ident
+    return "{0}.{1}".format(ident(dst_schema), ident(arch_table))
+
+
+def _run_rows(run_id: int, table: str) -> str:
+    """The archive rows `a` of this run for `table`, by the leading columns
+    of the archive's (run_id, table_name, field_name, row_key) index."""
+    return ("a.run_id = {0} AND a.table_name = {1} AND BINARY a.table_name = {1}"
+            .format(int(run_id), _literal(table)))
+
+
+def _field_in(names: Sequence[str]) -> str:
+    return "CAST(a.field_name AS BINARY) IN ({0})".format(
+        ", ".join(_literal(n) for n in names))
+
+
+def post_copy(section: Dict, run_id: int, arch_table: str, *,
+              dst_schema: str, dst_keys: Dict[str, Sequence[str]],
+              dst_info: Dict[str, Dict[str, dict]]) -> Dict[str, Tuple[str, Dict]]:
+    """The value checks' `post_copy` for the import's run: per table,
+    `("FALSE", {column: (condition, value)})`, each column a pair whose
+    condition is "this run archived this column of this row" and whose
+    value is that archive row's `value_after`.
+
+    The archive row is read by `run_id`, `table_name`, `field_name` and
+    `row_key` (the row's primary key as text) and is any kind but `run`
+    and the kinds that leave the value unchanged (`left`, `noted`): for
+    those the check keeps expecting the copy's own value. For a key/value
+    table one pair, on the value column, reads the row whose `field_name`
+    is the row's own key and one the marker names.
+
+    The conditions read the LIVE row `d`, which is what the archive names:
+    in the copy class `d` is the staging row's id-intact twin, and in the
+    merge class (`property`) it is the only side that has the id the
+    conversion saw -- the merge renumbered the clinic's rows, and the seed
+    check has no staging row at all. Columns and keys are matched under
+    the archive's own collation (index use) and then byte for byte.
+
+    `dst_keys` and `dst_info` are the target's introspection
+    (`o19etl.primary_key_columns`, `o19etl.introspect_columns`). A table
+    the target lacks is left out (the copy checks skip it too); a contact
+    table without a one-column primary key raises ValueError, because its
+    archive rows cannot name a row."""
+    from .o19etl import ident, target_key_expr
+    arch_cols = dst_info.get(arch_table)
+    if not arch_cols or not {"row_key", "field_name"} <= set(arch_cols):
+        raise ValueError("the target has no {0} table to verify the phone "
+                         "conversion against".format(arch_table))
+    arch = _archive_ref(dst_schema, arch_table)
+    kinds = ", ".join(_literal(k) for k in ("run",) + UNCHANGED_KINDS)
+    out: Dict[str, Tuple[str, Dict]] = {}
+    for table, spec in sorted(table_fields(section).items()):
+        cols = dst_info.get(table)
+        if not cols:
+            continue
+        key = list(dst_keys.get(table) or ())
+        if len(key) != 1:
+            raise ValueError("{0}: the phone conversion's archive names a row by "
+                             "a one-column primary key, which this table does "
+                             "not have".format(table))
+        row = "CAST(d.{0} AS CHAR)".format(ident(key[0]))
+        row_match = ("a.row_key = {0} AND {1} = {2}".format(
+            target_key_expr(row, arch_cols["row_key"]),
+            _binary_text("a.row_key"), _binary_text(row)))
+
+        def pair(field_match: str):
+            where = "{0} AND {1} AND {2} AND a.kind NOT IN ({3})".format(
+                _run_rows(run_id, table), field_match, row_match, kinds)
+            return ("EXISTS (SELECT 1 FROM {0} a WHERE {1})".format(arch, where),
+                    _exact_text("(SELECT a.value_after FROM {0} a WHERE {1})"
+                                .format(arch, where)))
+
+        replacements = {}
+        for column in spec["columns"]:
+            if column in cols:
+                replacements[column] = pair(
+                    "a.field_name = {0} AND BINARY a.field_name = {0}".format(
+                        _literal(column)))
+        if spec["keys"]:
+            key_col, value_col = KEY_VALUE_COLUMNS[table]
+            if key_col in cols and value_col in cols:
+                live_key = "d.{0}".format(ident(key_col))
+                replacements[value_col] = pair(
+                    "a.field_name = {0} AND {1} = {2} AND {3}".format(
+                        target_key_expr(live_key, arch_cols["field_name"]),
+                        _binary_text("a.field_name"), _binary_text(live_key),
+                        _field_in(spec["keys"])))
+        if replacements:
+            out[table] = ("FALSE", replacements)
+    return out
+
+
+def archived_original_mismatch_sql(table: str, entry: dict, src_schema: str,
+                                   dst_schema: str, run_id: int, *,
+                                   section: Dict, key: Sequence[str],
+                                   src_cols: Dict[str, dict],
+                                   dst_cols: Dict[str, dict],
+                                   repaired: Optional[set] = None,
+                                   archive_schema: Optional[str] = None) -> str:
+    """Counts the run's archive rows for `table` whose `value_before` is not
+    exactly (bytes, NULL-safe) the value the import wrote in that row's
+    column before the conversion ran.
+
+    `entry` is the value checks' entry (`o19etl.value_check_entry`), so the
+    expected value is the copy's own expression (`o19etl.written_expr`)
+    over the staged row with the archive row's key. For the merge class
+    (`property`) a seed row's value is the pre-merge snapshot's and an
+    appended row's is the merge's expression over the staging row the id
+    map pairs it with. For a key/value table the staged row must also hold
+    the archive row's key. A row with no staged counterpart expects NULL,
+    which is what a note-added row of a comment the step created holds.
+
+    Only the fields the marker names are read: a change to any other field
+    is not expected by `post_copy`, so the copy check already fails it."""
+    from .o19etl import (ident, idmap_table, preseed_table, target_key_expr,
+                         written_expr)
+    spec = table_fields(section).get(table)
+    if spec is None:
+        raise ValueError("{0}: not a table the phone conversion changes".format(table))
+    key = list(key)
+    if len(key) != 1:
+        raise ValueError("{0}: the phone conversion's archive names a row by a "
+                         "one-column primary key, which this table does not "
+                         "have".format(table))
+    pk = key[0]
+    copied = set(entry.get("cols") or ())
+    arch = _archive_ref(dst_schema, section.get("archive_table")
+                        or "phone_number_original")
+    kv = KEY_VALUE_COLUMNS.get(table) if spec["keys"] else None
+
+    def same_key(alias_value: str) -> str:
+        return " AND {0} = {1}".format(_binary_text(alias_value),
+                                       _binary_text("a.field_name"))
+
+    def by_row(alias: str, cols: Dict[str, dict]) -> str:
+        return "{0}.{1} = {2} AND {3} = {4}".format(
+            alias, ident(pk), target_key_expr("a.row_key", cols.get(pk, {})),
+            _binary_text("CAST({0}.{1} AS CHAR)".format(alias, ident(pk))),
+            _binary_text("a.row_key"))
+
+    def written(col: str) -> Optional[str]:
+        if col not in copied or col not in dst_cols:
+            return None
+        return written_expr(entry, col, dst_cols, repaired, archive_schema)
+
+    if entry.get("class") == "merge":
+        surrogate = entry.get("surrogate_pk")
+        if surrogate != pk or not archive_schema:
+            raise ValueError("{0}: a merged table's archived originals are paired "
+                             "through its id map, which this table does not "
+                             "have".format(table))
+        seed = "{0}.{1} p".format(ident(archive_schema), ident(preseed_table(table)))
+        staged = ("{0}.{1} s JOIN {2}.{3} m ON m.old_id <=> s.{4}".format(
+            ident(src_schema), ident(table), ident(archive_schema),
+            ident(idmap_table(table)), ident(pk)))
+        appended_row = ("m.new_id = {0} AND {1} = {2}".format(
+            target_key_expr("a.row_key", dst_cols.get(pk, {})),
+            _binary_text("CAST(m.new_id AS CHAR)"), _binary_text("a.row_key")))
+
+        def held(col: str, key_col: Optional[str] = None) -> str:
+            seed_where = by_row("p", dst_cols) + (
+                same_key("p." + ident(key_col)) if key_col else "")
+            value = written(col)
+            key_value = written(key_col) if key_col else None
+            if value is None or (key_col and key_value is None):
+                clinic = "NULL"
+            else:
+                clinic = "(SELECT {0} FROM {1} WHERE {2}{3})".format(
+                    value, staged, appended_row,
+                    same_key(key_value) if key_col else "")
+            return ("CASE WHEN EXISTS (SELECT 1 FROM {0} WHERE {1}) THEN {2} "
+                    "ELSE {3} END".format(
+                        seed, by_row("p", dst_cols),
+                        _exact_text("(SELECT p.{0} FROM {1} WHERE {2})".format(
+                            ident(col), seed, seed_where)),
+                        _exact_text(clinic)))
+    else:
+        def held(col: str, key_col: Optional[str] = None) -> str:
+            value = written(col)
+            key_value = written(key_col) if key_col else None
+            if value is None or (key_col and key_value is None):
+                return _exact_text("NULL")
+            return _exact_text("(SELECT {0} FROM {1}.{2} s WHERE {3}{4})".format(
+                value, ident(src_schema), ident(table), by_row("s", src_cols),
+                same_key(key_value) if key_col else ""))
+
+    branches = ["WHEN BINARY a.field_name = {0} THEN {1}".format(
+        _literal(col), held(col)) for col in spec["columns"]]
+    if kv:
+        otherwise = held(kv[1], kv[0])
+    else:
+        otherwise = "NULL"
+    expected = ("CASE {0} ELSE {1} END".format(" ".join(branches), otherwise)
+                if branches else otherwise)
+    return ("SELECT COUNT(*) FROM {0} a WHERE {1} AND a.kind <> 'run' AND {2} "
+            "AND NOT ({3} <=> {4})".format(
+                arch, _run_rows(run_id, table),
+                _field_in(spec["columns"] + spec["keys"]),
+                _binary_text("a.value_before"), _binary_text(expected)))
+
+
+def archived_original_parity(query, section: Dict, run_id: int,
+                             src_schema: str, dst_schema: str,
+                             archive_schema: str,
+                             src_info: Dict[str, Dict[str, dict]],
+                             dst_info: Dict[str, Dict[str, dict]],
+                             repairs: Optional[Dict[str, Sequence[str]]] = None,
+                             protect_charset_residuals: bool = True,
+                             ) -> Tuple[List[str], List[str]]:
+    """(ok_lines, mismatch_lines): every archived original of the run is the
+    value the import wrote, and the run holds one row per column value.
+
+    Counts and table names only. A table the run archived rows for but
+    whose originals cannot be compared (not staged, not a copied or merged
+    table) is a mismatch, never a pass: the archive is the only copy of
+    those values once the import is cleaned up."""
+    from . import o19etl, o19map_schema
+    ok: List[str] = []
+    bad: List[str] = []
+    arch_table = section.get("archive_table") or "phone_number_original"
+    arch = _archive_ref(dst_schema, arch_table)
+    repairs = repairs or {}
+
+    def count(table: str, sql: str) -> Optional[int]:
+        try:
+            return int(query(sql)[0][0])
+        except Exception as exc:                      # noqa: BLE001
+            bad.append("{0}: archived phone originals could not be checked "
+                       "({1})".format(table, o19etl._query_reason(exc)))
+            return None
+
+    twice = count(arch_table, (
+        "SELECT COUNT(*) FROM (SELECT 1 FROM {0} a WHERE a.run_id = {1} AND "
+        "a.kind <> 'run' GROUP BY CAST(a.table_name AS BINARY), "
+        "CAST(a.field_name AS BINARY), CAST(a.row_key AS BINARY) "
+        "HAVING COUNT(*) > 1) t".format(arch, int(run_id))))
+    if twice:
+        bad.append("{0}: the phone conversion archived {1} column value(s) more "
+                   "than once in one run".format(arch_table, twice))
+    try:
+        fields = table_fields(section)
+    except ValueError as exc:
+        return ok, bad + [str(exc)]
+    src_tables = o19etl.schema_tables(query, src_schema)
+    dst_keys = o19etl.primary_key_columns(query, dst_schema)
+    for table in sorted(fields):
+        entry = o19map_schema.TABLES.get(table)
+        reason = None
+        if entry is None or entry.get("class") not in ("copy", "merge"):
+            reason = "not a table the import copies or merges"
+        elif table not in src_tables or table not in src_info:
+            reason = "not in the staged dump"
+        elif table not in dst_info:
+            reason = "not in the target"
+        else:
+            entry = o19etl.value_check_entry(table, entry, src_info, dst_info,
+                                             src_tables, protect_charset_residuals)
+            if entry is None:
+                reason = "no column the import copies"
+        if reason:
+            n = count(table, "SELECT COUNT(*) FROM {0} a WHERE {1} AND "
+                             "a.kind <> 'run'".format(arch, _run_rows(run_id, table)))
+            if n:
+                bad.append("{0}: {1} archived phone original(s) cannot be compared "
+                           "with the staged dump ({2})".format(table, n, reason))
+            continue
+        try:
+            sql = archived_original_mismatch_sql(
+                table, entry, src_schema, dst_schema, run_id, section=section,
+                key=dst_keys.get(table) or (), src_cols=src_info[table],
+                dst_cols=dst_info[table], repaired=set(repairs.get(table) or ()),
+                archive_schema=archive_schema)
+        except ValueError as exc:
+            bad.append(str(exc))
+            continue
+        n = count(table, sql)
+        if n:
+            bad.append("{0}: {1} archived phone original(s) are not the value the "
+                       "import wrote".format(table, n))
+        elif n == 0:
+            ok.append("{0} (phone numbers): every archived original is the value "
+                      "the import wrote".format(table))
+    return ok, bad
+
+
+def added_row_predicates(section: Dict) -> Dict[str, Tuple[str, str]]:
+    """`row_parity`'s `appended_where`: per table the step adds rows to,
+    (STEP, the predicate on `d` its added rows satisfy) -- a key the marker
+    names under `added_row_keys`, byte for byte."""
+    out: Dict[str, Tuple[str, str]] = {}
+    for table, keys in sorted((section.get("added_row_keys") or {}).items()):
+        if table not in KEY_VALUE_COLUMNS:
+            raise ValueError("{0}: the phone conversion marker names keys of a "
+                             "table whose key column carlos-ctl does not "
+                             "know".format(table))
+        column = "d.`{0}`".format(KEY_VALUE_COLUMNS[table][0])
+        out[table] = (STEP, "{0} IS NOT NULL AND CAST({0} AS BINARY) IN ({1})".format(
+            column, ", ".join(_literal(k) for k in keys)))
+    return out
+
+
+def added_note_parity(query, section: Dict, run_id: int, src_schema: str,
+                      dst_schema: str,
+                      dst_info: Optional[Dict[str, Dict[str, dict]]] = None,
+                      ) -> Tuple[List[str], List[str]]:
+    """(ok_lines, mismatch_lines): the notes rows the step added (a
+    `phoneComment` for a patient who had none) pair one for one with the
+    run's `note-added` archive rows whose `value_before` is NULL.
+
+    The row count already holds the step to the number it recorded; this
+    holds each added notes row to an archived note, so a row the ledger
+    counted but the archive does not explain fails here."""
+    from . import o19etl
+    ok: List[str] = []
+    bad: List[str] = []
+    arch_table = section.get("archive_table") or "phone_number_original"
+    arch = _archive_ref(dst_schema, arch_table)
+    notes = section.get("notes_keys") or {}
+    added = section.get("added_row_keys") or {}
+    pairs = [(t, k) for t in sorted(added) for k in added[t]
+             if k in (notes.get(t) or ())]
+    if not pairs:
+        return ok, bad
+    if dst_info is None:
+        dst_info = o19etl.introspect_columns(query, dst_schema)
+    dst_keys = o19etl.primary_key_columns(query, dst_schema)
+    arch_cols = dst_info.get(arch_table) or {}
+    for table, note_key in pairs:
+        key = list(dst_keys.get(table) or ())
+        twinless = o19etl.appended_twinless_predicate(table, src_schema,
+                                                      dst_info.get(table))
+        if twinless is None or len(key) != 1 or table not in dst_info \
+                or "row_key" not in arch_cols:
+            bad.append("{0}: the {1} rows the phone conversion added cannot be "
+                       "paired with its archive".format(table, note_key))
+            continue
+        row = "CAST(d.{0} AS CHAR)".format(o19etl.ident(key[0]))
+        column = "d.`{0}`".format(KEY_VALUE_COLUMNS[table][0])
+        added_rows = ("FROM {0}.{1} d WHERE {2} AND CAST({3} AS BINARY) = {4}"
+                      .format(o19etl.ident(dst_schema), o19etl.ident(table),
+                              twinless, column, _literal(note_key)))
+        new_notes = ("{0} AND a.field_name = {1} AND BINARY a.field_name = {1} "
+                     "AND a.kind = 'note-added' AND a.value_before IS NULL"
+                     .format(_run_rows(run_id, table), _literal(note_key)))
+        unexplained = ("NOT EXISTS (SELECT 1 FROM {0} a WHERE {1} AND "
+                       "a.row_key = {2} AND {3} = {4})".format(
+                           arch, new_notes,
+                           o19etl.target_key_expr(row, arch_cols["row_key"]),
+                           _binary_text("a.row_key"), _binary_text(row)))
+        sql = ("SELECT (SELECT COUNT(*) {0}), (SELECT COUNT(*) FROM {1} a WHERE "
+               "{2}), (SELECT COUNT(*) {0} AND {3})".format(
+                   added_rows, arch, new_notes, unexplained))
+        try:
+            rows, notes_archived, unpaired = (int(v) for v in query(sql)[0][:3])
+        except Exception as exc:                      # noqa: BLE001
+            bad.append("{0}: the {1} rows the phone conversion added could not be "
+                       "checked ({2})".format(table, note_key, o19etl._query_reason(exc)))
+            continue
+        if rows != notes_archived or unpaired:
+            bad.append("{0}: {1} added {2} row(s), but the conversion archived {3} "
+                       "new note(s){4}".format(
+                           table, rows, note_key, notes_archived,
+                           "; {0} added row(s) have no archived note".format(unpaired)
+                           if unpaired else ""))
+        else:
+            ok.append("{0}: {1} added {2} row(s), each with its new note in the "
+                      "phone conversion's archive".format(table, rows, note_key))
+    return ok, bad

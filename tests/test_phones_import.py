@@ -139,9 +139,9 @@ class RunPhonesTest(_Base):
         self.assertEqual(entry["run_id"], 7)
         self.assertEqual(entry["appended"], {"demographicExt": 12})
         self.assertEqual(entry["report"]["runId"], 99)
+        # counted as P7's row parity counts it (o19etl.APPENDED_ROW_KEYS)
         sql.assert_called_once_with(
-            "demographicExt", o19import.STAGING_SCHEMA, "carlos",
-            keys=["demographic_no", "key_val"])
+            "demographicExt", o19import.STAGING_SCHEMA, "carlos")
         self.assertTrue(any("`carlos`" in q and RUN_ID_SQL in q
                             for q in self.queries))
         self.assertIn("SELECT COUNT(*) FROM ADDED", self.queries)
@@ -160,15 +160,18 @@ class RunPhonesTest(_Base):
             o19import.run_phones(ctx)
         self.assertNotIn("phones", ctx["state"]["phases"])
 
-    def test_added_rows_have_a_declared_natural_key(self):
-        self.assertIsNone(o19import.o19etl.appended_row_count_sql(
-            "demographicExt", o19import.STAGING_SCHEMA, "carlos"))
+    def test_added_rows_are_counted_by_id_the_way_parity_counts_them(self):
+        # one definition for the ledger and P7: by id, because the table
+        # keeps older rows of a key, so a natural key can find a "twin" for
+        # a row the step added
+        self.assertEqual(o19import.o19etl.APPENDED_ROW_KEYS["demographicExt"], ["id"])
         sql = o19import.o19etl.appended_row_count_sql(
-            "demographicExt", o19import.STAGING_SCHEMA, "carlos",
-            keys=phones.ADDED_ROW_KEYS["demographicExt"])
-        self.assertIsNotNone(sql)
-        self.assertIn("`demographic_no`", sql)
-        self.assertIn("`key_val`", sql)
+            "demographicExt", o19import.STAGING_SCHEMA, "carlos")
+        self.assertEqual(sql, "SELECT COUNT(*) FROM `carlos`.`demographicExt` d "
+                              "WHERE NOT EXISTS (SELECT 1 FROM `o19_import`."
+                              "`demographicExt` s WHERE d.`id` <=> s.`id`)")
+        for table in SECTION["added_row_keys"]:
+            self.assertIn(table, o19import.o19etl.APPENDED_ROW_KEYS)
 
     def test_step_reports_counts_and_no_value(self):
         with self.patched(), mock.patch.object(

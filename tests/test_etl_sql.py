@@ -3460,5 +3460,55 @@ class TestConsentLiveHelper(unittest.TestCase):
         self.assertNotIn("Consent", o19etl.POST_ETL_REWRITTEN)
 
 
+class TestPostCopyPairs(unittest.TestCase):
+    """`post_copy` replacements: a bare expression keeps the table's
+    condition (the document placeholders); a (condition, expression) pair
+    decides its own column (the phone conversion's archive rows)."""
+
+    ENTRY = {"class": "copy", "cols": ["id", "phone", "note"]}
+    DST = {c: {"type": "varchar", "column_type": "varchar(32)",
+               "nullable": True, "char_len": 32, "octet_len": 128,
+               "has_default": False, "default": None,
+               "auto_increment": False} for c in ("phone", "note")}
+    DST["id"] = {"type": "int", "column_type": "int(11)", "nullable": False,
+                 "char_len": 0, "octet_len": 0, "has_default": False,
+                 "default": None, "auto_increment": False}
+
+    def sql(self, post_copy):
+        return o19etl.copy_value_mismatch_sql(
+            "t", self.ENTRY, "src", "dst", self.DST, ["id"], post_copy=post_copy)
+
+    def test_a_bare_expression_keeps_the_tables_condition(self):
+        sql = self.sql(("T_COND", {"phone": "'p'"}))
+        self.assertIn("CASE WHEN T_COND THEN 'p' ELSE s.`phone` END", sql)
+
+    def test_a_pair_decides_its_own_column(self):
+        sql = self.sql(("FALSE", {"phone": ("P_COND", "'p'"),
+                                  "note": ("N_COND", "'n'")}))
+        self.assertIn("CASE WHEN P_COND THEN 'p' ELSE s.`phone` END", sql)
+        self.assertIn("CASE WHEN N_COND THEN 'n' ELSE s.`note` END", sql)
+        self.assertNotIn("WHEN FALSE", sql)
+
+    def test_both_forms_mix_in_one_table(self):
+        sql = self.sql(("T_COND", {"phone": ("P_COND", "'p'"), "note": "'n'"}))
+        self.assertIn("CASE WHEN P_COND THEN 'p' ELSE s.`phone` END", sql)
+        self.assertIn("CASE WHEN T_COND THEN 'n' ELSE s.`note` END", sql)
+
+    def test_a_column_no_replacement_names_is_the_copys_own(self):
+        sql = self.sql(("FALSE", {"phone": ("P_COND", "'p'")}))
+        self.assertNotIn("ELSE s.`note`", sql)
+        self.assertIn("BINARY CONVERT(s.`note` USING utf8mb4)", sql)
+
+    def test_no_post_copy_is_todays_statement(self):
+        self.assertEqual(self.sql(None), self.sql(("FALSE", {})))
+        self.assertNotIn("CASE WHEN", self.sql(None))
+
+    def test_post_copy_expr_returns_the_original_unnamed(self):
+        self.assertEqual(o19etl.post_copy_expr(None, "c", "X"), "X")
+        self.assertEqual(o19etl.post_copy_expr(("C", {"d": "Y"}), "c", "X"), "X")
+        self.assertEqual(o19etl.post_copy_expr(("C", {"c": ("O", "Y")}), "c", "X"),
+                         "CASE WHEN O THEN Y ELSE X END")
+
+
 if __name__ == "__main__":
     unittest.main()
