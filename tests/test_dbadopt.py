@@ -738,7 +738,7 @@ class TestDbBaselinePhoneCounts(unittest.TestCase):
 
     setUp = TestDryRunDrivesTheWholePlan.setUp
 
-    REPORT = {"changed": 40, "sevenDigit": 31, "clinicPrefix": "905-",
+    REPORT = {"changed": 40, "sevenDigit": 31,
               "byKind": {"converted": 30, "left": 1}, "byFix": {"A": 4}}
 
     def _run(self, args, feature=True, report=None, flyway=0):
@@ -758,8 +758,7 @@ class TestDbBaselinePhoneCounts(unittest.TestCase):
     @unittest.skipUnless(os.path.isdir(REPO_MIGRATIONS), "source checkout only")
     def test_db_baseline_dry_run_reports_phone_counts(self):
         printed = self._run(["--dry-run"])
-        self.conversion.assert_called_once_with("dry-run", "operator-command",
-                                                clinic_prefix="905-")
+        self.conversion.assert_called_once_with("dry-run", "operator-command")
         for needle in ("seven-digit phone numbers: 31", "phoneprefix: 905-",
                        "by kind converted: 30", "by fix A: 4"):
             self.assertIn(needle, printed)

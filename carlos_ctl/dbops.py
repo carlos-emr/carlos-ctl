@@ -605,7 +605,7 @@ def cmd_db_migrate(argv) -> int:
     if not converting:
         return run_flyway("migrate")
     # The phone conversion migration reads these from the JVM's environment.
-    extra_env = {"CARLOS_PHONE_PREFIX": phones.deployed_prefix()}
+    extra_env = {}
     if area_code is not None:
         extra_env["CARLOS_PHONE_LOCAL_AREA_CODE"] = area_code
     rc = run_flyway("migrate", extra_env=extra_env)
@@ -1174,8 +1174,7 @@ def cmd_demo_data(argv) -> int:
         # The dump predates the stored form; convert it now that the marker
         # table says the load is complete.
         try:
-            phones.run_conversion("convert", "demo-data",
-                                  clinic_prefix=phones.deployed_prefix())
+            phones.run_conversion("convert", "demo-data")
         except SystemExit:
             warn("the demonstration data and its document files are loaded, "
                  "but its phone numbers were not converted. Nothing else "

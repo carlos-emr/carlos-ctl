@@ -995,8 +995,7 @@ def cmd_db_baseline(argv) -> int:
     # an OSCAR 19 schema lacks), so the counts come before anything changes.
     phone_report = None
     if phones.feature() is not None:
-        phone_report = phones.run_conversion(
-            "dry-run", "operator-command", clinic_prefix=phones.deployed_prefix())
+        phone_report = phones.run_conversion("dry-run", "operator-command")
 
     if dry_run:
         if phone_report is not None:
@@ -1064,7 +1063,7 @@ def cmd_db_baseline(argv) -> int:
         if seven:
             _log("adopted. Now run: carlos-ctl db-migrate --local-area-code NNN "
                  "({0} seven-digit phone numbers; this clinic's phoneprefix is "
-                 "{1})".format(seven, phone_report.get("clinicPrefix", "")))
+                 "{1})".format(seven, phones.deployed_prefix()))
         else:
             _log("adopted. Now run: carlos-ctl db-migrate")
         # Repeated here on purpose: the per-table line was printed before

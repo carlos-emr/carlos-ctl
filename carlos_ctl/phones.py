@@ -97,7 +97,7 @@ def stale_tables(section: Dict, tables: Dict) -> List[str]:
 
 
 def run_conversion(mode: str, route: str, *, area_code: Optional[str] = None,
-                   clinic_prefix: Optional[str] = None, schema: Optional[str] = None,
+                   schema: Optional[str] = None,
                    stale_tables: Sequence[str] = ()) -> Dict:
     """Run the conversion class from the deployed webapp and return its report.
 
@@ -111,8 +111,6 @@ def run_conversion(mode: str, route: str, *, area_code: Optional[str] = None,
             CLI_CLASS, mode, "--route", route]
     if area_code:
         argv += ["--local-area-code", area_code]
-    if clinic_prefix:
-        argv += ["--clinic-prefix", clinic_prefix]
     if schema:
         argv += ["--schema", schema]
     if stale_tables:
@@ -190,8 +188,7 @@ def cmd_phone_convert(argv) -> int:
         warn("this rewrites every phone and fax number in the database. Take a "
              "database backup first (carlos-ctl backup full); the originals are "
              "also kept in the phone_number_original table.")
-    report = run_conversion(mode, "operator-command", area_code=area_code,
-                            clinic_prefix=deployed_prefix())
+    report = run_conversion(mode, "operator-command", area_code=area_code)
     print_summary(report, dry_run)
     return 0
 
@@ -201,9 +198,12 @@ def warn_not_stored(report: Dict) -> None:
     warn("\n".join(not_stored_lines(report)))
 
 
-def summary_lines(report: Dict, dry_run: bool) -> List[str]:
+def summary_lines(report: Dict, dry_run: bool,
+                  prefix: Optional[str] = None) -> List[str]:
     """Counts, table and field names and reasons only: never a value or an
-    identifier."""
+    identifier. `prefix` is the clinic's phoneprefix as the caller knows it
+    (the import passes its bundle's); by default the deployed one. The
+    conversion no longer reports it."""
     lines = [("would change" if dry_run else "changed")
              + f" {report.get('changed', 0):,} values"]
     for title, key in (("by kind", "byKind"), ("by fix", "byFix")):
@@ -224,14 +224,15 @@ def summary_lines(report: Dict, dry_run: bool) -> List[str]:
         except (KeyError, TypeError):
             die("the phone number conversion report is malformed (a skipped entry)")
     lines.append(f"  seven-digit phone numbers: {report.get('sevenDigit', 0)}")
-    lines.append(f"  phoneprefix: {report.get('clinicPrefix', '')}")
+    lines.append(f"  phoneprefix: {deployed_prefix() if prefix is None else prefix}")
     return lines
 
 
-def print_summary(report: Dict, dry_run: bool) -> None:
+def print_summary(report: Dict, dry_run: bool,
+                  prefix: Optional[str] = None) -> None:
     """Shared by phone-convert, the db-baseline dry-run report and the
     import step."""
-    for line in summary_lines(report, dry_run):
+    for line in summary_lines(report, dry_run, prefix):
         log(line)
     not_stored = report.get("notStored")
     if (not dry_run and isinstance(not_stored, int)

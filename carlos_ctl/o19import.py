@@ -2830,7 +2830,7 @@ def run_phones(ctx) -> None:
     area_code, prefix = _phone_inputs(ctx)
     stale = phones.stale_tables(section, o19map_schema.TABLES)
     report = HOST.phone_conversion(
-        "convert", "import", area_code=area_code, clinic_prefix=prefix,
+        "convert", "import", area_code=area_code,
         stale_tables=stale)
     query, target = ctx["query"], ctx["target_db"]
     archive = section.get("archive_table") or "phone_number_original"
@@ -2850,8 +2850,8 @@ def run_phones(ctx) -> None:
                 "conversion added to {0}".format(table))
         appended[table] = int(query(sql)[0][0])
     report_append(ctx["state_dir"], "Phone numbers",
-                  "\n".join(phones.summary_lines(report, False)))
-    phones.print_summary(report, False)
+                  "\n".join(phones.summary_lines(report, False, prefix)))
+    phones.print_summary(report, False, prefix)
     mark_done(ctx["state_dir"], ctx["state"], "phones",
               run_id=int(run_id), appended=appended, report=report)
 
@@ -2867,10 +2867,10 @@ def run_phones_dry_run(ctx) -> None:
         return
     area_code, prefix = _phone_inputs(ctx)
     report = HOST.phone_conversion(
-        "dry-run", "import", schema=STAGING_SCHEMA, clinic_prefix=prefix,
+        "dry-run", "import", schema=STAGING_SCHEMA,
         area_code=area_code)
     report_append(ctx["state_dir"], title,
-                  "\n".join(phones.summary_lines(report, True)))
+                  "\n".join(phones.summary_lines(report, True, prefix)))
 
 
 def write_private(path: str, text: str) -> None:

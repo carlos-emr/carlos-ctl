@@ -29,7 +29,7 @@ TABLES = {"demographic": {"class": "copy"}, "pharmacyInfo": {"class": "copy"},
           "demographicExt": {"class": "copy"}, "property": {"class": "merge"},
           "provider": {"class": "copy"}, "clinic": {"class": "copy"}}
 REPORT = {"mode": "convert", "route": "import", "runId": 99, "changed": 5,
-          "notStored": 0, "sevenDigit": 2, "clinicPrefix": "604-",
+          "notStored": 0, "sevenDigit": 2,
           "byKind": {"converted": 4, "cleared": 1}, "byFix": {"A": 1},
           "zerosOrX": 0, "skipped": [], "addedRows": {}}
 RUN_ID_SQL = "WHERE kind='run' AND route='import'"
@@ -115,7 +115,7 @@ class RunPhonesTest(_Base):
         mode, route, kw = self.host.calls[0]
         self.assertEqual((mode, route), ("convert", "import"))
         self.assertEqual(kw["area_code"], "604")
-        self.assertEqual(kw["clinic_prefix"], "604-")
+        self.assertNotIn("clinic_prefix", kw)
         self.assertEqual(sorted(kw["stale_tables"]),
                          ["clinic", "demographic", "demographicExt",
                           "pharmacyInfo", "provider"])
@@ -237,8 +237,7 @@ class DryRunPhonesTest(_Base):
             o19import.run_phones_dry_run(self.ctx(dry_run=True))
         self.assertEqual(self.host.calls, [(
             "dry-run", "import",
-            {"schema": "o19_import", "clinic_prefix": "604-",
-             "area_code": "604"})])
+            {"schema": "o19_import", "area_code": "604"})])
         title, body = self.append.call_args[0][1:3]
         self.assertEqual(title, "Phone numbers (dry run)")
         for text in ("converted: 4", "by fix A: 1", "seven-digit phone numbers: 31",

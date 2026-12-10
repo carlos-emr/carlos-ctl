@@ -107,10 +107,10 @@ class PhonesLaunchTest(unittest.TestCase):
         self.assertNotIn("s3cret", " ".join(argv))
 
     def test_launch_adds_each_option_once(self):
-        calls = self._run_conversion("convert", "import", area_code="604", clinic_prefix="905-",
+        calls = self._run_conversion("convert", "import", area_code="604",
                                      schema="o19_import", stale_tables=("demographic", "provider"),
                                      stdout="{}")
-        self.assertEqual(calls[0][0][7:], ["--local-area-code", "604", "--clinic-prefix", "905-",
+        self.assertEqual(calls[0][0][7:], ["--local-area-code", "604",
                                            "--schema", "o19_import",
                                            "--stale-archive-tables", "demographic,provider"])
 
@@ -215,7 +215,7 @@ class PhonesLaunchTest(unittest.TestCase):
 
 class PhoneConvertVerbTest(unittest.TestCase):
 
-    REPORT = {"changed": 1204, "sevenDigit": 31, "clinicPrefix": "905-",
+    REPORT = {"changed": 1204, "sevenDigit": 31,
               "byKind": {"converted": 1100, "cleared": 40}, "byFix": {"A": 4, "B": 3}}
 
     def _invoke(self, argv, feature=True, refusal=None, validate=0, prefix="604-"):
@@ -265,7 +265,7 @@ class PhoneConvertVerbTest(unittest.TestCase):
         self._refused("unknown option: --force")
 
     def test_dry_run_changes_nothing(self):
-        self._invoke(["--dry-run"], refusal="carlos-emr is active")
+        self._invoke(["--dry-run"], refusal="carlos-emr is active", prefix="905-")
         self.assertEqual(self.code, 0)
         self.rc.assert_called_once()
         self.assertEqual(self.rc.call_args.args, ("dry-run", "operator-command"))
@@ -285,11 +285,11 @@ class PhoneConvertVerbTest(unittest.TestCase):
         self._invoke(["--dry-run"], validate=1)
         self._refused("db-migrate")
 
-    def test_convert_passes_area_code_and_prefix(self):
+    def test_convert_passes_the_area_code_only(self):
         self._invoke(["--local-area-code", "604"])
         self.assertEqual(self.code, 0)
         self.rc.assert_called_once_with("convert", "operator-command",
-                                        area_code="604", clinic_prefix="604-")
+                                        area_code="604")
 
     def test_convert_warns_to_back_up_first(self):
         order = []
@@ -408,14 +408,13 @@ class DbMigrateTest(unittest.TestCase):
         self.assertIn("the installed CARLOS has no phone conversion", self.err.getvalue())
         self.flyway.assert_not_called()
 
-    def test_db_migrate_sets_prefix_always_and_area_code_when_given(self):
+    def test_db_migrate_sets_the_area_code_only_when_given(self):
         self._invoke([])
         self.flyway.assert_called_once_with(
-            "migrate", extra_env={"CARLOS_PHONE_PREFIX": "905-"})
+            "migrate", extra_env={})
         self._invoke(["--local-area-code", "604"])
         self.flyway.assert_called_once_with(
-            "migrate", extra_env={"CARLOS_PHONE_PREFIX": "905-",
-                                  "CARLOS_PHONE_LOCAL_AREA_CODE": "604"})
+            "migrate", extra_env={"CARLOS_PHONE_LOCAL_AREA_CODE": "604"})
         self._invoke(["--local-area-code=604"])
         self.assertEqual(self.flyway.call_args.kwargs["extra_env"]["CARLOS_PHONE_LOCAL_AREA_CODE"], "604")
 
@@ -526,7 +525,7 @@ class DemoDataPhonesTest(unittest.TestCase):
         converts = [e for e in self.events if isinstance(e, tuple)]
         self.assertEqual(len(converts), 1)
         self.assertEqual(converts[0][1:3], ("convert", "demo-data"))
-        self.assertEqual(converts[0][3], {"clinic_prefix": "604-"})
+        self.assertEqual(converts[0][3], {})
         at = self.events.index(converts[0])
         self.assertLess(self.events.index("marker"), self.events.index("seed"))
         self.assertLess(self.events.index("seed"), at)
