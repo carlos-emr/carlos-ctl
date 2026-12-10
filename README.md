@@ -39,6 +39,12 @@ the application. When a new `carlos-emr` needs a new verb or flag it raises
 its `Depends: carlos-ctl (>= N)`; when a CLI release changes or drops a verb
 an older `carlos-emr` calls, it adds `Breaks: carlos-emr (<< M)`.
 
+Phone and fax numbers: `phone-convert [--dry-run] [--local-area-code NNN]`, and
+`--local-area-code` on `db-migrate` and `import-o19`, store them as E.164. A
+real conversion needs CARLOS stopped and a backup first; all of it is off
+beside a CARLOS without the `PHONE_CONVERSION` marker. See
+[docs/carlos-ctl.md](docs/carlos-ctl.md).
+
 Every carlos release re-attaches the pinned `carlos-ctl` package
 (`debian/carlos-ctl.pin` in carlos). Download the three `.deb` files from
 one release into an empty directory. The application package includes the

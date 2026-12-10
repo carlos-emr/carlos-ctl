@@ -104,6 +104,8 @@ clinical use):
                                   --dump/--documents/--properties),
                                   --admin-user NAME; see --help for the
                                   --accept sign-off flags and --dry-run
+                                  (--local-area-code NNN completes seven-digit
+                                  phone numbers)
   carlos-ctl o19-preflight (experimental)
                                   stage a dump and run the go/no-go
                                   feasibility check only;
