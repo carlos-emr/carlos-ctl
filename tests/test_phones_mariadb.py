@@ -330,6 +330,95 @@ class PhoneVerificationMariadbTest(unittest.TestCase):
         self.assertEqual(len(ok), 1)
         self.assertIn("1 added phoneComment", ok[0])
 
+    def test_copied_case_variant_cannot_explain_an_archived_note(self):
+        for schema in (self.src, self.dst):
+            self.q("INSERT INTO `{0}`.demographicExt VALUES (20,1,'PhoneComment',NULL)"
+                   .format(schema))
+        self.archive("note-added", "demographicExt", "phoneComment", "20", "NULL", "'Synthetic note'")
+        _ok, bad = phones.added_note_parity(self.q, SECTION, RUN_ID, self.src, self.dst)
+        self.assertEqual(bad, ["demographicExt: 1 added phoneComment row(s), but the "
+                               "conversion archived 2 new note(s)"])
+
+    def test_copied_native_notes_match_their_exact_original_and_result(self):
+        # The converter updates the native key and archives the canonical field.
+        for row_id, before in ((20, "NULL"), (21, "'Previous note '")):
+            self.q("INSERT INTO `{0}`.demographicExt VALUES ({1},{1},'PHONECOMMENT',{2})"
+                   .format(self.src, row_id, before))
+            self.q("INSERT INTO `{0}`.demographicExt VALUES ({1},{1},'PHONECOMMENT','New note')"
+                   .format(self.dst, row_id))
+            self.archive("note-added", "demographicExt", "phoneComment", str(row_id),
+                         before, "'New note'")
+        self.assertEqual(self.originals("demographicExt"), 0)
+        self.assertEqual(self.copy_check(self.expectation())[1], [])
+        self.assertEqual(phones.added_note_parity(self.q, SECTION, RUN_ID, self.src, self.dst)[1], [])
+
+        self.q("UPDATE `{0}`.phone_number_original SET value_before='Previous note' "
+               "WHERE row_key='21'".format(self.dst))
+        self.assertEqual(self.originals("demographicExt"), 1)
+        self.q("UPDATE `{0}`.demographicExt SET value='New Note' WHERE id=21".format(self.dst))
+        self.assertEqual(len(self.copy_check(self.expectation())[1]), 1)
+        # An unmodified spelling is still a copied value in its own right.
+        self.q("UPDATE `{0}`.demographicExt SET value='New note', key_val='phoneComment' "
+               "WHERE id=21".format(self.dst))
+        self.assertEqual(len(self.copy_check(self.expectation())[1]), 1)
+
+    def test_only_a_native_note_of_the_archived_pk_explains_a_copied_update(self):
+        self.q("INSERT INTO `{0}`.demographicExt VALUES (20,1,'otherKey',NULL)".format(self.src))
+        self.q("INSERT INTO `{0}`.demographicExt VALUES (20,1,'otherKey','Synthetic note')"
+               .format(self.dst))
+        self.archive("note-added", "demographicExt", "phoneComment", "20", "NULL", "'Synthetic note'")
+        self.assertTrue(phones.added_note_parity(self.q, SECTION, RUN_ID, self.src, self.dst)[1])
+        self.assertTrue(self.copy_check(self.expectation())[1])
+        for schema in (self.src, self.dst):
+            self.q("UPDATE `{0}`.demographicExt SET key_val='PHONECOMMENT' WHERE id=20".format(schema))
+        self.q("UPDATE `{0}`.phone_number_original SET row_key='200' WHERE row_key='20'".format(self.dst))
+        self.assertTrue(phones.added_note_parity(self.q, SECTION, RUN_ID, self.src, self.dst)[1])
+        self.assertTrue(self.copy_check(self.expectation())[1])
+
+    def test_inserted_case_variant_is_not_a_copied_native_note(self):
+        self.q("UPDATE `{0}`.demographicExt SET key_val='PHONECOMMENT' WHERE id=100".format(self.dst))
+        self.assertTrue(self.rows({"demographicExt": 2})[1])
+        self.assertTrue(phones.added_note_parity(self.q, SECTION, RUN_ID, self.src, self.dst)[1])
+
+    def test_only_note_keys_use_the_native_collation(self):
+        # Even on a case-insensitive target, contact keys stay byte-exact.
+        for schema in (self.src, self.dst):
+            self.q("UPDATE `{0}`.demographicExt SET key_val='DEMO_CELL' WHERE id=10".format(schema))
+        self.assertEqual(self.originals("demographicExt"), 1)
+        self.assertTrue(self.copy_check(self.expectation())[1])
+
+        # A native binary key cannot select the uppercase copy as a note.
+        self.q("ALTER TABLE `{0}`.demographicExt MODIFY key_val VARCHAR(64) "
+               "CHARACTER SET utf8mb4 COLLATE utf8mb4_bin".format(self.dst))
+        self.q("INSERT INTO `{0}`.demographicExt VALUES (20,1,'PHONECOMMENT',NULL)".format(self.src))
+        self.q("INSERT INTO `{0}`.demographicExt VALUES (20,1,'PHONECOMMENT','Synthetic note')"
+               .format(self.dst))
+        self.archive("note-added", "demographicExt", "phoneComment", "20", "NULL", "'Synthetic note'")
+        self.assertTrue(phones.added_note_parity(self.q, SECTION, RUN_ID, self.src, self.dst)[1])
+
+    def test_inserted_note_must_equal_archived_after_image(self):
+        for live, archived, matches in (
+                ("'Home phone: mom'", "'Home phone: mom'", True),
+                ("'Home phone: Mom'", "'Home phone: mom'", False),
+                ("'Home phone: mom '", "'Home phone: mom'", False),
+                ("NULL", "''", False), ("''", "NULL", False), ("NULL", "NULL", True)):
+            with self.subTest(live=live, archived=archived):
+                self.q("UPDATE `{0}`.demographicExt SET value={1} WHERE id=100"
+                       .format(self.dst, live))
+                self.q("UPDATE `{0}`.phone_number_original SET value_after={1} "
+                       "WHERE run_id={2} AND table_name='demographicExt' "
+                       "AND field_name='phoneComment' AND row_key='100'"
+                       .format(self.dst, archived, RUN_ID))
+                ok, bad = phones.added_note_parity(self.q, SECTION, RUN_ID, self.src, self.dst)
+                if matches:
+                    self.assertEqual(bad, [])
+                    self.assertEqual(len(ok), 1)
+                else:
+                    self.assertEqual(ok, [])
+                    self.assertEqual(bad, ["demographicExt: 1 added phoneComment row(s), but the "
+                                           "conversion archived 1 new note(s); 1 added row(s) "
+                                           "have no matching archived note by row key and value"])
+
     def test_added_note_count_must_match_the_first_committed_report(self):
         self.q("UPDATE `{0}`.phone_number_original SET detail=JSON_OBJECT('addedRows', JSON_OBJECT()) "
                "WHERE id={1}".format(self.dst, RUN_ID))
@@ -346,7 +435,7 @@ class PhoneVerificationMariadbTest(unittest.TestCase):
         _ok, bad = phones.added_note_parity(self.q, SECTION, RUN_ID, self.src, self.dst)
         self.assertEqual(bad, ["demographicExt: 2 added phoneComment row(s), but the "
                                "conversion archived 1 new note(s); 1 added row(s) "
-                               "have no archived note"])
+                               "have no matching archived note by row key and value"])
         self.q("DELETE FROM `{0}`.demographicExt WHERE id IN (100, 102)".format(self.dst))
         _ok, bad = phones.added_note_parity(self.q, SECTION, RUN_ID, self.src, self.dst)
         self.assertEqual(bad, ["demographicExt: 0 added phoneComment row(s), but the "
@@ -589,7 +678,9 @@ class PhoneVerificationSqlTest(unittest.TestCase):
         self.assertIn("a.field_name = CONVERT(d.`key_val` USING utf8mb4) COLLATE "
                       "utf8mb4_unicode_ci", exists)
         self.assertIn("CAST(a.field_name AS BINARY) IN ('demo_cell', 'hPhoneExt', "
-                      "'wPhoneExt', 'phoneComment')", exists)
+                      "'wPhoneExt')", exists)
+        self.assertIn("BINARY a.kind = 'note-added'", exists)
+        self.assertIn("CAST(a.field_name AS BINARY) IN ('phoneComment')", exists)
 
     def test_a_table_the_target_lacks_is_left_out(self):
         self.assertNotIn("pharmacyInfo", self.build())

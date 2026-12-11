@@ -316,6 +316,36 @@ def _field_in(names: Sequence[str]) -> str:
         ", ".join(_literal(n) for n in names))
 
 
+def _copied_note_key(key_expr: str, key_info: dict, note_keys: Sequence[str]) -> str:
+    """Java looks up existing notes with the native key column's collation
+    and archives the marker spelling even when the stored key differs."""
+    from .o19etl import target_key_expr
+    return ("(BINARY a.kind = 'note-added' AND a.field_name IN ({0}) AND {1} "
+            "AND {2} = {3})").format(", ".join(_literal(k) for k in note_keys),
+                                     _field_in(note_keys), key_expr,
+                                     target_key_expr("a.field_name", key_info))
+
+
+def _copied_key_field(section: Dict, table: str, key_expr: str, key_info: dict,
+                      archive_field_info: Optional[dict] = None) -> str:
+    """Contact keys are byte-exact. An existing notes key follows the
+    destination's native comparison, with its text checked by the caller."""
+    from .o19etl import target_key_expr
+    matches = []
+    contacts = (section.get("contact_keys") or {}).get(table)
+    if contacts:
+        exact = "{0} = {1} AND {2}".format(
+            _binary_text("a.field_name"), _binary_text(key_expr), _field_in(contacts))
+        if archive_field_info is not None:
+            exact = "a.field_name = {0} AND {1}".format(
+                target_key_expr(key_expr, archive_field_info), exact)
+        matches.append(exact)
+    notes = (section.get("notes_keys") or {}).get(table)
+    if notes:
+        matches.append(_copied_note_key(key_expr, key_info, notes))
+    return "(" + " OR ".join(matches) + ")"
+
+
 def post_copy(section: Dict, run_id: int, arch_table: str, *,
               dst_schema: str, dst_keys: Dict[str, Sequence[str]],
               dst_info: Dict[str, Dict[str, dict]]) -> Dict[str, Tuple[str, Dict]]:
@@ -335,8 +365,8 @@ def post_copy(section: Dict, run_id: int, arch_table: str, *,
     in the copy class `d` is the staging row's id-intact twin, and in the
     merge class (`property`) it is the only side that has the id the
     conversion saw -- the merge renumbered the clinic's rows, and the seed
-    check has no staging row at all. Columns and keys are matched under
-    the archive's own collation (index use) and then byte for byte.
+    check has no staging row at all. Contact keys match byte for byte.
+    Copied note keys follow the native lookup used by the conversion.
 
     `dst_keys` and `dst_info` are the target's introspection
     (`o19etl.primary_key_columns`, `o19etl.introspect_columns`). A table
@@ -382,11 +412,8 @@ def post_copy(section: Dict, run_id: int, arch_table: str, *,
             key_col, value_col = KEY_VALUE_COLUMNS[table]
             if key_col in cols and value_col in cols:
                 live_key = "d.{0}".format(ident(key_col))
-                replacements[value_col] = pair(
-                    "a.field_name = {0} AND {1} = {2} AND {3}".format(
-                        target_key_expr(live_key, arch_cols["field_name"]),
-                        _binary_text("a.field_name"), _binary_text(live_key),
-                        _field_in(spec["keys"])))
+                replacements[value_col] = pair(_copied_key_field(
+                    section, table, live_key, cols[key_col], arch_cols["field_name"]))
         if replacements:
             out[table] = ("FALSE", replacements)
     return out
@@ -430,9 +457,8 @@ def archived_original_mismatch_sql(table: str, entry: dict, src_schema: str,
                         or "phone_number_original")
     kv = KEY_VALUE_COLUMNS.get(table) if spec["keys"] else None
 
-    def same_key(alias_value: str) -> str:
-        return " AND {0} = {1}".format(_binary_text(alias_value),
-                                       _binary_text("a.field_name"))
+    def same_key(alias_value: str, key_col: str) -> str:
+        return " AND " + _copied_key_field(section, table, alias_value, dst_cols.get(key_col, {}))
 
     def by_row(alias: str, cols: Dict[str, dict]) -> str:
         return "{0}.{1} = {2} AND {3} = {4}".format(
@@ -461,7 +487,7 @@ def archived_original_mismatch_sql(table: str, entry: dict, src_schema: str,
 
         def held(col: str, key_col: Optional[str] = None) -> str:
             seed_where = by_row("p", dst_cols) + (
-                same_key("p." + ident(key_col)) if key_col else "")
+                same_key("p." + ident(key_col), key_col) if key_col else "")
             value = written(col)
             key_value = written(key_col) if key_col else None
             if value is None or (key_col and key_value is None):
@@ -469,7 +495,7 @@ def archived_original_mismatch_sql(table: str, entry: dict, src_schema: str,
             else:
                 clinic = "(SELECT {0} FROM {1} WHERE {2}{3})".format(
                     value, staged, appended_row,
-                    same_key(key_value) if key_col else "")
+                    same_key(key_value, key_col) if key_col else "")
             return ("CASE WHEN EXISTS (SELECT 1 FROM {0} WHERE {1}) THEN {2} "
                     "ELSE {3} END".format(
                         seed, by_row("p", dst_cols),
@@ -484,7 +510,7 @@ def archived_original_mismatch_sql(table: str, entry: dict, src_schema: str,
                 return _exact_text("NULL")
             return _exact_text("(SELECT {0} FROM {1}.{2} s WHERE {3}{4})".format(
                 value, ident(src_schema), ident(table), by_row("s", src_cols),
-                same_key(key_value) if key_col else ""))
+                same_key(key_value, key_col) if key_col else ""))
 
     branches = ["WHEN BINARY a.field_name = {0} THEN {1}".format(
         _literal(col), held(col)) for col in spec["columns"]]
@@ -611,8 +637,7 @@ def added_note_parity(query, section: Dict, run_id: int, src_schema: str,
     also has a NULL before image when conversion fills it.
 
     The row count already holds the step to the number it recorded; this
-    holds each added notes row to an archived note, so a row the ledger
-    counted but the archive does not explain fails here."""
+    checks each added note's row key and text against the archived after-image."""
     from . import o19etl
     ok: List[str] = []
     bad: List[str] = []
@@ -638,22 +663,29 @@ def added_note_parity(query, section: Dict, run_id: int, src_schema: str,
                        "paired with its archive".format(table, note_key))
             continue
         row = "CAST(d.{0} AS CHAR)".format(o19etl.ident(key[0]))
-        column = "d.`{0}`".format(KEY_VALUE_COLUMNS[table][0])
-        added_rows = ("FROM {0}.{1} d WHERE {2} AND CAST({3} AS BINARY) = {4}"
+        key_col, value_col = KEY_VALUE_COLUMNS[table]
+        note_key_match = "{0} = {1}".format(
+            _binary_text("d." + o19etl.ident(key_col)), _binary_text(_literal(note_key)))
+        added_rows = ("FROM {0}.{1} d WHERE {2} AND {3}"
                       .format(o19etl.ident(dst_schema), o19etl.ident(table),
-                              twinless, column, _literal(note_key)))
+                              twinless, note_key_match))
         new_notes = ("{0} AND a.field_name = {1} AND BINARY a.field_name = {1} "
                      "AND a.kind = 'note-added' AND a.value_before IS NULL"
                      .format(_run_rows(run_id, table), _literal(note_key)))
         row_match = "a.row_key = {0} AND {1} = {2}".format(
             o19etl.target_key_expr(row, arch_cols["row_key"]),
             _binary_text("a.row_key"), _binary_text(row))
-        unexplained = "NOT EXISTS (SELECT 1 FROM {0} a WHERE {1} AND {2})".format(
-            arch, new_notes, row_match)
+        value_match = "{0} <=> {1}".format(
+            _binary_text("d." + o19etl.ident(value_col)), _binary_text("a.value_after"))
+        unexplained = "NOT EXISTS (SELECT 1 FROM {0} a WHERE {1} AND {2} AND {3})".format(
+            arch, new_notes, row_match, value_match)
         # A missing destination still counts as an archived addition and fails parity.
         # Only an existing destination with its staging twin can explain an update.
-        updated_existing = "EXISTS (SELECT 1 FROM {0}.{1} d WHERE {2} AND {3}={4} AND NOT ({5}))".format(
-            o19etl.ident(dst_schema), o19etl.ident(table), row_match, column, _literal(note_key), twinless)
+        copied_key = _copied_note_key("d." + o19etl.ident(key_col), dst_info[table].get(key_col, {}),
+                                      [note_key])
+        updated_existing = ("EXISTS (SELECT 1 FROM {0}.{1} d WHERE {2} AND {3} AND {4} "
+                            "AND NOT ({5}))").format(
+            o19etl.ident(dst_schema), o19etl.ident(table), row_match, copied_key, value_match, twinless)
         sql = ("SELECT (SELECT COUNT(*) {0}), (SELECT COUNT(*) FROM {1} a WHERE "
                "{2} AND NOT ({3})), (SELECT COUNT(*) {0} AND {4})".format(
                    added_rows, arch, new_notes, updated_existing, unexplained))
@@ -667,7 +699,7 @@ def added_note_parity(query, section: Dict, run_id: int, src_schema: str,
             bad.append("{0}: {1} added {2} row(s), but the conversion archived {3} "
                        "new note(s){4}".format(
                            table, rows, note_key, notes_archived,
-                           "; {0} added row(s) have no archived note".format(unpaired)
+                           "; {0} added row(s) have no matching archived note by row key and value".format(unpaired)
                            if unpaired else ""))
         else:
             # On a resumed import the last launch can legitimately report zero.
