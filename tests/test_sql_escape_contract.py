@@ -8,6 +8,7 @@ Run (from the repository root):
 
 import ast
 import itertools
+import json
 import unittest
 from pathlib import Path
 
@@ -634,8 +635,16 @@ class TestTheAdaptiveRuleIsTheSameRule(unittest.TestCase):
     def test_the_rule_is_exercised_over_the_shipped_manifest(self):
         """Every adaptive column the manifest ships, offered in its own
         CARLOS type (copied) and as a date where it is not one (not)."""
+        # Deployed format-4 manifests can predate adaptive columns. The
+        # current CLI fixture is the mandatory nonempty regression corpus.
+        from tests import MANIFEST_FIXTURES
+        fixture = json.loads((Path(MANIFEST_FIXTURES) / "o19map_schema.json").read_text())
+        self.assertGreater(self.check_adaptive_rules(fixture["TABLES"]), 20)
+        self.check_adaptive_rules(o19map_schema.TABLES)
+
+    def check_adaptive_rules(self, tables):
         seen = 0
-        for table, entry in sorted(o19map_schema.TABLES.items()):
+        for table, entry in sorted(tables.items()):
             rules = entry.get("adaptive") or {}
             if not rules:
                 continue
@@ -663,7 +672,7 @@ class TestTheAdaptiveRuleIsTheSameRule(unittest.TestCase):
                             "{0}.{1} as {2} ({3!r})".format(
                                 table, col, offered, nullable))
                 seen += 1
-        self.assertGreater(seen, 20, "the manifest ships no adaptive rules")
+        return seen
 
 
 class TestTheStandaloneDigestIsTheSameDigest(unittest.TestCase):
