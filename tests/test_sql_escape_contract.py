@@ -8,11 +8,13 @@ Run (from the repository root):
 
 import ast
 import itertools
+import json
 import unittest
 from pathlib import Path
 
 from carlos_ctl import (dbops, o19digest, o19docs, o19etl, o19map_schema,
                         o19_preflight, o19props, util)
+from tests import MANIFEST_FIXTURES
 
 # Values chosen so that any escape that drops one of the three cases -- or
 # adds a fourth -- produces a different string for at least one of them.
@@ -634,8 +636,12 @@ class TestTheAdaptiveRuleIsTheSameRule(unittest.TestCase):
     def test_the_rule_is_exercised_over_the_shipped_manifest(self):
         """Every adaptive column the manifest ships, offered in its own
         CARLOS type (copied) and as a date where it is not one (not)."""
+        # Run the shipped rules when present and keep exercising the
+        # supported older contract even when the target has no such rules.
+        older = json.loads(Path(MANIFEST_FIXTURES, "o19map_schema.json").read_text(encoding="utf-8"))
+        entries = list(older["TABLES"].items()) + list(o19map_schema.TABLES.items())
         seen = 0
-        for table, entry in sorted(o19map_schema.TABLES.items()):
+        for table, entry in entries:
             rules = entry.get("adaptive") or {}
             if not rules:
                 continue

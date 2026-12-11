@@ -327,6 +327,7 @@ class TestTheLedger(unittest.TestCase):
         self.assertNotIn("'c'", json.dumps(fields))
 
 
+@mock.patch.object(o19import.o19map_schema, "clinical_defaults_supported", new=lambda: False)
 class TestTheLedgerIsWrittenAtP2(unittest.TestCase):
 
     def test_written_private_and_summarised(self):

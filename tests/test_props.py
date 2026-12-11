@@ -16,7 +16,7 @@ import inspect
 import textwrap
 import unittest
 
-from carlos_ctl import o19map_props, o19props
+from carlos_ctl import o19map_props, o19map_schema, o19props
 
 from .carlos_src import carlos_path, requires_carlos_src
 
@@ -224,7 +224,7 @@ class TestEveryStockKeyIsClassified(unittest.TestCase):
         self.assertEqual(o19props.disposition("OMD_HRM_USER")["d"],
                          "dropped-flag")
         self.assertEqual(o19props.disposition("FILTER_ON_FACILITY")["d"],
-                         "carry")
+                         "deploy-owned" if o19map_schema.clinical_defaults_supported() else "carry")
         self.assertEqual(
             o19props.disposition("WKHTMLTOPDF_COMMAND")["d"], "deploy-owned")
 

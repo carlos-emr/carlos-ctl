@@ -310,6 +310,8 @@ class EtlDriverBase(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.state_dir, ignore_errors=True)
         patches = [
             mock.patch.object(o19map_schema, "TABLES", MANIFEST),
+            # This reduced schema predates the clinical default catalogue.
+            mock.patch.object(o19map_schema, "clinical_defaults_supported", return_value=False),
             mock.patch.object(o19map_schema, "SEED_ROW_COUNTS", {}),
             mock.patch.object(o19map_schema, "PRISTINE_TOLERATED_TABLES",
                               ["log"]),
