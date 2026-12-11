@@ -380,6 +380,29 @@ class PhoneVerificationMariadbTest(unittest.TestCase):
         self.assertTrue(self.rows({"demographicExt": 2})[1])
         self.assertTrue(phones.added_note_parity(self.q, SECTION, RUN_ID, self.src, self.dst)[1])
 
+    def test_inserted_note_requires_the_exact_archived_kind(self):
+        for kind in ("NOTE-ADDED", "note-added "):
+            with self.subTest(kind=kind):
+                self.q("UPDATE `{0}`.phone_number_original SET kind='{1}' "
+                       "WHERE table_name='demographicExt' AND row_key='100'".format(self.dst, kind))
+                ok, bad = phones.added_note_parity(self.q, SECTION, RUN_ID, self.src, self.dst)
+                self.assertEqual(ok, [])
+                self.assertEqual(bad, ["demographicExt: 1 added phoneComment row(s), but the "
+                                       "conversion archived 0 new note(s); 1 added row(s) "
+                                       "have no matching archived note by row key and value"])
+
+    def test_copied_note_rejects_an_unrelated_kind_even_with_a_null_before_image(self):
+        for schema in (self.src, self.dst):
+            self.q("INSERT INTO `{0}`.demographicExt VALUES (20,1,'phoneComment','Existing note')"
+                   .format(schema))
+        self.archive("converted", "demographicExt", "phoneComment", "20", "NULL", "'Wrong result'")
+        self.assertEqual(self.copy_check(self.expectation())[1], [])
+        for kind in ("converted", "run", "NOTE-ADDED"):
+            with self.subTest(kind=kind):
+                self.q("UPDATE `{0}`.phone_number_original SET kind='{1}' "
+                       "WHERE table_name='demographicExt' AND row_key='20'".format(self.dst, kind))
+                self.assertEqual(self.originals("demographicExt"), 1)
+
     def test_only_note_keys_use_the_native_collation(self):
         # Even on a case-insensitive target, contact keys stay byte-exact.
         for schema in (self.src, self.dst):

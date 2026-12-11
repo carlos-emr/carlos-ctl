@@ -520,11 +520,16 @@ def archived_original_mismatch_sql(table: str, entry: dict, src_schema: str,
         otherwise = "NULL"
     expected = ("CASE {0} ELSE {1} END".format(" ".join(branches), otherwise)
                 if branches else otherwise)
-    return ("SELECT COUNT(*) FROM {0} a WHERE {1} AND a.kind <> 'run' AND {2} "
-            "AND NOT ({3} <=> {4})".format(
-                arch, _run_rows(run_id, table),
-                _field_in(spec["columns"] + spec["keys"]),
-                _binary_text("a.value_before"), _binary_text(expected)))
+    mismatch = "a.kind <> 'run' AND NOT ({0} <=> {1})".format(
+        _binary_text("a.value_before"), _binary_text(expected))
+    note_keys = (section.get("notes_keys") or {}).get(table)
+    if note_keys:
+        # A missing staged note legitimately yields NULL. It cannot excuse
+        # an unrelated archive kind whose before-image also happens to be NULL.
+        mismatch = "({0}) OR ({1} AND NOT (BINARY a.kind <=> 'note-added'))".format(
+            mismatch, _field_in(note_keys))
+    return "SELECT COUNT(*) FROM {0} a WHERE {1} AND {2} AND ({3})".format(
+        arch, _run_rows(run_id, table), _field_in(spec["columns"] + spec["keys"]), mismatch)
 
 
 def archived_original_parity(query, section: Dict, run_id: int,
@@ -670,7 +675,7 @@ def added_note_parity(query, section: Dict, run_id: int, src_schema: str,
                       .format(o19etl.ident(dst_schema), o19etl.ident(table),
                               twinless, note_key_match))
         new_notes = ("{0} AND a.field_name = {1} AND BINARY a.field_name = {1} "
-                     "AND a.kind = 'note-added' AND a.value_before IS NULL"
+                     "AND BINARY a.kind = 'note-added' AND a.value_before IS NULL"
                      .format(_run_rows(run_id, table), _literal(note_key)))
         row_match = "a.row_key = {0} AND {1} = {2}".format(
             o19etl.target_key_expr(row, arch_cols["row_key"]),
