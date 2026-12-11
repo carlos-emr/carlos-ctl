@@ -2227,7 +2227,7 @@ def appointments_outside_program_zero_sql(dst_schema: str) -> str:
 
 
 def roles_report_appointment_programs(run: 'RolesRun') -> None:
-    """Report appointments the day schedule will not show."""
+    """Report retained program tags and their effect on the day schedule."""
     dst = run.dst
     report = run.report
     ledger = run.ledger
@@ -2238,7 +2238,11 @@ def roles_report_appointment_programs(run: 'RolesRun') -> None:
         return
     outside = plan("appointment_programs_count",
                    lambda: n(appointments_outside_program_zero_sql(dst)))
-    if outside:
+    if outside and o19map_schema.clinical_defaults_supported():
+        report("roles: {0} migrated appointment(s) retain a nonzero historical program ID. "
+               "With Programs off, that tag alone does not hide an appointment on the day schedule."
+               .format(outside))
+    elif outside:
         report("roles: {0} migrated appointment(s) carry a program id other "
                "than 0. CARLOS's day schedule shows program 0 only, as "
                "OSCAR 19's did, so these appear in the patient's "

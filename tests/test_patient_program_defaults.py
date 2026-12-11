@@ -40,3 +40,11 @@ class TestPatientProgramDefaults(unittest.TestCase):
         run.query.assert_not_called()
         run.record_appended.assert_not_called()
         run.report.assert_called_once()
+
+    def test_day_schedule_report_describes_retained_appointment_tags(self):
+        run = MagicMock()
+        run.ledger = {}
+        run.plan.return_value = 2
+        with patch.object(o19roles.o19map_schema, "clinical_defaults_supported", return_value=True):
+            o19roles.roles_report_appointment_programs(run)
+        self.assertIn("does not hide an appointment", run.report.call_args.args[0])
