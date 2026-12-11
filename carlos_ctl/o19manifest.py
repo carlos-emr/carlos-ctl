@@ -48,7 +48,9 @@ MANIFEST_FORMAT = 1
 # DX_CODE_TABLES / APPOINTMENT_STATUS_RULES keys: a CLI that ignored the
 # table attributes would let CARLOS's seed win on every clinic-customised
 # appointment status, so earlier CLIs must refuse these rules.
-SCHEMA_MANIFEST_FORMAT = 4
+# Format 5 enables the CARLOS default-program transform and expects the
+# importer to stop granting memberships to make legacy charts reachable.
+SCHEMA_MANIFEST_FORMAT = 5
 # Preflight format 2 adds APPOINTMENT_STATUS_RULES to the inlined block.
 PREFLIGHT_MANIFEST_FORMAT = 2
 
@@ -134,7 +136,7 @@ def manifest_path(kind: str) -> str:
     return os.path.join(manifest_dir(), MANIFEST_FILES[kind])
 
 
-def load(kind: str) -> Dict[str, Any]:
+def load(kind: str, *, include_format=False) -> Dict[str, Any]:
     """Check the envelope's kind and format, then return the data keys.
 
     Raises ManifestError with the remedy in the message; callers turn it
@@ -164,7 +166,8 @@ def load(kind: str) -> Dict[str, Any]:
     # `type is int`, not `==`: JSON true would otherwise pass as format 1
     expected_format = manifest_format(kind)
     previous_format, new_keys = PREVIOUS_FORMATS.get(kind, (None, ()))
-    if type(fmt) is not int or fmt not in (expected_format, previous_format):
+    supported = (expected_format, previous_format, 4) if kind == "o19map-schema" else (expected_format, previous_format)
+    if type(fmt) is not int or fmt not in supported:
         raise ManifestError(
             "{0}: manifest format {1!r}, but this carlos-ctl reads format "
             "{2}. Install the carlos-ctl release that matches the installed "
@@ -181,7 +184,7 @@ def load(kind: str) -> Dict[str, Any]:
             "reinstall carlos-emr).".format(
                 path, ", ".join(missing), fmt, kind))
     return {k: v for k, v in data.items()
-            if k not in ("format", "kind", "generator")}
+            if k not in ("kind", "generator") and (include_format or k != "format")}
 
 
 # --- rendering the standalone preflight's data block -----------------------

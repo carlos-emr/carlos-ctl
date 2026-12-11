@@ -74,7 +74,7 @@ ARCHIVE_SCHEMA = "o19_archive"
 ACCEPT_CLASSES = (
     "archived-forms", "unknown-as-archive", "dropped-columns",
     "charset-repair", "olis-gone", "no-documents", "no-pre-backup",
-    "unverified-bundle", "carry-credentials",
+    "unverified-bundle", "carry-credentials", o19etl.ACCESS_CHANGES_ACCEPT,
     o19docs.MISSING_DOCUMENTS_ACCEPT,
     o19_preflight.KEEP_UNREPAIRABLE_TEXT,
     o19_preflight.APPOINTMENT_STATUS_ACCEPT,
@@ -2097,6 +2097,18 @@ def run_p2(ctx) -> Dict:
     staged_names = {}
     for name in sorted(staged_tables, key=lambda value: (value != value.lower(), value)):
         staged_names.setdefault(name.lower(), name)
+    if o19map_schema.clinical_defaults_supported():
+        access_problems, access_changes = o19etl.clinical_default_findings(
+            ctx, query, STAGING_SCHEMA, staged_tables)
+        for problem in access_problems:
+            report["findings"].append(o19_preflight.finding(
+                "clinical-defaults", o19_preflight.BLOCKER,
+                "the target clinical settings or facility mappings need review", problem))
+        if access_changes:
+            report["findings"].append(o19_preflight.finding(
+                "access-changes", o19_preflight.BLOCKER,
+                "configured access may change after the import", "\n".join(access_changes),
+                accept=o19etl.ACCESS_CHANGES_ACCEPT))
     billing_problems = o19billing.manifest_problems(
         o19map_schema.TABLES,
         [name for name in o19billing.TABLES

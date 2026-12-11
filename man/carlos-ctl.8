@@ -949,6 +949,12 @@ table after the clinic confirms which generation owns the surviving file),
 (open a bundle whose SHA-256 was never conveyed \(em the CLINIC's
 out-of-band value for the bundle FILE, not the content digests inside
 it),
+.TP
+.B access-changes
+Acknowledge the reported visibility changes when Programs and facility
+filtering are off and the provider-specific consent filter is retired.
+Invalid facility mappings and integrity failures still require resolution.
+.TP
 .B carry-credentials
 (the dump carries live OAuth consumer secrets or signing keys, copied
 verbatim; rotate or verify them before go-live),

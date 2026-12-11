@@ -4088,6 +4088,80 @@ def unknown_manifest_classes(tables: Dict[str, dict]) -> List[str]:
                        if len(bad) > 10 else [])
 
 
+ACCESS_CHANGES_ACCEPT = "access-changes"
+
+
+def clinical_default_findings(ctx, plain, schema, src_info):
+    """Inspect source decisions before P4 mutates the destination."""
+    from . import o19props
+
+    mandatory = []
+    changes = []
+    source = dict(o19props.load_clinic_properties(ctx["properties"])) if ctx.get("properties") else {}
+    table_names = {name.lower(): name for name in src_info}
+    enabled = {"true", "on", "yes"}
+    disabled = {"false", "off", "no"}
+    facility_filter = source.get("FILTER_ON_FACILITY", "").strip().lower()
+    if facility_filter in enabled or (facility_filter and facility_filter not in disabled):
+        changes.append("source facility filter is enabled or its value is unrecognized")
+    programs = source.get("program", "").strip().lower()
+    if programs not in disabled:
+        for table in ("program_access", "program_client_restriction", "program_provider"):
+            if table not in table_names:
+                continue
+            where = " WHERE provider_no <> '999998'" if table == "program_provider" else ""
+            count = int(plain("SELECT COUNT(*) FROM `{0}`.{1}{2}"
+                              .format(schema, ident(table_names[table]), where))[0][0])
+            if count:
+                changes.append("{0} contains {1} potentially effective program rows".format(table, count))
+
+    if "consenttype" in table_names:
+        count = int(plain("SELECT COUNT(*) FROM `{0}`.{1} "
+                          "WHERE LOWER(TRIM(type)) = 'provider_consent_filter'"
+                          .format(schema, ident(table_names["consenttype"])))[0][0])
+        if count:
+            changes.append("source has a provider-specific consent type that CARLOS retires")
+
+    # Keep login and signature policies independent of record filtering. In a
+    # multisite clinic there is no safe facility to choose for unlinked staff.
+    if {"facility", "provider", "provider_facility", "security"} <= table_names.keys():
+        facility = ident(table_names["facility"])
+        provider = ident(table_names["provider"])
+        links = ident(table_names["provider_facility"])
+        security = ident(table_names["security"])
+        active = int(plain("SELECT COUNT(*) FROM `{0}`.{1} WHERE disabled = 0"
+                           .format(schema, facility, links, provider, security))[0][0])
+        invalid = int(plain(
+            "SELECT COUNT(*) FROM `{0}`.{2} l JOIN `{0}`.{3} p "
+            "ON p.provider_no = l.provider_no "
+            "LEFT JOIN `{0}`.{1} f ON f.id = l.facility_id AND f.disabled = 0 "
+            "WHERE p.status = '1' AND f.id IS NULL".format(schema, facility, links, provider, security))[0][0])
+        missing = 0
+        if active > 1:
+            missing = int(plain(
+                "SELECT COUNT(*) FROM `{0}`.{3} p WHERE p.status = '1' "
+                "AND p.provider_no <> '999998' AND EXISTS (SELECT 1 FROM `{0}`.{4} s "
+                "WHERE s.provider_no = p.provider_no) AND NOT EXISTS "
+                "(SELECT 1 FROM `{0}`.{2} l WHERE l.provider_no = p.provider_no)"
+                .format(schema, facility, links, provider, security))[0][0])
+        if missing or invalid:
+            mandatory.append("facility links need review before import "
+                             "({0} unassigned logins at a multi-facility clinic, "
+                             "{1} invalid or disabled links)".format(missing, invalid))
+
+    deploy_path = ctx.get("deploy_properties", o19props.PROPERTIES)
+    try:
+        deployed = dict(o19props.load_clinic_properties(deploy_path))
+        for key in ("program", "FILTER_ON_FACILITY"):
+            if deployed.get(key, "off").strip().lower() not in disabled:
+                mandatory.append("set {0} to off in {1} before import"
+                                 .format(key, deploy_path))
+    except (OSError, ValueError):
+        mandatory.append("could not verify deployed clinical access settings in " + deploy_path)
+
+    return mandatory, changes
+
+
 def etl_precheck_problems(ctx, plain, query, src_schema: str,
                           arch_schema: str,
                           src_info: Dict[str, Dict[str, dict]],
@@ -5443,6 +5517,18 @@ def run_etl(ctx, make_password_hash: Callable[[], Tuple[str, str, str]]):
     problems = etl_precheck_problems(
         ctx, plain, query, src, arch, src_info, dst_info, effective,
         repairs, admin_user)
+    if o19map_schema.clinical_defaults_supported():
+        access_problems, access_changes = clinical_default_findings(ctx, plain, src, src_info)
+        problems.extend(access_problems)
+        if access_changes:
+            report("Access changes with Programs and facility filtering off, and provider consent retired:\n  "
+                   + "\n  ".join(access_changes))
+            if ACCESS_CHANGES_ACCEPT not in ctx["accepted"]:
+                problems.append("review the reported access changes and repeat with --accept "
+                                + ACCESS_CHANGES_ACCEPT)
+            else:
+                report("Operator acknowledged the reported access changes.")
+        report("Patient program index normalized to 0 (CARLOS). Historical program references retained.")
     if problems:
         die("ETL pre-checks failed ({0}):\n  ".format(
             precheck_scope(state_dir)) + "\n  ".join(problems))
