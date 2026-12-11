@@ -5528,7 +5528,7 @@ def run_etl(ctx, make_password_hash: Callable[[], Tuple[str, str, str]]):
                                 + ACCESS_CHANGES_ACCEPT)
             else:
                 report("Operator acknowledged the reported access changes.")
-        report("Patient program index normalized to 0 (CARLOS). Historical program references retained.")
+        report("Target patient program index: 0 (CARLOS). The copy preserves historical program references.")
     if problems:
         die("ETL pre-checks failed ({0}):\n  ".format(
             precheck_scope(state_dir)) + "\n  ".join(problems))
