@@ -2640,7 +2640,7 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
         ctx["query"], STAGING_SCHEMA, ctx["target_db"],
         pruned_property_prefixes=o19_preflight.DROPPED_PROP_PREFIXES,
         pruned_property_keys=o19_preflight.DROPPED_PROP_KEYS,
-        archive_schema=ctx["archive_schema"], billing_generations=generations)
+        archive_schema=archive, billing_generations=generations)
     return (ok + kept_ok + col_ok + content_ok,
             bad + kept_bad + col_bad + content_bad)
 
