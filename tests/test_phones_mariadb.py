@@ -148,6 +148,9 @@ class PhoneVerificationMariadbTest(unittest.TestCase):
             "VALUES ({1},'migration','converted','property','rxPhone','1',"
             "'604-555-0000','+16045550000',NOW());"
             .format(d, OLD_RUN_ID, RUN_ID))
+        self.q("UPDATE `{0}`.phone_number_original SET detail=JSON_OBJECT('addedRows', "
+               "JSON_OBJECT('demographicExt.phoneComment', 1, 'demographicExt.phone_preference', 1)) "
+               "WHERE id={1}".format(d, RUN_ID))
         # the step itself: what the import's run changed, and its archive rows
         self.archive("converted", "demographic", "phone", "1",
                      "'604-555-1234'", "'+16045551234'")
@@ -317,6 +320,21 @@ class PhoneVerificationMariadbTest(unittest.TestCase):
         # the same database without the phone step's rule: today's count
         _ok, bad = self.rows({"demographicExt": 2}, where=False)
         self.assertEqual(bad, [])
+
+    def test_existing_null_note_is_an_update_alongside_a_real_insert(self):
+        self.q("INSERT INTO `{0}`.demographicExt VALUES (20,1,'phoneComment',NULL)".format(self.src))
+        self.q("INSERT INTO `{0}`.demographicExt VALUES (20,1,'phoneComment','Synthetic note')".format(self.dst))
+        self.archive("note-added", "demographicExt", "phoneComment", "20", "NULL", "'Synthetic note'")
+        ok, bad = phones.added_note_parity(self.q, SECTION, RUN_ID, self.src, self.dst)
+        self.assertEqual(bad, [])
+        self.assertEqual(len(ok), 1)
+        self.assertIn("1 added phoneComment", ok[0])
+
+    def test_added_note_count_must_match_the_first_committed_report(self):
+        self.q("UPDATE `{0}`.phone_number_original SET detail=JSON_OBJECT('addedRows', JSON_OBJECT()) "
+               "WHERE id={1}".format(self.dst, RUN_ID))
+        _ok, bad = phones.added_note_parity(self.q, SECTION, RUN_ID, self.src, self.dst)
+        self.assertEqual(bad, ["demographicExt: added phoneComment rows differ from the phone conversion run report"])
 
     def test_added_phone_comments_pair_with_new_notes_in_the_archive(self):
         ok, bad = phones.added_note_parity(self.q, SECTION, RUN_ID, self.src, self.dst)

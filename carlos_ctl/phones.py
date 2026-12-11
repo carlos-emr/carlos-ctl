@@ -607,7 +607,8 @@ def added_note_parity(query, section: Dict, run_id: int, src_schema: str,
                       ) -> Tuple[List[str], List[str]]:
     """(ok_lines, mismatch_lines): the notes rows the step added (a
     `phoneComment` for a patient who had none) pair one for one with the
-    run's `note-added` archive rows whose `value_before` is NULL.
+    run's note-added entries for new physical rows. A copied SQL NULL note
+    also has a NULL before image when conversion fills it.
 
     The row count already holds the step to the number it recorded; this
     holds each added notes row to an archived note, so a row the ledger
@@ -644,14 +645,18 @@ def added_note_parity(query, section: Dict, run_id: int, src_schema: str,
         new_notes = ("{0} AND a.field_name = {1} AND BINARY a.field_name = {1} "
                      "AND a.kind = 'note-added' AND a.value_before IS NULL"
                      .format(_run_rows(run_id, table), _literal(note_key)))
-        unexplained = ("NOT EXISTS (SELECT 1 FROM {0} a WHERE {1} AND "
-                       "a.row_key = {2} AND {3} = {4})".format(
-                           arch, new_notes,
-                           o19etl.target_key_expr(row, arch_cols["row_key"]),
-                           _binary_text("a.row_key"), _binary_text(row)))
+        row_match = "a.row_key = {0} AND {1} = {2}".format(
+            o19etl.target_key_expr(row, arch_cols["row_key"]),
+            _binary_text("a.row_key"), _binary_text(row))
+        unexplained = "NOT EXISTS (SELECT 1 FROM {0} a WHERE {1} AND {2})".format(
+            arch, new_notes, row_match)
+        # A missing destination still counts as an archived addition and fails parity.
+        # Only an existing destination with its staging twin can explain an update.
+        updated_existing = "EXISTS (SELECT 1 FROM {0}.{1} d WHERE {2} AND {3}={4} AND NOT ({5}))".format(
+            o19etl.ident(dst_schema), o19etl.ident(table), row_match, column, _literal(note_key), twinless)
         sql = ("SELECT (SELECT COUNT(*) {0}), (SELECT COUNT(*) FROM {1} a WHERE "
-               "{2}), (SELECT COUNT(*) {0} AND {3})".format(
-                   added_rows, arch, new_notes, unexplained))
+               "{2} AND NOT ({3})), (SELECT COUNT(*) {0} AND {4})".format(
+                   added_rows, arch, new_notes, updated_existing, unexplained))
         try:
             rows, notes_archived, unpaired = (int(v) for v in query(sql)[0][:3])
         except Exception as exc:                      # noqa: BLE001
@@ -665,6 +670,17 @@ def added_note_parity(query, section: Dict, run_id: int, src_schema: str,
                            "; {0} added row(s) have no archived note".format(unpaired)
                            if unpaired else ""))
         else:
+            # On a resumed import the last launch can legitimately report zero.
+            # Read the first committed run's own counts, as for its value archive.
+            try:
+                detail = query("SELECT detail FROM {0} WHERE id={1} AND route='import' "
+                               "AND kind='run'".format(arch, int(run_id)))
+                reported = json.loads(detail[0][0])["addedRows"].get(table + "." + note_key, 0)
+                if type(reported) is not int or rows != reported:
+                    raise ValueError()
+            except (ValueError, TypeError, KeyError, IndexError, AttributeError, o19etl.QueryError):
+                bad.append("{0}: added {1} rows differ from the phone conversion run report".format(table, note_key))
+                continue
             ok.append("{0}: {1} added {2} row(s), each with its new note in the "
                       "phone conversion's archive".format(table, rows, note_key))
     return ok, bad
