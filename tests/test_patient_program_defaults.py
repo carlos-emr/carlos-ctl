@@ -33,6 +33,18 @@ class TestPatientProgramDefaults(unittest.TestCase):
         self.assertEqual(len(changes), 2)
         self.assertIn("program_access", changes[1])
 
+    def test_reports_missing_facility_mapping_only_when_there_is_a_choice(self):
+        for count in (0, 1, 2):
+            with self.subTest(enabled_facilities=count):
+                read = MagicMock(return_value=[(str(count),)])
+                mandatory, changes = o19etl.clinical_default_findings(
+                    self.ctx, read, "fixture", {"Facility": {}, "provider": {}, "security": {}})
+                self.assertEqual(bool(mandatory), count > 1)
+                if count > 1:
+                    self.assertIn("no provider_facility table", mandatory[0])
+                self.assertEqual(changes, [])
+                read.assert_called_once_with("SELECT COUNT(*) FROM `fixture`.`Facility` WHERE disabled = 0")
+
     def test_new_target_preserves_memberships_without_writing_any(self):
         run = MagicMock()
         with patch.object(o19roles.o19map_schema, "clinical_defaults_supported", return_value=True):

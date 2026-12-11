@@ -4122,32 +4122,33 @@ def clinical_default_findings(ctx, plain, schema, src_info):
         if count:
             changes.append("source has a provider-specific consent type that CARLOS retires")
 
-    # Keep login and signature policies independent of record filtering. In a
-    # multisite clinic there is no safe facility to choose for unlinked staff.
-    if {"facility", "provider", "provider_facility", "security"} <= table_names.keys():
+    # Do not infer a clinical login's facility when there is a choice,
+    # including when a vendor dump omitted the link table altogether.
+    if "facility" in table_names:
         facility = ident(table_names["facility"])
-        provider = ident(table_names["provider"])
-        links = ident(table_names["provider_facility"])
-        security = ident(table_names["security"])
-        active = int(plain("SELECT COUNT(*) FROM `{0}`.{1} WHERE disabled = 0"
-                           .format(schema, facility, links, provider, security))[0][0])
-        invalid = int(plain(
-            "SELECT COUNT(*) FROM `{0}`.{2} l JOIN `{0}`.{3} p "
-            "ON p.provider_no = l.provider_no "
-            "LEFT JOIN `{0}`.{1} f ON f.id = l.facility_id AND f.disabled = 0 "
-            "WHERE p.status = '1' AND f.id IS NULL".format(schema, facility, links, provider, security))[0][0])
-        missing = 0
-        if active > 1:
-            missing = int(plain(
-                "SELECT COUNT(*) FROM `{0}`.{3} p WHERE p.status = '1' "
-                "AND p.provider_no <> '999998' AND EXISTS (SELECT 1 FROM `{0}`.{4} s "
-                "WHERE s.provider_no = p.provider_no) AND NOT EXISTS "
-                "(SELECT 1 FROM `{0}`.{2} l WHERE l.provider_no = p.provider_no)"
-                .format(schema, facility, links, provider, security))[0][0])
-        if missing or invalid:
-            mandatory.append("facility links need review before import "
-                             "({0} unassigned logins at a multi-facility clinic, "
-                             "{1} invalid or disabled links)".format(missing, invalid))
+        active = int(plain(f"SELECT COUNT(*) FROM `{schema}`.{facility} WHERE disabled = 0")[0][0])
+        if active > 1 and "provider_facility" not in table_names:
+            mandatory.append("the source has multiple enabled facilities but no provider_facility table")
+        elif {"provider", "provider_facility"} <= table_names.keys():
+            provider = ident(table_names["provider"])
+            links = ident(table_names["provider_facility"])
+            invalid = int(plain(
+                f"SELECT COUNT(*) FROM `{schema}`.{links} l JOIN `{schema}`.{provider} p "
+                "ON p.provider_no = l.provider_no "
+                f"LEFT JOIN `{schema}`.{facility} f ON f.id = l.facility_id AND f.disabled = 0 "
+                "WHERE p.status = '1' AND f.id IS NULL")[0][0])
+            missing = 0
+            if active > 1 and "security" in table_names:
+                security = ident(table_names["security"])
+                missing = int(plain(
+                    f"SELECT COUNT(*) FROM `{schema}`.{provider} p WHERE p.status = '1' "
+                    f"AND p.provider_no <> '999998' AND EXISTS (SELECT 1 FROM `{schema}`.{security} s "
+                    "WHERE s.provider_no = p.provider_no) AND NOT EXISTS "
+                    f"(SELECT 1 FROM `{schema}`.{links} l WHERE l.provider_no = p.provider_no)")[0][0])
+            if missing or invalid:
+                mandatory.append("facility links need review before import "
+                                 "({0} unassigned logins at a multi-facility clinic, "
+                                 "{1} invalid or disabled links)".format(missing, invalid))
 
     deploy_path = ctx.get("deploy_properties", o19props.PROPERTIES)
     try:
