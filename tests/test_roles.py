@@ -1202,12 +1202,14 @@ class TestParityWithAppendedRows(unittest.TestCase):
 
     Expected, but only the ones its own ledger recorded: anything else
     without a staging twin is a mismatch."""
-    def test_appended_row_keys_cover_only_role_step_tables(self):
+    def test_appended_row_keys_cover_the_role_step_and_phone_tables(self):
+        # the roles step's tables, and demographicExt for the phone
+        # conversion's added rows (tests/test_phones_mariadb.py)
         self.assertEqual(set(o19etl.APPENDED_ROW_KEYS),
                          {"secRole", "program", "program_provider",
-                          "provider_facility", "eform"})
+                          "provider_facility", "eform", "demographicExt"})
         # every roles-step table is refused by the pre-checks when absent
-        for table in o19etl.APPENDED_ROW_KEYS:
+        for table in set(o19etl.APPENDED_ROW_KEYS) - {"demographicExt"}:
             self.assertIn(table, o19etl.ROLES_STEP_TABLES)
         self.assertIsNone(o19etl.appended_row_count_sql("demographic",
                                                         "s", "d"))

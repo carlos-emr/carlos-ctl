@@ -100,6 +100,9 @@ class TestImportOwnershipLock(unittest.TestCase):
             if not isinstance(o19import.HOST, _LockedHost):
                 stack.enter_context(mock.patch.object(
                     o19import, 'HOST', _LockedHost(str(self.lock))))
+            # the phone step is not under test here, and must not depend on
+            # whether the installed manifest carries the marker
+            stack.enter_context(mock.patch.object(o19import.phones, 'feature', return_value=None))
             stack.enter_context(mock.patch.object(o19import.os, 'geteuid', return_value=0))
             stack.enter_context(mock.patch.object(o19import, 'load_state', return_value=state))
             stack.enter_context(mock.patch.object(o19import, 'etl_started', return_value=False))

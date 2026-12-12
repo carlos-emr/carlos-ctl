@@ -77,7 +77,10 @@ def migration_digest(root, province, exclude=()):
     for location in ("common", province):
         if not (root / location).is_dir():
             raise ValueError("missing packaged migration location: " + location)
-        for path in sorted((root / location).glob("V*.sql")):
+        # Debian installs the Java migration source next to its SQL peers.
+        # Keep the exporter's SQL-then-Java order and the historical SQL-only digest.
+        paths = sorted((root / location).glob("V*.sql")) + sorted((root / location).glob("V*__*.java"))
+        for path in paths:
             if path.name in exclude:
                 continue
             digest.update((location + "/" + path.name + "\0").encode())

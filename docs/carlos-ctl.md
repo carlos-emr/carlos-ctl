@@ -119,13 +119,14 @@ it. Everything runs with `sudo`.
 | `db [args]` | SQL shell on the EMR database as root (interactive with no args; `-e` and redirects pass through, e.g. `sudo carlos-ctl db < f.sql`) |
 | `db-info` | Show the Flyway schema migration state |
 | `db-validate` | Verify the schema matches the deployed WAR |
-| `db-migrate` | Apply pending migrations — **back up first** |
+| `db-migrate` | Apply pending migrations — **back up first**. `--local-area-code NNN` completes seven-digit phone numbers; a warning (not a failure) follows if values remain unconverted. A failed migration is cleared with `db-repair`, then `db-migrate` again |
 | `db-baseline` | Adopt an existing pre-Flyway (OSCAR 19 / OpenO) database: reconcile the live schema up to the genesis, prepare the adopted data for the forward migrations, then stamp (`--dry-run`, `--stamp-only`) — see [OSCAR 19 adoption](https://github.com/carlos-emr/carlos/blob/develop/docs/oscar19-legacy-adoption.md) |
 | `db-repair` | Fix `flyway_schema_history` after a failed migration |
 | `db-apply-settings` | Restart MariaDB if it is not running the settings in the CARLOS drop-in |
 | `db-dump` | Consistent dump to stdout |
 | `db-users` | (Re)create the databases and least-privilege accounts: `carlos` (application), `drugref`, `backup` (read-only) and `carlos_report`, the read-only account Query by Example runs as. `carlos_report` gets SELECT only on the tables the deployed WAR's grant list (`WEB-INF/classes/db/reporting/carlos_report_grants.sql`) calls reportable; the list is applied again after every `db-migrate`. The list grants every login the account has, so a `carlos_report` login for any host other than localhost and 127.0.0.1 is dropped before it runs |
 | `demo-data` | Load the fictitious demonstration dataset (~3000 `FAKE-` patients, 60 fake specialists) into an **empty**, freshly migrated database — what answering yes to the installer's demonstration-data question runs; refuses on any database holding patients, and the only removal is `destroy-data` |
+| `phone-convert` | Convert every stored phone and fax number to E.164 — **back up first**, **stop CARLOS first** (root). `--dry-run` prints counts only and needs no stop; `--local-area-code NNN` completes seven-digit numbers. The summary counts by kind and fix, seven-digit numbers, `phoneprefix`, skipped table/field and reason, emptied values, added rows and a warning when values were not stored; never a number. Originals stay in `phone_number_original` |
 
 ### Certificates
 
@@ -184,6 +185,20 @@ profile. The OntarioMD engine has passed installed root-delegated clinical
 export/download and authenticated asynchronous browser qualification checks.
 The [export command contract](cds-export-command.md) records the shared process
 transport, exact delegation scope, lifecycle, compatibility and completion rules.
+
+## Phone and fax numbers
+
+`phone-convert` rewrites stored phone and fax numbers as E.164 (for example
+`+16045550123`, an extension as `;ext=22`); `db-migrate` and `demo-data` do the
+same, and `db-baseline --dry-run` reports the counts and names
+`carlos-ctl db-migrate --local-area-code NNN` when seven-digit numbers exist.
+`import-o19 --local-area-code NNN` converts during the import (step `phones`,
+between P6 and P7): refused with `--dev-target` and `--mariadb-arg`, kept
+across `--resume` (a conflicting code is refused), shown in the dry run as
+"Phone numbers (dry run)", and checked against the archive in P7. Converting
+needs the service stopped; a failed migration is cleared with
+`carlos-ctl db-repair` and then `carlos-ctl db-migrate`. All of it is off
+beside a CARLOS whose manifest lacks the `PHONE_CONVERSION` marker.
 
 ## OSCAR 19 historical billing files
 
