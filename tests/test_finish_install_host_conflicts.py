@@ -109,6 +109,26 @@ class FinishInstallCase(unittest.TestCase):
         return [c for c in self.commands() if c[:1] == ["mariadb"]]
 
 
+class TestChartFilterDefaultsRecovery(FinishInstallCase):
+
+    def test_does_not_clear_incomplete_state_when_the_shipped_migration_fails(self):
+        helper = p.Path(self.tmp, "disable-chart-filters.py")
+        helper.touch()
+        self.mocks["run"].side_effect = lambda cmd, **kwargs: completed(1 if str(helper) in cmd else 0)
+
+        with mock.patch.object(p, "CHART_FILTER_DEFAULTS", helper), mock.patch.object(p, "STATE", self.tmp):
+            rc, out, err = self.finish()
+
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("chart filter defaults migration failed", err)
+        self.assertTrue(os.path.exists(self.marker))
+        self.mocks["cmd_init_config"].assert_called_once()
+        self.mocks["cmd_db_apply_settings"].assert_not_called()
+        matching = [cmd for cmd in self.commands() if str(helper) in cmd]
+        self.assertEqual(matching, [[p.sys.executable, str(helper), p.PROPERTIES,
+                                    os.path.join(self.tmp, ".legacy-chart-filters-disabled")]])
+
+
 class TestRootPasswordFromAnEarlierSetup(FinishInstallCase):
 
     def setUp(self):

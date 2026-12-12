@@ -11,6 +11,7 @@ Run (from the repository root):
 
 import os
 import unittest
+from unittest import mock
 
 from carlos_ctl import o19etl, o19map_schema, o19roles
 
@@ -925,6 +926,11 @@ class TestRoleSpelling(unittest.TestCase):
 
 class TestVerifyRoleChecks(unittest.TestCase):
     """A fake query answers the exact shapes verify_role_checks issues."""
+
+    def setUp(self):
+        legacy = mock.patch.object(o19map_schema, "clinical_defaults_supported", return_value=False)
+        legacy.start()
+        self.addCleanup(legacy.stop)
 
     def make_query(self, **over):
         answers = {

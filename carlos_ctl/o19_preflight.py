@@ -73,7 +73,7 @@ import subprocess
 import sys
 
 # === BEGIN GENERATED DATA (generate_manifests.py) ===
-SCHEMA_MAP_VERSION = 'o19map-9+be2bc4fd'
+SCHEMA_MAP_VERSION = 'o19map-9+0131dee7'
 O19_PROFILE = 'on'
 SUPPORTED_PROVINCES = ['on', 'bc']
 REQUIRED_TABLES = [
@@ -982,7 +982,7 @@ APPOINTMENT_STATUS_RULES = {
     'carlos_added': ['f', 'h'],
 }
 PROFILE_BC = {
-    'SCHEMA_MAP_VERSION': 'o19map-9+958f564b',
+    'SCHEMA_MAP_VERSION': 'o19map-9+2ef3b4d0',
     'O19_PROFILE': 'bc',
     'PATIENT_DATA_TABLES': [
         'DrugDispensing',

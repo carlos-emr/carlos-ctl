@@ -316,6 +316,9 @@ class TestTheP2ReportsAreWrittenPrivately(unittest.TestCase):
     def setUp(self):
         self.state_dir = tempfile.mkdtemp(prefix="o19p2-")
         self.addCleanup(shutil.rmtree, self.state_dir, True)
+        self.deployed_properties = os.path.join(self.state_dir, "carlos.properties")
+        with open(self.deployed_properties, "w", encoding="utf-8") as deployed:
+            deployed.write("program=off\nFILTER_ON_FACILITY=false\n")
         self.report = {"verdict": "go", "exit_code": 0, "acknowledged": [],
                        "required_accepts": [], "findings": []}
 
@@ -323,7 +326,7 @@ class TestTheP2ReportsAreWrittenPrivately(unittest.TestCase):
         return {"state_dir": self.state_dir, "state": {"phases": {}},
                 "query": lambda sql, db=None: [],
                 "province": "on", "accepted": [], "properties": None,
-                "dry_run": True}
+                "dry_run": True, "deploy_properties": self.deployed_properties}
 
     def run_p2(self):
         out = io.StringIO()

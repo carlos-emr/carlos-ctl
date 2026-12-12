@@ -14,6 +14,7 @@ from pathlib import Path
 
 from carlos_ctl import (dbops, o19digest, o19docs, o19etl, o19map_schema,
                         o19_preflight, o19props, util)
+from tests import MANIFEST_FIXTURES
 
 # Values chosen so that any escape that drops one of the three cases -- or
 # adds a fourth -- produces a different string for at least one of them.
@@ -637,8 +638,7 @@ class TestTheAdaptiveRuleIsTheSameRule(unittest.TestCase):
         CARLOS type (copied) and as a date where it is not one (not)."""
         # Deployed format-4 manifests can predate adaptive columns. The
         # current CLI fixture is the mandatory nonempty regression corpus.
-        from tests import MANIFEST_FIXTURES
-        fixture = json.loads((Path(MANIFEST_FIXTURES) / "o19map_schema.json").read_text())
+        fixture = json.loads(Path(MANIFEST_FIXTURES, "o19map_schema.json").read_text(encoding="utf-8"))
         self.assertGreater(self.check_adaptive_rules(fixture["TABLES"]), 20)
         self.check_adaptive_rules(o19map_schema.TABLES)
 

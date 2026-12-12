@@ -1120,19 +1120,29 @@ def verify_role_checks(query: Callable, dst_schema: str,
     else:
         problems.append("clinic table is empty (letterheads, requisitions "
                         "and consults dereference it)")
-    if n("SELECT COUNT(*) FROM `{0}`.program WHERE name = '{1}'".format(
-            dst_schema, OSCAR_PROGRAM)):
-        ok.append("program '{0}' present".format(OSCAR_PROGRAM))
+    if not o19map_schema.clinical_defaults_supported():
+        if n("SELECT COUNT(*) FROM `{0}`.program WHERE name = '{1}'".format(
+                dst_schema, OSCAR_PROGRAM)):
+            ok.append("program '{0}' present".format(OSCAR_PROGRAM))
+        else:
+            problems.append("program '{0}' missing (startup would create it "
+                            "for a provider that no longer exists)"
+                            .format(OSCAR_PROGRAM))
+        missing = n(providers_without_membership_sql(dst_schema))
+        if missing:
+            problems.append("{0} active provider(s) without program_provider "
+                            "membership".format(missing))
+        else:
+            ok.append("every active provider has a program membership")
     else:
-        problems.append("program '{0}' missing (startup would create it "
-                        "for a provider that no longer exists)"
-                        .format(OSCAR_PROGRAM))
-    missing = n(providers_without_membership_sql(dst_schema))
-    if missing:
-        problems.append("{0} active provider(s) without program_provider "
-                        "membership".format(missing))
-    else:
-        ok.append("every active provider has a program membership")
+        default_program = n("SELECT COUNT(*) FROM `{0}`.program_info "
+                            "WHERE program_id = 0 AND BINARY name = 'CARLOS'".format(dst_schema))
+        nondefault = n("SELECT COUNT(*) FROM `{0}`.demographic "
+                       "WHERE program_id <> 0 OR program_id IS NULL".format(dst_schema))
+        if default_program != 1 or nondefault:
+            problems.append("patient program index 0 (CARLOS) could not be verified")
+        else:
+            ok.append("every patient uses program index 0 (CARLOS)")
     unlinked = n("SELECT COUNT(*) FROM `{0}`.provider p WHERE p.status = "
                  "'1' AND p.provider_no <> '{1}' AND NOT EXISTS (SELECT 1 "
                  "FROM `{0}`.provider_facility pf WHERE pf.provider_no = "
@@ -1619,6 +1629,10 @@ def roles_program_memberships(run: 'RolesRun') -> None:
     append_private = run.append_private
     # 4. OSCAR program + memberships (after activeyn: role_id follows the
     #    provider's active role)
+    if o19map_schema.clinical_defaults_supported():
+        report("roles: preserved source program memberships. Programs are off by default; "
+               "chart access does not require a generated membership.")
+        return
     if not ledger.get("program"):
         query(oscar_program_statement(dst))
         record_appended("program")
@@ -2213,7 +2227,7 @@ def appointments_outside_program_zero_sql(dst_schema: str) -> str:
 
 
 def roles_report_appointment_programs(run: 'RolesRun') -> None:
-    """Report appointments the day schedule will not show."""
+    """Report retained program tags and their effect on the day schedule."""
     dst = run.dst
     report = run.report
     ledger = run.ledger
@@ -2224,7 +2238,11 @@ def roles_report_appointment_programs(run: 'RolesRun') -> None:
         return
     outside = plan("appointment_programs_count",
                    lambda: n(appointments_outside_program_zero_sql(dst)))
-    if outside:
+    if outside and o19map_schema.clinical_defaults_supported():
+        report("roles: {0} migrated appointment(s) retain a nonzero historical program ID. "
+               "With Programs off, that tag alone does not hide an appointment on the day schedule."
+               .format(outside))
+    elif outside:
         report("roles: {0} migrated appointment(s) carry a program id other "
                "than 0. CARLOS's day schedule shows program 0 only, as "
                "OSCAR 19's did, so these appear in the patient's "
