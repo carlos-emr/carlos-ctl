@@ -69,6 +69,50 @@ class TestO19Compatibility(unittest.TestCase):
         self.assertEqual(list(stream("SELECT value FROM `{0}`.utc_value".format(self.src))),
                          [["2026-01-02 03:04:05"]])
 
+    def test_temporal_copy_keeps_the_two_fall_back_instants_bound_to_their_ids(self):
+        # Both instants read 01:30 in Toronto. Use UTC literals so this needs
+        # neither installed time zone tables nor a particular server default.
+        self.q(f"SET time_zone='+00:00'; "
+               f"CREATE TABLE `{self.src}`.events (id INT PRIMARY KEY, "
+               "instant TIMESTAMP(6) NULL, wall DATETIME(6) NULL); "
+               f"CREATE TABLE `{self.dst}`.events LIKE `{self.src}`.events; "
+               f"INSERT INTO `{self.src}`.events VALUES "
+               "(1,'2025-11-02 05:30:00.123456','2025-11-02 01:30:00.123456'),"
+               "(2,'2025-11-02 06:30:00.123456','2025-11-02 01:30:00.123456'),"
+               "(3,NULL,NULL)")
+        base = self.base + ["--init-command=SET time_zone='+05:30'"]
+        query = o19import.make_etl_query(base)
+        cols = o19etl.introspect_columns(query, self.dst)["events"]
+        entry = {"class": "copy", "cols": ["id", "instant", "wall"]}
+        # A narrower destination would lose both fractions without changing
+        # the row count. Check for that loss before the full-precision copy.
+        narrow = {**cols, "instant": {**cols["instant"], "column_type": "timestamp(3)"}}
+        checks = o19etl.temporal_capacity_precheck_sql("events", entry, self.src, narrow)
+        self.assertEqual({name: query(sql) for name, sql in checks},
+                         {"instant": [["2"]], "wall": [["0"]]})
+        query(o19etl.copy_statement("events", entry, self.src, self.dst, cols))
+
+        def parity():
+            return o19etl.copy_multiset_parity(query, "events", entry, self.src, self.dst, cols)
+
+        # Independent expected values, read on a fresh UTC connection.
+        select = f"SELECT id,instant,wall FROM `{self.dst}`.events ORDER BY id"
+        self.assertEqual(self.q("SET time_zone='+00:00'; " + select), [
+            ["1", "2025-11-02 05:30:00.123456", "2025-11-02 01:30:00.123456"],
+            ["2", "2025-11-02 06:30:00.123456", "2025-11-02 01:30:00.123456"],
+            ["3", "NULL", "NULL"],
+        ])
+        self.assertEqual(parity(), [])
+        # The row count and set of instants stay the same after a swap.
+        query(f"UPDATE `{self.dst}`.events d JOIN `{self.src}`.events s "
+              "ON s.id=3-d.id SET d.instant=s.instant WHERE d.id IN (1,2)")
+        self.assertIn("CONTENT differs", parity()[0])
+        query(f"UPDATE `{self.dst}`.events d JOIN `{self.src}`.events s USING(id) "
+              "SET d.instant=s.instant WHERE d.id IN (1,2)")
+        self.assertEqual(parity(), [])
+        query(f"UPDATE `{self.dst}`.events SET wall=wall+INTERVAL 1 MICROSECOND WHERE id=1")
+        self.assertIn("CONTENT differs", parity()[0])
+
     def test_dump_cannot_disable_note_diagnostics(self):
         import io
         source = b"/*!40111 SET @OLD_SQL_NOTES=@@SQL_NOTES, SQL_NOTES=0 */; SELECT @@session.sql_notes;"
