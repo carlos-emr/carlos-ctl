@@ -87,7 +87,9 @@ class TestTemporalBoundary(unittest.TestCase):
         self.assertIn("events.stamp", failures[0])
         stamp, duration = [call.args[0] for call in query.call_args_list]
         self.assertIn("AS datetime(3)", stamp)
-        self.assertIn("UNIX_TIMESTAMP(", stamp)
+        self.assertIn("IFNULL(UNIX_TIMESTAMP(", stamp)
+        self.assertIn(", 0) = 0", stamp)
+        self.assertNotIn("UNIX_TIMESTAMP(", duration)
         for sql in (stamp, duration):
             self.assertIn("s.`n` > 20 AND s.`n` <= 40", sql)
 
