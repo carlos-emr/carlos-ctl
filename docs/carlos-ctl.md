@@ -207,6 +207,22 @@ Schema manifest format 2 and ETL contract 4 require the matched package pair.
 A beta6 import that already copied data uses the tested restore-and-restart
 procedure; a changed package contract cannot be resumed across a partial copy.
 
+## OSCAR 19 temporal checks
+
+The importer's MariaDB query, ETL and streaming archive clients request
+`+00:00` and verify that setting and two known clock conversions on the
+connection doing the work. The check runs before the SQL batch and produces
+no result rows. Automatic reconnection is disabled for these clients. A
+session reported as `SYSTEM` fails even if the server currently runs in UTC.
+
+If the importer reports `OSCAR 19 import requires a verified UTC session`,
+check the MariaDB client and connection settings before retrying. The
+affected batch stopped before its payload. Earlier batches may already have
+committed. Retain the workspace and follow the usual recovery procedure.
+These checks leave clinic wall times and the source dump unchanged. The
+copy precheck also refuses an exact Unix epoch destined for `TIMESTAMP`,
+which MariaDB can turn into a zero date. A `DATETIME` can retain that value.
+
 ## OSCAR 19 beta8 import compatibility
 
 The beta8 pair (`carlos-ctl` 1.3.3, schema manifest format 3 and ETL contract

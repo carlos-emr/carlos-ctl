@@ -268,6 +268,28 @@ class TestCopyMariaDB(unittest.TestCase):
         self.plain("UPDATE `{0}`.sample SET occurred='0000-00-00 00:00:00'".format(self.src))
         self.assertEqual(self.plain(check), [["0"]])
 
+    def test_should_refuse_the_exact_epoch_before_timestamp_copy(self):
+        check = self.temporal_columns("DATETIME(6)", "TIMESTAMP(6)", "1970-01-01 00:00:00")
+        query = self.run.query  # UTC with ETL warning checks enabled
+        self.assertEqual(query(check), [["1"]])
+        self.assertEqual(self.target_count(), 0)
+
+        # An epoch wall time still fits a DATETIME, and even one microsecond
+        # after the epoch is representable in a TIMESTAMP(6).
+        wall = dict(self.columns, occurred={"type": "datetime", "column_type": "datetime(6)",
+                                           "nullable": True})
+        wall_check = o19etl.temporal_capacity_precheck_sql("sample", self.entry, self.src, wall)
+        self.assertEqual(query(wall_check[0][1]), [["0"]])
+        query(f"UPDATE `{self.src}`.sample SET occurred='1969-12-31 23:59:59.999999'")
+        self.assertEqual(query(check), [["1"]])
+        query(f"UPDATE `{self.src}`.sample SET occurred='1970-01-01 00:00:00.000001'")
+        query(f"INSERT INTO `{self.src}`.sample VALUES (2,'absent',NULL),"
+              "(3,'zero','0000-00-00 00:00:00')")
+        self.assertEqual(query(check), [["0"]])
+        query(o19etl.copy_statement("sample", self.entry, self.src, self.dst, self.columns))
+        self.assertEqual(query(f"SELECT id,occurred FROM `{self.dst}`.sample ORDER BY id"),
+                         [["1", "1970-01-01 00:00:00.000001"], ["2", "NULL"], ["3", "NULL"]])
+
     def test_should_preserve_a_completed_window_when_the_next_window_collides(self):
         self.entry["chunk_by"] = "id"
         last = o19etl.CHUNK_ROWS + 2

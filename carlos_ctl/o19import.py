@@ -335,6 +335,30 @@ def _client_env() -> Optional[Dict[str, str]]:
     return dict(os.environ, **extra)
 
 
+# A separate probe would check a different connection. Require the actual
+# session to identify itself as UTC and convert known winter and summer
+# instants correctly in both directions. Null-safe comparisons also reject
+# unavailable conversions. This MariaDB block returns no rows on success,
+# so neither batch results nor streaming archives acquire a header.
+UTC_FAILURE = "OSCAR 19 import requires a verified UTC session"
+UTC_SESSION_GUARD = f"""DELIMITER //
+IF NOT ((@@session.time_zone <=> '+00:00')
+        AND (UNIX_TIMESTAMP('2000-07-01 00:00:00') <=> 962409600)
+        AND (FROM_UNIXTIME(946684800, '%Y-%m-%d %H:%i:%s') <=> '2000-01-01 00:00:00')) THEN
+  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='{UTC_FAILURE}';
+END IF//
+DELIMITER ;
+"""
+
+
+def _check_utc_failure(stderr: str) -> None:
+    # Match the SIGNAL error line. An unrelated diagnostic can echo the
+    # same text from a row or SQL literal. Keep the payload out of the error.
+    if re.search(r"^ERROR[ \t]+1644\b[^\n]*: " + re.escape(UTC_FAILURE) + r"\r?$",
+                 stderr, re.MULTILINE):
+        raise o19etl.QueryError(UTC_FAILURE, UTC_FAILURE)
+
+
 def make_query(mariadb_args: Optional[List[str]],
                statement_timeout: int = 0) -> Callable:
     """query(sql, db=None) -> rows. Default: root over the unix socket
@@ -343,7 +367,7 @@ def make_query(mariadb_args: Optional[List[str]],
     base = HOST.client_base_argv(mariadb_args)
 
     def query(sql, db=None):
-        argv = list(base) + list(CLIENT_COMMON_ARGS)
+        argv = list(base) + list(UTC_CLIENT_ARGS)
         initial = "SET NAMES utf8mb4 COLLATE utf8mb4_general_ci; SET SESSION time_zone='+00:00'"
         if statement_timeout:
             initial += "; " + statement_timeout_prelude(statement_timeout)
@@ -371,9 +395,11 @@ def run_sql_client(argv: List[str], sql: str):
     Keep the pipes binary and decode only after communicate has drained
     both streams. Invalid UTF-8 must fail instead of changing clinic data.
     """
-    cp = run(argv, input=sql.encode("utf-8"), capture_output=True,
+    cp = run(argv, input=(UTC_SESSION_GUARD + sql).encode("utf-8"), capture_output=True,
              text=False, env=_client_env())
     cp.stderr = cp.stderr.decode("utf-8", "replace")
+    if cp.returncode != 0:
+        _check_utc_failure(cp.stderr)
     try:
         cp.stdout = cp.stdout.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -391,6 +417,10 @@ def run_sql_client(argv: List[str], sql: str):
 CLIENT_COMMON_ARGS = ("--default-character-set=utf8mb4", "--binary-mode",
                       "--skip-force", "--skip-raw", "--max-allowed-packet=1G",
                       "-N", "-B")
+
+# --skip-force makes a failed guard stop before the payload. A reconnect
+# would replace the checked session. Keep dump staging on its own policy.
+UTC_CLIENT_ARGS = CLIENT_COMMON_ARGS + ("--skip-reconnect",)
 
 # the ONE place batch escapes are decoded (o19docs.unescape_batch_field is
 # the implementation); callers must not decode a second time — a literal
@@ -475,7 +505,7 @@ def make_row_stream(mariadb_args: Optional[List[str]],
     base = HOST.client_base_argv(mariadb_args)
 
     def stream(sql, db=None):
-        argv = list(base) + list(CLIENT_COMMON_ARGS) + ["--quick"]
+        argv = list(base) + list(UTC_CLIENT_ARGS) + ["--quick"]
         initial = "SET NAMES utf8mb4 COLLATE utf8mb4_general_ci; SET SESSION time_zone='+00:00'"
         if statement_timeout:
             initial += "; " + statement_timeout_prelude(statement_timeout)
@@ -487,7 +517,7 @@ def make_row_stream(mariadb_args: Optional[List[str]],
                                 stderr=subprocess.PIPE,
                                 env=_client_env())
         try:
-            proc.stdin.write(sql.encode("utf-8"))
+            proc.stdin.write((UTC_SESSION_GUARD + sql).encode("utf-8"))
             proc.stdin.close()
             for row in decode_batch_stream(
                     iter(lambda: proc.stdout.read(65536), b"")):
@@ -498,6 +528,7 @@ def make_row_stream(mariadb_args: Optional[List[str]],
             proc.stderr.close()
             rc = proc.wait()
         if rc != 0:
+            _check_utc_failure(err)
             # raised AFTER the generator has drained: a partial export is
             # worse than none, and the caller must not keep the rows it
             # already wrote as if the table had ended there
@@ -2144,7 +2175,7 @@ def make_etl_query(base_argv: List[str],
 
     def query(sql, db=None):
         argv = list(base_argv) + ["--init-command=" + prelude] \
-            + list(CLIENT_COMMON_ARGS) + ["--show-warnings"]
+            + list(UTC_CLIENT_ARGS) + ["--show-warnings"]
         if db:
             argv.append(db)
         cp = run_sql_client(argv, sql)

@@ -1299,7 +1299,12 @@ def temporal_capacity_precheck_sql(table: str, entry: dict, src_schema: str,
         predicates = ["NOT ({0} <=> CAST({0} AS {1}))".format(expr, ctype)]
         if info["type"] == "timestamp":
             value = "CAST({0} AS DATETIME(6))".format(expr)
-            predicates.append("({0} <> CAST('0000-00-00 00:00:00' AS DATETIME(6)) AND UNIX_TIMESTAMP({0}) IS NULL)".format(value))
+            # MariaDB reserves a zero TIMESTAMP for the zero date. At the
+            # exact epoch UNIX_TIMESTAMP returns 0 on 11.4 and NULL on 11.8.
+            # Both would lose that instant. Keep the fractional result so
+            # a representable epoch + 1 microsecond still passes.
+            predicates.append("({0} <> CAST('0000-00-00 00:00:00' AS DATETIME(6)) "
+                              "AND IFNULL(UNIX_TIMESTAMP({0}), 0) = 0)".format(value))
         clause = "{0} IS NOT NULL AND ({1})".format(expr, " OR ".join(predicates))
         if window:
             clause += " AND s.{0} > {1} AND s.{0} <= {2}".format(ident(entry["chunk_by"]), *window)
