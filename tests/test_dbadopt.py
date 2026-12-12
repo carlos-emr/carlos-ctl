@@ -629,6 +629,9 @@ class TestDryRunDrivesTheWholePlan(unittest.TestCase):
             mock.patch.object(dbadopt, "_client", fake_client),
             mock.patch.object(dbadopt, "need_root"),
             mock.patch.object(dbadopt.dbops, "require_db_root"),
+            # Independent of whether the manifest in use carries the phone
+            # conversion marker: these tests are about the adoption itself.
+            mock.patch.object(dbadopt.phones, "feature", return_value=None),
             mock.patch.object(dbadopt.dbops, "run_flyway",
                               side_effect=AssertionError("dry run must not stamp")),
             mock.patch.object(dbadopt, "MIGRATION_ROOT", REPO_MIGRATIONS),
@@ -727,6 +730,83 @@ class TestDryRunDrivesTheWholePlan(unittest.TestCase):
                 seeds.assert_not_called()
                 flyway.assert_not_called()
                 self.assertEqual(self.executed, [])
+
+
+class TestDbBaselinePhoneCounts(unittest.TestCase):
+    """The phone counts `db-baseline` reports when the installed CARLOS has the
+    phone conversion marker, and the unchanged output when it does not."""
+
+    setUp = TestDryRunDrivesTheWholePlan.setUp
+
+    REPORT = {"changed": 40, "sevenDigit": 31,
+              "byKind": {"converted": 30, "left": 1}, "byFix": {"A": 4}}
+
+    def _run(self, args, feature=True, report=None, flyway=0):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        report = dict(self.REPORT) if report is None else report
+        with mock.patch.object(dbadopt.phones, "feature",
+                               return_value={"version": 1} if feature else None), \
+                mock.patch.object(dbadopt.phones, "deployed_prefix", return_value="905-"), \
+                mock.patch.object(dbadopt.phones, "run_conversion",
+                                  return_value=report) as conversion, \
+                mock.patch.object(dbadopt.dbops, "run_flyway", return_value=flyway), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            self.rc = dbadopt.cmd_db_baseline(args)
+        self.conversion = conversion
+        return stdout.getvalue() + stderr.getvalue()
+
+    @unittest.skipUnless(os.path.isdir(REPO_MIGRATIONS), "source checkout only")
+    def test_db_baseline_dry_run_reports_phone_counts(self):
+        printed = self._run(["--dry-run"])
+        self.conversion.assert_called_once_with("dry-run", "operator-command")
+        for needle in ("seven-digit phone numbers: 31", "phoneprefix: 905-",
+                       "by kind converted: 30", "by fix A: 4"):
+            self.assertIn(needle, printed)
+        last = [ln for ln in printed.splitlines() if ln.strip()][-1]
+        self.assertIn("Nothing was changed.", last)
+
+    @unittest.skipUnless(os.path.isdir(REPO_MIGRATIONS), "source checkout only")
+    def test_db_baseline_closing_line_names_the_area_code_option(self):
+        printed = self._run([])
+        self.assertIn("adopted. Now run: carlos-ctl db-migrate --local-area-code NNN "
+                      "(31 seven-digit phone numbers; this clinic's phoneprefix is 905-)",
+                      printed)
+
+    @unittest.skipUnless(os.path.isdir(REPO_MIGRATIONS), "source checkout only")
+    def test_db_baseline_closing_line_is_unchanged_without_seven_digit_numbers(self):
+        printed = self._run([], report=dict(self.REPORT, sevenDigit=0))
+        self.assertIn("adopted. Now run: carlos-ctl db-migrate\n", printed)
+        self.assertNotIn("--local-area-code", printed)
+
+    @unittest.skipUnless(os.path.isdir(REPO_MIGRATIONS), "source checkout only")
+    def test_db_baseline_without_the_marker_is_unchanged(self):
+        # The whole transcript, as it was before the phone code existed. Only
+        # the counts depend on the migrations in the checkout, so digits are
+        # normalised; every word and line break is pinned.
+        golden = {
+            "--dry-run": (
+                "carlos-ctl: genesis: N table(s), N column(s) from "
+                "VN__baseline_schema.sql, VN.N.N__on_schema.sql\n"
+                "carlos-ctl: PLAN: N reconciliation statement(s) would run (N "
+                "genesis column(s) are missing today), then 'flyway baseline'. "
+                "Nothing was changed.\n"),
+            "": (
+                "carlos-ctl: genesis: N table(s), N column(s) from "
+                "VN__baseline_schema.sql, VN.N.N__on_schema.sql\n"
+                "carlos-ctl: reconciled: N table(s) and N column(s) added; N "
+                "table(s) checked\n"
+                "carlos-ctl: adopted. Now run: carlos-ctl db-migrate\n"),
+        }
+        for flag, expected in golden.items():
+            with self.subTest(flag=flag):
+                printed = self._run([flag] if flag else [], feature=False)
+                self.conversion.assert_not_called()
+                self.assertEqual(re.sub(r"\d+", "N", printed), expected)
+
+    @unittest.skipUnless(os.path.isdir(REPO_MIGRATIONS), "source checkout only")
+    def test_db_baseline_stamp_only_launches_nothing(self):
+        self._run(["--stamp-only"])
+        self.conversion.assert_not_called()
 
 
 class TestFailClosedDatabaseProbes(unittest.TestCase):

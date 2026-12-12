@@ -88,8 +88,10 @@ DIVERGENT_CARRY_DEFAULTS = (
     "eform_signature_enabled",
     "faxPollInterval",
     "lab_req_include_chartno",
+    "login_local_ip",
     "new_flowsheet_enabled",
     "onare_labreqver",
+    "resource_base_url",
     "rx_fax_enabled",
     "save_as_xml",
     "label.top",
@@ -187,6 +189,22 @@ class TestDivergentCarlosDefaults(unittest.TestCase):
             result["fragment"],
             [("CONSULTATION_AUTO_INCLUDE_ALLERGIES", "false")])
         self.assertEqual(result["rows"][0][1], "carry")
+
+    def test_the_stock_local_address_prefix_is_reported_as_dropped(self):
+        # O19 shipped login_local_ip=192.168, which let any address in that
+        # private range sign in without the remote PIN. CARLOS ships no
+        # prefix, so a clinic still on the stock value loses the exemption
+        # at cutover: the operator has to read that in report.txt
+        result = o19props.translate_all([("login_local_ip", "192.168")],
+                                        documents_root=ROOT)
+        self.assertEqual(result["fragment"], [])
+        self.assertEqual([row[:2] for row in result["rows"]],
+                         [("login_local_ip", "carlos-default")])
+        self.assertIn("untouched O19 default '192.168'", result["rows"][0][2])
+        self.assertIn("CARLOS's default is ''", result["rows"][0][2])
+        report = o19props.render_report(result)
+        self.assertIn("carlos-default (1):", report)
+        self.assertIn("login_local_ip", report)
 
 
 class TestEveryStockKeyIsClassified(unittest.TestCase):

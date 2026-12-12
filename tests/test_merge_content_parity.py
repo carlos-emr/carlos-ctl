@@ -465,5 +465,58 @@ class TestTheDriver(unittest.TestCase):
             self.assertNotIn("p.`{0}`".format(col), seed)
 
 
+class TestPostCopyInTheMerge(unittest.TestCase):
+    """A documented step that changed live values after the merge (the
+    phone conversion, on `property`) is told to every claim comparing a
+    live value, so the table is checked rather than excused by name."""
+
+    PAIR = ("FALSE", {"status": ("ARCHIVED", "AFTER")})
+
+    def test_the_seed_claim_expects_the_recorded_value(self):
+        sql = o19etl.merge_seed_change_sql(
+            "t", "carlos", "o19_archive", dst_cols(("id", "status")), ["id"],
+            ["id", "status"], post_copy=self.PAIR)
+        self.assertIn("CASE WHEN ARCHIVED THEN AFTER ELSE p.`status` END", sql)
+        self.assertNotIn("ELSE p.`id`", sql)
+
+    def test_the_appended_claim_expects_the_recorded_value(self):
+        entry = entry_for(SURROGATE)
+        cols = dst_cols(entry["cols"])
+        sql = o19etl.merge_appended_mismatch_sql(
+            SURROGATE, entry, "o19_import", "carlos", "o19_archive", cols,
+            ["id"], post_copy=("FALSE", {entry["cols"][1]: ("ARCHIVED", "AFTER")}))
+        self.assertIn("CASE WHEN ARCHIVED THEN AFTER ELSE {0} END".format(
+            o19etl.written_expr(entry, entry["cols"][1], cols)), sql)
+
+    def test_without_post_copy_the_statements_are_todays(self):
+        cols = dst_cols(("id", "status"))
+        self.assertEqual(
+            o19etl.merge_seed_change_sql("t", "carlos", "o19_archive", cols,
+                                         ["id"], ["id", "status"]),
+            o19etl.merge_seed_change_sql("t", "carlos", "o19_archive", cols,
+                                         ["id"], ["id", "status"], post_copy=None))
+
+    def test_the_driver_passes_each_table_its_own_post_copy(self):
+        entry = entry_for(SURROGATE)
+        cols = entry["cols"]
+        db = Db([SURROGATE], {o19etl.preseed_table(SURROGATE): list(cols),
+                              o19etl.idmap_table(SURROGATE): ["old_id", "new_id"]},
+                {SURROGATE: ["id"]})
+        info = {SURROGATE: dst_cols(cols)}
+        ok, bad = o19etl.merge_content_parity(
+            db, "o19_import", "carlos", "o19_archive", info, info,
+            post_copy={SURROGATE: ("FALSE", {cols[1]: ("ARCHIVED", "AFTER")}),
+                       "other": ("FALSE", {"x": ("NOT_THIS", "Y")})})
+        self.assertEqual(bad, [])
+        compared = [q for q in db.sql if "ARCHIVED" in q]
+        self.assertTrue(any("__preseed` p LEFT JOIN" in q for q in compared), db.sql)
+        self.assertTrue(any("__idmap` m" in q for q in compared), db.sql)
+        self.assertFalse(any("NOT_THIS" in q for q in db.sql))
+        self.assertIn("{0} (merge): every appended row holds the value the merge "
+                      "wrote, or its documented post-copy change".format(SURROGATE), ok)
+        self.assertTrue(any("apart from the documented post-copy changes" in x
+                            for x in ok), ok)
+
+
 if __name__ == "__main__":
     unittest.main()

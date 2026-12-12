@@ -89,10 +89,19 @@ class Host(object):
         from .schema_contract import load
         return load("/usr/share/carlos-emr/schema", province)
 
+    def phone_conversion(self, mode: str, route: str, **kw) -> Dict:
+        """Launch the phone number conversion from the deployed webapp."""
+        from . import phones
+        return phones.run_conversion(mode, route, **kw)
+
     def import_schema_upgrade(self) -> int:
         """Apply packaged migrations after the importer proves no copy began."""
         from . import dbops
         return dbops.run_flyway("migrate")
+
+    def pre_copy_transition(self, previous_sha, current, actual):
+        from .schema_contract import pre_copy_transition
+        return pre_copy_transition("/usr/share/carlos-emr/schema", previous_sha, current, actual)
 
     def pre_copy_schema_contract(self, province: str):
         """The known pre-fix schema, retained for untouched-import recovery."""

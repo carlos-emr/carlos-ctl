@@ -23,8 +23,9 @@ from unittest import mock
 
 from carlos_ctl import o19host  # noqa: F401
 from carlos_ctl import dbops
-from carlos_ctl import (o19etl, o19import, o19map_schema,
+from carlos_ctl import (o19docs, o19etl, o19import, o19map_schema,
                         o19report)
+from tests.test_docs_driver import make_tar
 
 # The importer writes its client defaults-file inside the run's own state
 # directory (o19import.py:1192), never in a world-writable temp dir. Tests
@@ -349,6 +350,7 @@ class TestTheP2ReportsAreWrittenPrivately(unittest.TestCase):
         """Report a staged Consent mapping without the required ranking as a blocker."""
         with mock.patch.object(o19import.o19map_schema, "TABLES", {
                 "Consent": {"class": "copy", "cols": ["id", "optout"]}}), \
+                mock.patch.object(o19import, "preflight_width_problems", return_value=[]), \
                 mock.patch.object(o19import.o19etl, "schema_tables", return_value={"Consent"}):
             self.run_p2()
         self.assertEqual(self.report["verdict"], "no-go")
@@ -1466,10 +1468,10 @@ class TestCleanupEndToEnd(unittest.TestCase):
         from carlos_ctl import o19etl
         calls = []
         with mock.patch.object(o19etl, "preserved_parity",
-                               lambda *a: (calls.append("kept") or
+                               lambda *a, **k: (calls.append("kept") or
                                            (["kept ok"], []))), \
                 mock.patch.object(o19etl, "preserved_content_parity",
-                                  lambda *a: (calls.append("content") or
+                                  lambda *a, **k: (calls.append("content") or
                                               (["content ok"], []))), \
                 mock.patch.object(o19etl, "row_parity",
                                   lambda *a, **k: (calls.append("LIVE")
@@ -1489,12 +1491,12 @@ class TestCleanupEndToEnd(unittest.TestCase):
     def test_a_missing_archive_copy_still_stops_the_drop(self):
         from carlos_ctl import o19etl
         with mock.patch.object(o19etl, "preserved_parity",
-                               lambda *a: ([], ["cr_user: 12 staging "
+                               lambda *a, **k: ([], ["cr_user: 12 staging "
                                                 "row(s) and no copy at "
                                                 "carlos.import_archived_"
                                                 "cr_user"])), \
                 mock.patch.object(o19etl, "preserved_content_parity",
-                                  lambda *a: ([], [])):
+                                  lambda *a, **k: ([], [])):
             ok, bad = o19import._cleanup_home_parity(
                 {"query": self.query, "target_db": "carlos",
                  "state_dir": self.state_dir})
@@ -1729,6 +1731,7 @@ class TestStateArchiving(unittest.TestCase):
             with open(os.path.join(self.state_dir, name), "w") as fh:
                 fh.write("x")
         self.assertIn("etl-progress.json", o19import.RUN_FILES)
+        self.assertIn("consent-review.tsv", o19import.RUN_FILES)
         self.assertIn("o19-derived-carlos.properties", o19import.RUN_FILES)
         archived = o19import.archive_state(self.state_dir)
         suffix = archived[len("state.json"):]
@@ -2266,6 +2269,11 @@ class TestBundleDigest(unittest.TestCase):
             ns(resume=False, cleanup=False)))
         self.assertFalse(o19import.continues_recorded_run(ns()))
 
+    def test_consent_signoff_is_recorded_only_against_its_review(self):
+        state = {"accepted": ["review-consent", "charset-repair"]}
+        self.assertEqual(o19import.merged_acknowledgements(["review-consent"], state, True), ["charset-repair"])
+        self.assertEqual(o19import.merged_acknowledgements(["review-consent"], state, False), [])
+
     def test_resolve_inputs_uses_the_merged_acknowledgements(self):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp)
@@ -2762,6 +2770,7 @@ class TestRowParityComposition(unittest.TestCase):
                      "carlos": {table: cols}},
             value_errors=[table])
         ctx = self.ctx(query)
+        ctx["accepted"] = ["content-migration"]
         _ok, bad = o19import._row_parity(ctx)
         self.assertTrue(any("values could not be checked" in line
                             for line in bad), bad)
@@ -2784,6 +2793,16 @@ class TestRowParityComposition(unittest.TestCase):
         path = os.path.join(ctx["state_dir"], o19import.CONTENT_DETAILS)
         self.assertEqual(open(path, encoding="utf-8").read(), "clean\n")
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+    def test_a_registry_check_failure_without_codes_does_not_write_clean(self):
+        ctx = self.ctx(self.sound())
+        ctx["accepted"] = ["content-migration"]
+        failure = "dxresearch (icd9): the registry-code check could not be read"
+        with mock.patch.object(o19etl, "dx_code_parity", return_value=([], [failure])):
+            _ok, bad = o19import._row_parity(ctx)
+        self.assertEqual(bad, [failure])
+        with open(ctx["content_details"], encoding="utf-8") as report:
+            self.assertIn("no row keys are available", report.read())
 
     def test_a_clean_rerun_replaces_a_failed_passes_details_file(self):
         """The realistic path after a failed P7 is --resume in the same
@@ -2879,7 +2898,7 @@ class TestVerifyPhaseFiles(unittest.TestCase):
         from carlos_ctl import o19roles
         self._parity = o19import._row_parity
         self._checks = o19roles.verify_role_checks
-        o19import._row_parity = lambda ctx: (["t: 1 -> 1"], [])
+        o19import._row_parity = lambda ctx, placeholders=(), *, phase="P4": (["t: 1 -> 1"], [])
         self.private = ["expired logins: fixture.expired"]
         #: staging-side row count for patient 7; equal to the target's 1
         #: for a clean run, raised by a test that wants a real mismatch
@@ -2934,6 +2953,27 @@ class TestVerifyPhaseFiles(unittest.TestCase):
                 "state": {"phases": {"stage": {
                     "dump_sha256": self.DUMP_SHA256}}},
                 "query": query, "target_db": "carlos"}
+
+    def test_resume_verifies_archived_columns_after_copy_and_documents_are_done(self):
+        ctx = self._ctx()
+        for phase in ("etl", "documents", "props"):
+            ctx["state"]["phases"][phase] = {"status": "done"}
+
+        with mock.patch.object(o19import, "_row_parity", self._parity), \
+                mock.patch.object(o19etl, "archived_column_parity",
+                                  wraps=o19etl.archived_column_parity) as archived, \
+                mock.patch.object(o19etl, "run_etl") as copy, \
+                mock.patch.object(o19import.o19docs, "run_docs") as restore:
+            o19import.run_p4(ctx)
+            o19import.run_p5(ctx)
+            o19import.run_p7(ctx)
+
+        copy.assert_not_called()
+        restore.assert_not_called()
+        self.assertEqual(archived.call_args.args[1:3],
+                         (o19import.STAGING_SCHEMA, ctx["target_db"]))
+        self.assertEqual(archived.call_args.kwargs["archive_schema"], o19import.ARCHIVE_SCHEMA)
+        self.assertTrue(o19import.phase_done(ctx["state"], "verify"))
 
     def test_absent_source_signatures_are_explicitly_not_applicable(self):
         ctx = self._ctx()
@@ -3002,6 +3042,44 @@ class TestVerifyPhaseFiles(unittest.TestCase):
         with open(os.path.join(self.state_dir, "import-report.txt"),
                   encoding="utf-8") as fh:
             self.assertIn("final document verification could not run", fh.read())
+
+    def test_final_verification_checks_and_reports_source_unavailable_notices(self):
+        ctx = self._ctx()
+        original = "missing-scan.tiff"
+        planned = {9: original}
+        document_dir = Path(self.state_dir, "target", o19docs.TARGET_CTX, "document")
+        document_dir.mkdir(parents=True)
+        notice = document_dir / o19docs.placeholder_name(9)
+        notice.write_bytes(o19docs.PLACEHOLDER_PDF)
+        tar_path = make_tar(str(Path(self.state_dir, "source.tar.gz")),
+                            {"document/unreferenced.pdf": "synthetic file"})
+        ctx.update(dev_target=True, documents=tar_path, documents_root=str(document_dir.parent.parent),
+                   accepted=[o19docs.MISSING_DOCUMENTS_ACCEPT])
+        ctx["state"]["phases"]["documents"] = {
+            "status": "done", "tar_sha256": o19import.sha256_file(tar_path),
+            "placeholders": 1, "placeholders_sha256": o19docs.placeholders_digest(planned),
+        }
+        fallback = ctx["query"]
+
+        def query(sql, db=None):
+            if sql.startswith("SELECT document_no, docfilename FROM "):
+                return [["9", original if "o19_import" in sql else notice.name]]
+            return fallback(sql, db)
+
+        ctx["query"] = query
+        with mock.patch.object(o19import, "_row_parity", return_value=([], [])) as parity:
+            o19import.run_p7(ctx)
+        parity.assert_called_once_with(ctx, planned, phase="P7")
+        report = Path(self.state_dir, "import-report.txt").read_text()
+        self.assertIn("PASSED — 1 SOURCE-DOCUMENT PLACEHOLDER(S)", report)
+        self.assertNotIn(original, report)
+
+        ctx["state"]["phases"].pop("verify")
+        notice.write_bytes(b"Not the source-unavailable PDF")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            o19import.run_p7(ctx)
+        details = Path(self.state_dir, "verify-documents-details.txt").read_text()
+        self.assertIn("differs from the generated notice", details)
 
     def test_private_files_carry_the_identifiers_and_report_the_counts(
             self):
@@ -3088,7 +3166,7 @@ class TestVerifyPhaseFiles(unittest.TestCase):
         off on. Summing them as passes told report.txt -- the only
         place the count appears without the sections that split it --
         that every one of them was a check that passed."""
-        o19import._row_parity = lambda ctx: ([
+        o19import._row_parity = lambda ctx, placeholders=(), *, phase="P4": ([
             "demographic: staging 10 -> target 10",
             "drugs: staging 4 -> target 4",
             o19etl.UNCHECKED_PREFIX + "providerExt: no primary key",
@@ -3587,8 +3665,7 @@ class TestTheFullProblemListSurvives(unittest.TestCase):
         from carlos_ctl import o19roles
         ctx = self.ctx()
         err = io.StringIO()
-        with mock.patch.object(o19import, "_row_parity",
-                               lambda c: ([], list(problems))), \
+        with mock.patch.object(o19import, "_row_parity", return_value=([], list(problems))), \
                 mock.patch.object(o19roles, "verify_role_checks",
                                   lambda *a: ([], [], [], [])), \
                 contextlib.redirect_stdout(io.StringIO()), \

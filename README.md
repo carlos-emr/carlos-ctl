@@ -39,16 +39,21 @@ the application. When a new `carlos-emr` needs a new verb or flag it raises
 its `Depends: carlos-ctl (>= N)`; when a CLI release changes or drops a verb
 an older `carlos-emr` calls, it adds `Breaks: carlos-emr (<< M)`.
 
+Phone and fax numbers: `phone-convert [--dry-run] [--local-area-code NNN]`, and
+`--local-area-code` on `db-migrate` and `import-o19`, store them as E.164. A
+real conversion needs CARLOS stopped and a backup first; all of it is off
+beside a CARLOS without the `PHONE_CONVERSION` marker. See
+[docs/carlos-ctl.md](docs/carlos-ctl.md).
+
 Every carlos release re-attaches the pinned `carlos-ctl` package
-(`debian/carlos-ctl.pin` in carlos), so one release page carries the whole
-install. Operators install and upgrade with the same command as before,
-with one more file:
+(`debian/carlos-ctl.pin` in carlos). Download the three `.deb` files from
+one release into an empty directory. The application package includes the
+eForm renderer. From that directory, install or upgrade all three together.
 
 ```bash
-sudo apt install --no-remove ./carlos-emr_<version>_amd64.deb \
-                 ./carlos-ctl_<version>_all.deb \
-                 ./carlos-emr-drugref_<version>_all.deb \
-                 ./carlos-emr-eform-renderer_<version>_all.deb
+sudo apt install --no-remove ./carlos-emr_*_amd64.deb \
+                 ./carlos-ctl_*_all.deb \
+                 ./carlos-emr-drugref_*_all.deb
 ```
 
 ## CDS patient-data import

@@ -36,6 +36,7 @@ report, spot checks, UI smoke — before clinical use.
 """
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -49,9 +50,9 @@ import time
 from typing import (Callable, Dict, Iterator, List, Optional,
                     Sequence, Set, Tuple)
 
-from . import (o19_preflight, o19bundle, o19digest, o19docs,
-               o19etl, o19host, o19manifest, o19map_props, o19map_schema,
-               o19report, o19sql, o19sources, schema_contract)
+from . import (o19_preflight, o19billing, o19bundle, o19debug, o19digest, o19docs,
+               o19etl, o19host, o19ledger, o19manifest, o19map_props, o19map_schema,
+               o19report, o19sql, o19sources, phones, schema_contract)
 from .util import (die, genpw, genrandom, log, run, warn)
 
 #: The deployment this import runs on. Every substrate question -- where
@@ -68,12 +69,16 @@ STATE_DIR = o19host.STATE_DIR
 STAGING_SCHEMA = "o19_import"
 ARCHIVE_SCHEMA = "o19_archive"
 
-# every blocker class an operator may acknowledge (see o19_preflight and
+# every sign-off an operator may give (see o19_preflight and
 # the phase drivers below); anything else passed to --accept is a typo.
 ACCEPT_CLASSES = (
     "archived-forms", "unknown-as-archive", "dropped-columns",
     "charset-repair", "olis-gone", "no-documents", "no-pre-backup",
     "unverified-bundle", "carry-credentials",
+    o19docs.MISSING_DOCUMENTS_ACCEPT,
+    o19_preflight.KEEP_UNREPAIRABLE_TEXT,
+    o19_preflight.APPOINTMENT_STATUS_ACCEPT,
+    o19billing.LATEST_GENERATION_ACCEPT,
     # M22 content integrity: a DISAGREEMENT and a GAP are separate
     # sign-offs. The first says the bytes differ from what the clinic
     # measured; the second says nobody measured. Accepting one must
@@ -84,7 +89,7 @@ ACCEPT_CLASSES = (
     # which is about the dump and the restore -- this one is about what
     # the ETL did afterwards, and an operator who accepted one has not
     # seen the other.
-    "content-migration",
+    "content-migration", o19etl.CONSENT_ACCEPT,
 )
 
 #: the run's own copy of the clinic's content digests: P2 measures the
@@ -183,11 +188,18 @@ def durable_json(path: str, payload) -> None:
     against a loss of power: without the fsyncs the rename can land
     before the data, leaving a ledger of zeroes describing writes that
     did happen."""
+    with durable_private_file(path) as fh:
+        json.dump(payload, fh, indent=1, sort_keys=True)
+
+
+@contextmanager
+def durable_private_file(path: str):
+    """Replace a private file only after its complete contents reach disk."""
     tmp = path + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     os.fchmod(fd, 0o600)  # a stale .tmp keeps its old mode otherwise
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=1, sort_keys=True)
+        yield fh
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, path)
@@ -379,7 +391,7 @@ def make_query(mariadb_args: Optional[List[str]],
         cp = run_sql_client(argv, sql)
         if cp.returncode != 0:
             raise o19etl.QueryError("SQL failed ({0}): {1}".format(
-                redact_statement(sql), cp.stderr.strip()), cp.stderr)
+                redact_statement(sql), cp.stderr.strip()), cp.stderr, client_exit_status=cp.returncode)
         return batch_rows(cp.stdout)
 
     query.base_argv = base  # type: ignore[attr-defined]
@@ -640,7 +652,6 @@ def gather_copy_counts(query, db: str) -> Dict[str, int]:
             continue
         counts[table] = int(query(
             "SELECT COUNT(*) FROM `{0}`.`{1}`".format(db, table))[0][0])
-    from . import o19billing
     if o19billing.AUDIT in tables:
         counts[o19billing.AUDIT] = int(query(
             "SELECT COUNT(*) FROM `{0}`.`{1}`".format(db, o19billing.AUDIT))[0][0])
@@ -1080,18 +1091,24 @@ def prepare_pre_copy_upgrade(ctx, actual):
     """
     if not ctx.get("resume") or ctx.get("dry_run") or etl_started(ctx["state_dir"]):
         return
+    recovery = ctx["state"].get("phases", {}).get("package-recovery", {})
+    prepared = recovery.get("status") == "in-progress" and recovery.get("migration_dispatched") is False
+    if prepared and (recovery.get("source_schema_sha256") != schema_contract.contract_sha256(actual)
+                     or recovery.get("destination_contract_sha256") != ctx.get("target_contract_sha256")):
+        refuse_pre_copy_recovery(ctx, "The schema changed after the recovery backup.", recovery["backup_requested_at"])
     expected = ctx["schema_contract"]["schema"]
     changed = schema_contract.widening_columns(expected, actual)
     if not changed:
         try:
-            legacy = HOST.pre_copy_schema_contract(ctx.get("province", "on"))
-            legacy_sha = hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest() if legacy else None
+            legacy = (HOST.pre_copy_transition(ctx.get("previous_contract_sha256"), ctx["schema_contract"], actual)
+                      or HOST.pre_copy_schema_contract(ctx.get("province", "on")))
+            legacy_sha = schema_contract.contract_sha256(legacy) if legacy else None
             if (not legacy or legacy_sha != ctx.get("previous_contract_sha256")
                     or schema_contract.differences(legacy["schema"], actual)):
                 legacy = HOST.pre_billing_schema_contract(ctx.get("province", "on"))
         except (OSError, ValueError) as exc:
             die("cannot verify the packaged pre-copy recovery contract: " + str(exc))
-        legacy_sha = hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest() if legacy else None
+        legacy_sha = schema_contract.contract_sha256(legacy) if legacy else None
         if (not legacy or legacy_sha != ctx.get("previous_contract_sha256")
                 or schema_contract.differences(legacy["schema"], actual)):
             return
@@ -1109,15 +1126,37 @@ def prepare_pre_copy_upgrade(ctx, actual):
     if not HOST.backup_configured():
         die("configure backups before recovering this package upgrade; "
             "the original pre-import backup remains unchanged")
-    ok, diagnosis = HOST.pre_import_backup()
-    if not ok:
-        die("recovery backup failed; no schema upgrade was attempted: " + diagnosis)
+    if prepared:
+        backup_requested_at = recovery["backup_requested_at"]
+    else:
+        backup_requested_at = time.strftime("%Y-%m-%d %H:%M:%S %z")
+        ok, diagnosis = HOST.pre_import_backup()
+        if not ok:
+            die("recovery backup failed; no schema upgrade was attempted: " + diagnosis)
+        mark_started(ctx["state_dir"], ctx["state"], "package-recovery",
+                     backup_requested_at=backup_requested_at, migration_dispatched=False,
+                     source_schema_sha256=schema_contract.contract_sha256(actual),
+                     destination_contract_sha256=ctx["target_contract_sha256"])
     report_append(ctx["state_dir"], "Pre-copy package recovery",
-                  "additional recovery backup taken; applying packaged "
-                  "widening for " + ", ".join(changed))
+                  f"Additional recovery backup requested at {backup_requested_at} completed. "
+                  "See `journalctl -u carlos-emr-backup.service` for its snapshot IDs.\n"
+                  f"Applying packaged migrations for {', '.join(changed)}.")
+    mark_started(ctx["state_dir"], ctx["state"], "package-recovery", migration_dispatched=True)
     if HOST.import_schema_upgrade() != 0:
-        die("packaged schema upgrade failed; the application remains stopped "
-            "and staging is retained. Resolve the migration failure before --resume")
+        refuse_pre_copy_recovery(ctx, "The packaged schema upgrade failed.", backup_requested_at)
+
+
+def refuse_pre_copy_recovery(ctx, reason, backup_requested_at=None):
+    journal = "`journalctl -u carlos-emr-backup.service`"
+    if backup_requested_at:
+        backup = f"Find the snapshot IDs for the recovery backup requested at {backup_requested_at} in {journal}."
+    else:
+        backup = f"If a previous recovery was interrupted, use report.txt and {journal} to identify its backup."
+    message = (f"{reason} Keep the application stopped. {backup} "
+               "Before retrying with --resume, repair the Flyway migration or restore the database "
+               "and import workspace from the recovery backup.")
+    report_append(ctx["state_dir"], "Pre-copy package recovery", message)
+    die(message)
 
 
 def commit_pre_copy_contract(ctx):
@@ -1200,11 +1239,20 @@ def run_p0(ctx) -> None:
     # A retained pre-copy target can have the newly packaged migrations
     # pending. migrate validates the applied history itself; a standalone
     # validate before this recovery would refuse those pending versions.
-    if ctx.get("schema_contract") and ctx.get("contract_refresh"):
+    # An earlier attempt can leave DDL applied before Flyway records success.
+    # Validate that attempt in place without taking another recovery backup.
+    recovery = ctx["state"].get("phases", {}).get("package-recovery", {})
+    if (ctx.get("schema_contract") and ctx.get("contract_refresh")
+            and (recovery.get("status") != "in-progress" or recovery.get("migration_dispatched") is False)):
         prepare_pre_copy_upgrade(ctx, schema_contract.capture(query, ctx["target_db"]))
+        recovery = ctx["state"].get("phases", {}).get("package-recovery", {})
+    recovery_pending = recovery.get("status") == "in-progress"
     if not dev:
         rc = HOST.flyway_validate()
         if rc != 0:
+            if recovery_pending or (ctx.get("resume") and ctx.get("contract_refresh")):
+                refuse_pre_copy_recovery(ctx, "Flyway validation failed during pre-copy package recovery.",
+                                         recovery["backup_requested_at"] if recovery_pending else None)
             die("flyway validate failed — the carlos schema does not match "
                 "the deployed application (run carlos-ctl db-migrate first)")
     if ctx.get("schema_contract"):
@@ -1212,6 +1260,9 @@ def run_p0(ctx) -> None:
         drift = schema_contract.differences(ctx["schema_contract"]["schema"], actual)
         if drift:
             report_append(ctx["state_dir"], "Physical schema mismatch", "\n".join(drift))
+            if recovery_pending:
+                refuse_pre_copy_recovery(ctx, "The recovery schema differs from the packaged schema.",
+                                         recovery["backup_requested_at"])
             die("the target's columns, collations, indexes or constraints differ from the packaged CARLOS schema; run the supported schema upgrade and resolve the definitions listed in report.txt before importing")
 
     recorded = set(ctx["state"].get("phases", {})) - {"stage"}
@@ -1318,6 +1369,9 @@ def run_p0(ctx) -> None:
         mark_done(ctx["state_dir"], ctx["state"], "check-pristine",
                   pristine=not violations, dev_target=dev)
         commit_pre_copy_contract(ctx)
+        if recovery_pending and not dev:
+            mark_done(ctx["state_dir"], ctx["state"], "package-recovery",
+                      backup_requested_at=recovery["backup_requested_at"])
 
 
 # --------------------------------------------------------------------------
@@ -1810,6 +1864,211 @@ def run_p1(ctx) -> None:
 # P2 — preflight (import mode)
 # --------------------------------------------------------------------------
 
+def preflight_width_problems(ctx, staged_names, findings, verified, overflows=None):
+    """Assess the same effective columns and repair expressions as the copy,
+    using the restored table names before P4 normalizes their case."""
+    mapped = {table: entry for table, entry in o19map_schema.TABLES.items()
+              if table.lower() in staged_names and entry["class"] in ("copy", "merge")}
+    if not mapped:
+        return []
+    with o19debug.operation(ctx.get("diagnostics"), "P2", "read column definitions for width checks",
+                            {"source_schema": STAGING_SCHEMA, "target_schema": ctx["target_db"]}):
+        src = o19etl.introspect_columns(ctx["query"], STAGING_SCHEMA)
+        dst = o19etl.introspect_columns(ctx["query"], ctx["target_db"])
+    source_tables = {table for table in o19map_schema.TABLES if table.lower() in staged_names}
+    repaired = next((f["data"] for f in findings if f["id"] == "charset-mojibake"), {})
+    deferred = set()
+    problems = []
+    if overflows is None:
+        overflows = []
+    for table, manifest in sorted(mapped.items()):
+        actual = table if table in src else staged_names[table.lower()]
+        if actual not in src or table not in dst:
+            problems.append("{0}: missing staged or target column definitions".format(table))
+            continue
+        entry, _ = o19etl.effective_entry(table, manifest, src[actual], source_tables)
+        missing = [col for col in entry["cols"] if col not in dst[table]]
+        if missing:
+            problems.append("{0}: missing target column(s): {1}".format(table, ", ".join(missing)))
+            continue
+        targets = set()
+        for col in entry.get("charset_scan", ()):
+            if repaired.get(table + "." + col):
+                targets.update(o19etl.repair_targets(table, col, entry))
+        try:
+            o19etl.width_problems(ctx["query_etl"], actual, entry, STAGING_SCHEMA,
+                                  dst[table], src[actual], targets, verified=verified,
+                                  deferred=deferred, diagnostics=ctx.get("diagnostics"), phase="P2",
+                                  target_schema=ctx["target_db"], target_table=table, completed=overflows)
+        except o19etl.QueryError as exc:
+            problems.append(str(exc))
+    if deferred:
+        findings.append(o19_preflight.finding(
+            "remapped-column-width", o19_preflight.ADVISORY,
+            "some identifier widths depend on the IDs assigned during the import",
+            "The importer checks these values after building the ID map and before writing the dependent rows.",
+            data=sorted(deferred)))
+    return [*overflows, *problems]
+
+
+#: The adaptation ledger's two files, and the name each is written under
+#: until both are complete. A P2 stopped in between leaves the staging
+#: names behind, so they are run files like the ledger itself: the next
+#: P2 removes them, and archive_state retires them with the run.
+LEDGER_FILES = (o19ledger.JSON_FILE, o19ledger.TEXT_FILE)
+LEDGER_STAGING = tuple(name + ".partial" for name in LEDGER_FILES)
+
+#: What P2 keeps free on the workspace's volume for the writes that follow
+#: the adaptation ledger: the content-transfer block and JSON and, in a real
+#: run, the phase checkpoint. They are required and the ledger is not, so a
+#: ledger that would leave less than this free is not written. For the
+#: 524-table OSCAR 15 fixture the content-transfer JSON is 11 KiB with every
+#: table verified, and 122 KiB with every one unverified for a 200-character
+#: reason: this is far more than those writes take.
+LEDGER_RESERVE_BYTES = 16 * 1048576
+
+
+def ledger_space_refusal(state_dir: str,
+                         texts: Sequence[str]) -> Optional[str]:
+    """Why the adaptation ledger may not be written, or None.
+
+    `texts` are what it adds to the workspace: its two files and its block
+    in report.txt. Each is counted in whole blocks, as the filesystem
+    allocates it, against the space an unprivileged writer may use
+    (f_bavail), as check_disk_headroom reads it. The ledger is refused
+    when it would leave less than LEDGER_RESERVE_BYTES, so that it can
+    never take the room the rest of P2 needs. The message gives sizes
+    only."""
+    st = _statvfs_nearest(state_dir)
+    block = st.f_frsize or 4096
+    needed = sum(-(-len(text.encode("utf-8")) // block) * block
+                 for text in texts)
+    free = st.f_bavail * st.f_frsize
+    if free - needed >= LEDGER_RESERVE_BYTES:
+        return None
+    return ("the workspace's volume has {0} MiB free, and the ledger's {1} KiB "
+            "would leave less than the {2} MiB P2 keeps for the writes after it"
+            .format(free // 1048576, -(-needed // 1024),
+                    LEDGER_RESERVE_BYTES // 1048576))
+
+
+def write_adaptation_ledger(ctx, report: Dict) -> Optional[Dict]:
+    """Write `adaptation-ledger.txt` and `.json` beside the preflight
+    report (o19ledger): one line per staged table and per column of it
+    that is not a routine copy, with the decision and why.
+
+    Logged like the phase it belongs to: one summary line on the console,
+    a "P2 adaptation ledger" block in report.txt naming the adapted
+    columns and those awaiting a ruling, and -- under --debug -- an
+    `adaptation_planned` record in the import trace with each one's
+    declarations or reason. A failed metadata read is a `failed` trace
+    record like any other P2 database operation.
+
+    Never fatal. The ledger explains the plan; it decides nothing, and a
+    run must not die for want of an explanation. A metadata read (the
+    client failing to start included), a build or a write that fails is
+    logged, and the run goes on without one. Nor may it take the room the
+    writes after it need: it is written only when the workspace's volume
+    keeps LEDGER_RESERVE_BYTES free once it is (ledger_space_refusal).
+    Its block in report.txt is no more required than the files: run_p2
+    records its verdict there first, and a workspace with no room left
+    for the block loses the ledger's files too, giving back the space
+    the rest of P2 needs."""
+    paths = [os.path.join(ctx["state_dir"], name) for name in LEDGER_FILES]
+    staging = [os.path.join(ctx["state_dir"], name)
+               for name in LEDGER_STAGING]
+    details = paths[LEDGER_FILES.index(o19ledger.TEXT_FILE)]
+    diagnostics = ctx.get("diagnostics")
+
+    def note(body: str) -> bool:
+        # report.txt's block, best-effort like the ledger itself: a full
+        # disk (or quota) must not cost P2 its result. Only the error's
+        # type and the OS's message reach the log, never a value.
+        try:
+            report_append(ctx["state_dir"], "P2 adaptation ledger", body)
+        except OSError as exc:
+            log("adaptation ledger: its block could not be added to "
+                "report.txt ({0}: {1})".format(type(exc).__name__, exc))
+            return False
+        return True
+
+    def discard():
+        # no ledger from this run: an earlier run's pair, or a half-written
+        # one, must not stand in for it
+        for path in paths + staging:
+            try:
+                os.unlink(path)
+            except OSError:
+                # already gone, or not removable: either way the log line
+                # that follows says this run wrote no ledger
+                pass
+
+    # an earlier run's pair goes first, so that a run stopped part way
+    # leaves no ledger or this run's alone, never one file of each
+    discard()
+    try:
+        with o19debug.operation(diagnostics, "P2", "read staged column definitions for the adaptation ledger",
+                                {"source_schema": STAGING_SCHEMA}):
+            staged = o19etl.introspect_columns(ctx["query"], STAGING_SCHEMA)
+    except (OSError, RuntimeError, ValueError) as exc:
+        # OSError: the database client could not be started at all
+        # (util.run's subprocess), which the query wrapper does not turn
+        # into a RuntimeError
+        discard()
+        log("adaptation ledger not written: could not read the staged "
+            "column definitions ({0})".format(o19etl._query_reason(exc)))
+        note("not written: the staged column definitions could not be read")
+        return None
+    fingerprint = next((f.get("data") for f in report.get("findings", ())
+                        if f.get("id") == "source-fingerprint"), None)
+    try:
+        ledger = o19ledger.build(o19map_schema.TABLES, staged, ctx["province"],
+                                 o19map_schema.SCHEMA_MAP_VERSION, fingerprint,
+                                 archive=ARCHIVE_SCHEMA)
+        rendered = {o19ledger.JSON_FILE: json.dumps(ledger, indent=1, sort_keys=True),
+                    o19ledger.TEXT_FILE: o19ledger.render_text(ledger)}
+        contents = [rendered[name] for name in LEDGER_FILES]
+        block = "\n".join(o19ledger.report_lines(ledger) + ["details: " + details])
+        # measured before anything is written, with an earlier run's pair
+        # already gone: what is left must cover the rest of P2
+        crowded = ledger_space_refusal(ctx["state_dir"], [*contents, block])
+        if crowded is None:
+            # both written in full before either is published: a stop
+            # between the two renames leaves this run's JSON alone, never
+            # beside text from another run
+            for partial, content in zip(staging, contents):
+                write_private(partial, content)
+            for partial, path in zip(staging, paths):
+                os.replace(partial, path)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        # a manifest shape the ledger cannot read, or a full disk: the run
+        # goes on. Only names and types can reach the message.
+        discard()
+        reason = "{0}: {1}".format(type(exc).__name__, exc)
+        log("adaptation ledger not written: " + reason)
+        note("not written: " + reason)
+        return None
+    if crowded is not None:
+        # nothing of this run's was written, and discard() has removed an
+        # earlier run's pair: no ledger stands in the workspace
+        log("adaptation ledger not written: " + crowded)
+        note("not written: " + crowded)
+        return None
+    if not note(block):
+        # the files just published are the likeliest thing to have filled
+        # the workspace, and P2 still has its content check and its state
+        # to write: they give the space back, as an unwritten ledger would
+        discard()
+        log("adaptation ledger not kept: its files are removed to leave "
+            "the workspace's space to the rest of P2")
+        return None
+    log("{0} (details: {1})".format(o19ledger.summary(ledger), details))
+    if diagnostics is not None and diagnostics.verbose:
+        diagnostics.record("adaptation_planned", phase="P2", operation="write the adaptation ledger",
+                           **o19ledger.trace_fields(ledger))
+    return ledger
+
+
 def run_p2(ctx) -> Dict:
     """P2 preflight -- assess the staged dump and record the verdict.
 
@@ -1826,6 +2085,7 @@ def run_p2(ctx) -> Dict:
     since, so re-assessing could only refuse a target that is mid-import
     by design."""
     query = ctx["query"]
+    ctx.pop("verified_width_sql", None)
     prior = ctx["state"].get("phases", {}).get("preflight", {})
     if ctx.get("resume") and prior.get("status") == "done" \
             and etl_started(ctx["state_dir"]):
@@ -1868,7 +2128,6 @@ def run_p2(ctx) -> Dict:
     staged_names = {}
     for name in sorted(staged_tables, key=lambda value: (value != value.lower(), value)):
         staged_names.setdefault(name.lower(), name)
-    from . import o19billing
     billing_problems = o19billing.manifest_problems(
         o19map_schema.TABLES,
         [name for name in o19billing.TABLES
@@ -1877,29 +2136,20 @@ def run_p2(ctx) -> Dict:
         report["findings"].append(o19_preflight.finding(
             "billing-package-contract", o19_preflight.BLOCKER,
             "the installed application manifest lacks the audited billing filename rule", problem))
-    if billing_problems:
-        verdict, code, acknowledged, outstanding = o19_preflight.preflight_verdict(
-            report["findings"], ctx["accepted"])
-        report.update(verdict=verdict, exit_code=code,
-                      acknowledged=acknowledged,
-                      required_accepts=sorted({f["accept"] for f in outstanding}))
     active_billing = [name for name in o19billing.TABLES
                       if name.lower() in {item.lower() for item in staged_tables}
                       and o19billing.mapped(name, o19map_schema.TABLES.get(name, {}))]
-    if active_billing and not billing_problems:
+    if ctx.get("documents"):
+        report["findings"].extend(o19docs.source_document_findings(ctx, STAGING_SCHEMA, staged_names))
+    if (active_billing and not billing_problems
+            and (not ctx.get("documents") or "document_archive" in ctx)):
         target_columns = o19etl.introspect_columns(query, ctx["target_db"])
         billing_sources = {name: staged_names[name.lower()] for name in active_billing}
-        for table in active_billing:
-            column = o19billing.TABLES[table][0]
-            count = o19billing.collision_count(query, table, STAGING_SCHEMA,
-                                               target_columns[table][column], staged_names[table.lower()],
-                                               billing_sources)
-            if count:
-                report["findings"].append(o19_preflight.finding(
-                    "historical-billing-filenames", o19_preflight.ADVISORY,
-                    "{0}: {1} historical filename row(s) need disambiguation".format(table, count),
-                    "Every member of a colliding group receives a unique name. Original values and files "
-                    "are preserved; shared files require reconciliation before downloading/regenerating."))
+        plan = o19billing.plan_generations(ctx, STAGING_SCHEMA, billing_sources, target_columns)
+        for line in o19billing.report_generations(ctx, plan):
+            report["findings"].append(o19_preflight.finding(
+                "historical-billing-filenames", o19_preflight.ADVISORY, line,
+                "See billing-files-details.txt for the source files and generation IDs."))
     has_consent = any(name.lower() == o19etl.CONSENT_TABLE.lower()
                       for name in staged_tables)
     if (has_consent and (not consent or consent.get("class") != "copy"
@@ -1909,11 +2159,24 @@ def run_p2(ctx) -> Dict:
             "the installed application manifest lacks the Consent import rule",
             "Install the compatible fixed carlos-emr/carlos-ctl pair. "
             "Unmodified older package files can carry this incompatible mapping."))
-        verdict, code, acknowledged, outstanding = o19_preflight.preflight_verdict(
-            report["findings"], ctx["accepted"])
-        report.update(verdict=verdict, exit_code=code,
-                      acknowledged=acknowledged,
-                      required_accepts=sorted({f["accept"] for f in outstanding}))
+    verified = None if ctx.get("dry_run") else set()
+    overflows = []
+    try:
+        widths = preflight_width_problems(ctx, staged_names, report["findings"], verified, overflows)
+    except (RuntimeError, ValueError) as exc:
+        widths = [*overflows, "Could not read column metadata: " + o19etl._query_reason(exc)]
+    if widths:
+        title = ("staged values exceed target column capacity" if overflows
+                 else "target column capacity could not be verified")
+        report["findings"].append(o19_preflight.finding(
+            "target-column-width", o19_preflight.BLOCKER,
+            title, "\n".join(widths)))
+    elif verified:
+        ctx["verified_width_sql"] = verified
+    verdict, code, acknowledged, outstanding = o19_preflight.preflight_verdict(
+        report["findings"], ctx["accepted"])
+    report.update(verdict=verdict, exit_code=code, acknowledged=acknowledged,
+                  required_accepts=sorted({f["accept"] for f in outstanding}))
     # 0600 like every other artifact naming the clinic's own objects:
     # these two carry the unknown-table inventory, the identifier-class
     # names, the credential tables found and the per-table counts. The
@@ -1924,10 +2187,21 @@ def run_p2(ctx) -> Dict:
                   json.dumps(report, indent=1, sort_keys=True))
     write_private(os.path.join(ctx["state_dir"], "preflight.txt"), text)
     sys.stdout.write(text)
+    # the verdict is what P2 must record; the ledger after it is optional
+    # output (write_adaptation_ledger), which a full workspace may refuse
     report_append(ctx["state_dir"], "P2 preflight",
                   "verdict: {0}; acknowledged: {1}".format(
                       report["verdict"],
                       ", ".join(report["acknowledged"]) or "none"))
+    # before the verdict can end the run: a no-go is exactly when the
+    # operator needs the table-by-table account of what differs
+    write_adaptation_ledger(ctx, report)
+    if overflows:
+        # Also reach operators who redirect stdout or only see the last
+        # message. These lines contain counts and lengths, never row values.
+        warn("Import blocked by target column capacity:\n  " + "\n  ".join(widths) +
+             "\nUse a CARLOS package with sufficient target capacity, then rerun preflight "
+             "with the original export. See " + os.path.join(ctx["state_dir"], "preflight.txt"))
     if ctx.get("dry_run"):
         # a dry run IS the assessment: report the verdict, never error out,
         # and do not mark the phase done — a real run re-checks. The
@@ -2003,7 +2277,8 @@ def content_transfer_check(ctx) -> Dict:
 
     Returns `{"status": ..., "summary": str, ...}` where status is one of
     `absent` (no digest document was supplied), `unreadable` (one was, and
-    could not be used) or `compared`. Never raises: an operator who cannot
+    could not be used), `insufficient-float-precision` (the supplied source
+    evidence cannot distinguish stored FLOATs), or `compared`. Never raises: an operator who cannot
     run the check must be told exactly that, not handed a traceback in the
     middle of a phase that has staged a clinic's whole database.
     """
@@ -2014,6 +2289,8 @@ def content_transfer_check(ctx) -> Dict:
                 "could be checked by row count only"}
     try:
         document = o19digest.load_document(path)
+    except o19digest.InsufficientFloatPrecision as exc:
+        return {"status": "insufficient-float-precision", "summary": str(exc)}
     except ValueError as exc:
         return {"status": "unreadable", "summary": str(exc)}
 
@@ -2043,7 +2320,14 @@ def content_transfer_refusal(result: Dict, accepted) -> Optional[str]:
     accepts one has not accepted the other. Pure, so both are testable
     without a database."""
     accepted = set(accepted or ())
+    if result.get("status") == "insufficient-float-precision":
+        return result["summary"]
     if result.get("status") == "compared" and result.get("failed"):
+        medication_tables = {"drugs", "favorites", "drugdispensingmapping"}
+        if any(table.lower() in medication_tables for table, _ in result["failed"]):
+            return ("OSCAR19 medication source and staging values disagree. Re-export "
+                    "from the quiescent original with the medication FLOAT supplement "
+                    "and fresh source digests before importing.")
         if "content-transfer" not in accepted:
             worst = result["failed"][:5]
             return ("the restored staging schema does not match what the "
@@ -2180,17 +2464,24 @@ def make_etl_query(base_argv: List[str],
             argv.append(db)
         cp = run_sql_client(argv, sql)
         if cp.returncode != 0:
-            error = cp.stderr
-            if re.search(r"^ERROR\s+1062\b", error, re.MULTILINE):
-                # Duplicate-key diagnostics echo the conflicting value, which
-                # may identify a patient. Keep the error code for classification
-                # and the statement's table context without exposing that value.
-                error = "ERROR 1062: duplicate unique key during ETL copy"
+            server = o19debug.server_error(cp.stderr)
+            if server is None:
+                # The client's SQL echo and a quoted row value can both contain a line
+                # that looks like a diagnostic. Neither is safe to print or classify.
+                error = f"database client exited with status {cp.returncode} without an identifiable MariaDB diagnostic"
+                raise o19etl.QueryError("ETL statement failed: " + error, error, client_exit_status=cp.returncode)
+            if server[1] == "1062":
+                # Both the submitted statement and the duplicate-key message can contain
+                # the conflicting value. Preserve only the verified database codes here.
+                state = f" ({server[2]})" if server[2] else ""
+                error = f"ERROR 1062{state}: duplicate unique key during ETL copy"
+                raise o19etl.QueryError("ETL statement failed: " + error, error, client_exit_status=cp.returncode)
+            error = server.string[server.start():]
             raise o19etl.QueryError(
                 "ETL statement failed ({0} ...): {1}".format(
                     redact_statement(sql, 120),
                     CREDENTIAL_SQL_RE.sub(r"\1'<redacted>'",
-                                          error.strip())), error)
+                                          error.strip())), error, client_exit_status=cp.returncode)
         warning_codes = sql_warning_codes(cp.stdout)
         if warning_codes:
             codes = sorted(warning_codes)
@@ -2204,7 +2495,7 @@ def make_etl_query(base_argv: List[str],
     return query
 
 
-def _row_parity(ctx):
+def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
     """Parity with the exact break-glass delta (the admin identity the ETL
     recorded in its ledger); merge tables are checked in reverse (every
     staging row has a target twin), which needs the target's columns.
@@ -2216,31 +2507,46 @@ def _row_parity(ctx):
     concatenated, so one mismatch anywhere fails the phase."""
     archive = ctx.get("archive_schema", ARCHIVE_SCHEMA)
     progress = o19etl.load_progress(ctx["state_dir"])
+    generations = o19billing.generation_tables(progress)
+    # what the phone conversion step did, which only P7 is told: at P4 the
+    # step has not run, and without a done `phones` phase nothing changes
+    phone, phone_bad = _phone_verification(ctx, phase)
+    appended = progress.get("roles", {}).get("appended")
+    appended_where = None
+    if phone:
+        appended = dict(appended or {})
+        for table, n in phone["appended"].items():
+            appended[table] = int(appended.get(table, 0)) + n
+        appended_where = phone["appended_where"]
     ok, bad = o19etl.row_parity(
         ctx["query"], STAGING_SCHEMA, ctx["target_db"],
         admin_user=(progress.get("admin_user") or ctx.get("admin_user")),
         admin_provider_no=progress.get("admin_provider_no"),
-        appended=progress.get("roles", {}).get("appended"),
+        appended=appended,
         dst_info=o19etl.introspect_columns(ctx["query"], ctx["target_db"]),
         archive_schema=archive,
         pruned_property_prefixes=o19_preflight.DROPPED_PROP_PREFIXES,
-        pruned_property_keys=o19_preflight.DROPPED_PROP_KEYS)
+        pruned_property_keys=o19_preflight.DROPPED_PROP_KEYS,
+        billing_generations=generations, appended_where=appended_where)
+    # structural, like the mapping checks below: an archive that does not
+    # hold what OSCAR 19 held is never a content difference to sign off
+    bad.extend(phone_bad)
     kept_ok, kept_bad = o19etl.preserved_parity(
-        ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive)
+        ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive, archived_copy_tables=generations)
     # the same tables again, by VALUE this time: the three parity checks
     # above all COUNT, and a copy that moved the right number of rows
     # with the wrong values passes every one of them
     content_ok, content_bad = o19etl.preserved_content_parity(
-        ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive)
+        ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive, archived_copy_tables=generations)
     # and the copy class, where a declared transform sits between the two
     # sides: rebuilt from the copy's OWN expressions, so the check cannot
     # model the copy differently from the copy
     src_info = o19etl.introspect_columns(ctx["query"], STAGING_SCHEMA)
     dst_info = o19etl.introspect_columns(ctx["query"], ctx["target_db"])
-    from . import o19billing
     billing_ok, billing_bad = o19billing.verify(
         ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive,
-        src_info, dst_info, o19map_schema.TABLES)
+        src_info, dst_info, o19map_schema.TABLES, generation_tables=generations,
+        plan=o19billing.recorded_plan(ctx, progress, dst_info))
     # Mapping/audit failures are structural failures, never waivable as
     # accepted content differences: cleanup would otherwise lose originals.
     ok.extend(billing_ok)
@@ -2259,11 +2565,42 @@ def _row_parity(ctx):
             "digest, which yields no per-row key — re-run the digest "
             "against o19_archive.<table> to narrow it".format(
                 len(content_bad)))
+    # a Disease Registry entry whose code has no row in its code table is
+    # silently left out of the chart: a structural failure, resolved by
+    # adding the code row, never by a content sign-off
+    # (carlos issue #6479 C)
+    dx_ok, dx_bad = o19etl.dx_code_parity(
+        ctx["query"], STAGING_SCHEMA, ctx["target_db"], dst_info,
+        src_tables=set(src_info), details=details)
+    ok.extend(dx_ok)
+    bad.extend(dx_bad)
+    mapping_ok, mapping_bad = o19etl.measurement_mapping_parity(
+        ctx["query"], ctx["target_db"], archive, src_info, dst_info, details)
+    ok.extend(mapping_ok)
+    bad.extend(mapping_bad)
+    post_copy = {}
+    if document_placeholders:
+        post_copy["document"] = (o19docs.placeholder_predicate(document_placeholders, "s"),
+                                 o19docs.placeholder_values("s"))
+    protect_residuals = progress.get(o19etl.PROTECT_CHARSET_RESIDUALS, False)
+    merge_post_copy = None
+    if phone:
+        phone_ok, phone_value_bad = _phone_value_checks(
+            ctx, phone, post_copy, src_info, dst_info, progress.get("repairs"),
+            protect_residuals)
+        ok.extend(phone_ok)
+        bad.extend(phone_value_bad)
+        phone_bad = phone_bad + phone_value_bad
+        merge_post_copy = post_copy
+    copy_read_errors = []
     copy_ok, copy_bad = o19etl.copy_content_parity(
-        ctx["query"], STAGING_SCHEMA, ctx["target_db"],
+        ctx.get("query_etl", ctx["query"]), STAGING_SCHEMA, ctx["target_db"],
         src_info, dst_info,
         repairs=progress.get("repairs"), archive_schema=archive,
-        details=details)
+        details=details, post_copy=post_copy,
+        protect_charset_residuals=protect_residuals, read_errors=copy_read_errors,
+        diagnostics=ctx.get("diagnostics"), phase=phase)
+    bad.extend(copy_read_errors)
     # and the merge class, whose live rows come from two places: the
     # pre-merge snapshot is what lets the check say which is which, so
     # "the seed won" and "the clinic's row arrived" become separate
@@ -2273,7 +2610,8 @@ def _row_parity(ctx):
         src_info, dst_info, repairs=progress.get("repairs"),
         details=details,
         pruned_property_prefixes=o19_preflight.DROPPED_PROP_PREFIXES,
-        pruned_property_keys=o19_preflight.DROPPED_PROP_KEYS)
+        pruned_property_keys=o19_preflight.DROPPED_PROP_KEYS,
+        protect_charset_residuals=protect_residuals, post_copy=merge_post_copy)
     preserved_bad = content_bad
     content_ok = content_ok + copy_ok + merge_ok
     content_bad = content_bad + copy_bad + merge_bad
@@ -2285,10 +2623,10 @@ def _row_parity(ctx):
     # stale. verify-details.txt and documents-details.txt are truncated
     # per pass for the same reason.
     if details:
-        body = ("rows whose values disagree, by primary key (at most "
-                "{0} per check)\n".format(o19etl.DETAIL_ROWS)
+        body = ("content verification findings (at most {0} entries per check)\n"
+                .format(o19etl.DETAIL_ROWS)
                 + "\n".join(details) + "\n")
-    elif content_bad:
+    elif content_bad or copy_read_errors or dx_bad or mapping_bad or phone_bad:
         # a check can FAIL without naming rows: the count query itself
         # errored, or the check is a whole-table digest with no keys to
         # give. Writing "clean" beside a FAILED verification would say
@@ -2307,7 +2645,7 @@ def _row_parity(ctx):
     # to say carries no pointer: "clean" is nothing to send a reviewer to
     # open, but a failure with no keys still needs explaining.
     ctx.pop("content_details", None)
-    if details or content_bad:
+    if details or content_bad or copy_read_errors or dx_bad or mapping_bad or phone_bad:
         ctx["content_details"] = path
     if content_bad and "content-migration" in (ctx.get("accepted") or ()):
         # a recorded sign-off: the operator was shown the mismatches and
@@ -2333,9 +2671,70 @@ def _row_parity(ctx):
         ctx["query"], STAGING_SCHEMA, ctx["target_db"],
         pruned_property_prefixes=o19_preflight.DROPPED_PROP_PREFIXES,
         pruned_property_keys=o19_preflight.DROPPED_PROP_KEYS,
-        archive_schema=ctx["archive_schema"])
+        archive_schema=archive, billing_generations=generations)
     return (ok + kept_ok + col_ok + content_ok,
             bad + kept_bad + col_bad + content_bad)
+
+
+def _phone_verification(ctx, phase: str) -> Tuple[Optional[Dict], List[str]]:
+    """(what the phone step did, problems) for `_row_parity`.
+
+    None unless this is P7 and the ledger holds a done `phones` phase: an
+    import without the marker, or whose step has not run, verifies exactly
+    as it did before the step existed. A done step whose marker is gone (or
+    whose ledger is unreadable) is a problem, never a quiet return to the
+    old checks: those would report every converted value as a mismatch with
+    no word of why."""
+    if phase != "P7":
+        return None, []
+    ledger = ((ctx.get("state") or {}).get("phases") or {}).get("phones") or {}
+    if ledger.get("status") != "done":
+        return None, []
+    section = phones.feature()
+    if section is None:
+        return None, ["phone conversion: the import converted phone numbers, but "
+                      "the installed CARLOS no longer has the phone conversion "
+                      "marker, so the conversion cannot be verified"]
+    try:
+        run_id = int(ledger["run_id"])
+        appended = {str(t): int(n) for t, n in (ledger.get("appended") or {}).items()}
+        appended_where = phones.added_row_predicates(section)
+    except (KeyError, TypeError, ValueError) as exc:
+        return None, ["phone conversion: its record in the import state cannot be "
+                      "used to verify it ({0})".format(
+                          exc if isinstance(exc, ValueError) else "malformed ledger")]
+    return {"section": section, "run_id": run_id, "appended": appended,
+            "appended_where": appended_where}, []
+
+
+def _phone_value_checks(ctx, phone: Dict, post_copy: Dict, src_info, dst_info,
+                        repairs, protect_residuals) -> Tuple[List[str], List[str]]:
+    """Add the phone step's expectations to `post_copy` (in place) and run
+    the two checks of its own: archived originals and added notes rows."""
+    section, run_id = phone["section"], phone["run_id"]
+    target = ctx["target_db"]
+    archive_table = section.get("archive_table") or "phone_number_original"
+    try:
+        expected = phones.post_copy(
+            section, run_id, archive_table, dst_schema=target,
+            dst_keys=o19etl.primary_key_columns(ctx["query"], target),
+            dst_info=dst_info)
+    except ValueError as exc:
+        return [], ["phone conversion: {0}".format(exc)]
+    clash = sorted(set(expected) & set(post_copy))
+    if clash:
+        return [], ["phone conversion: {0} already has a documented post-copy "
+                    "change, so the conversion's cannot be added".format(
+                        ", ".join(clash))]
+    post_copy.update(expected)
+    query = ctx.get("query_etl", ctx["query"])
+    ok, bad = phones.archived_original_parity(
+        query, section, run_id, STAGING_SCHEMA, target,
+        ctx.get("archive_schema", ARCHIVE_SCHEMA), src_info, dst_info,
+        repairs=repairs, protect_charset_residuals=protect_residuals)
+    notes_ok, notes_bad = phones.added_note_parity(
+        query, section, run_id, STAGING_SCHEMA, target, dst_info)
+    return ok + notes_ok, bad + notes_bad
 
 
 def run_p4(ctx) -> None:
@@ -2347,8 +2746,9 @@ def run_p4(ctx) -> None:
     if phase_done(ctx["state"], "etl"):
         log("etl: already complete — skipping")
         return
-    ctx["query_etl"] = make_etl_query(ctx["query"].base_argv,
-                                      ctx.get("statement_timeout", 0))
+    if "query_etl" not in ctx:
+        ctx["query_etl"] = make_etl_query(ctx["query"].base_argv,
+                                          ctx.get("statement_timeout", 0))
     ctx["src_schema"] = STAGING_SCHEMA
     ctx["archive_schema"] = ARCHIVE_SCHEMA
     ctx["dump_sha256"] = ctx["state"].get("phases", {}).get(
@@ -2369,18 +2769,13 @@ def run_p4(ctx) -> None:
                       len(ok), len(bad))
                   + ("MISMATCHES:\n  " + "\n  ".join(bad) if bad else ""))
     if bad:
-        # the copy is COMPLETE at this point: run_etl returned, so the
-        # target holds the clinic's data and every table is marked done
-        # in the ledger. A --resume re-enters, skips all of them, and
-        # re-computes the identical mismatch — saying "until this is
-        # explained" without saying that sent operators into a loop.
-        die("row parity failed for {0} table(s) — see {1}/report.txt for "
-            "the per-table mismatch. The copy is COMPLETE and the target "
-            "holds clinic data; a --resume will only re-check and "
-            "re-fail, and no flag overrides parity. {2}, and send "
-            "report.txt with the mismatch list.".format(
+        die("post-copy verification failed for {0} check(s). See {1}/report.txt. "
+            "The copy is complete. If a check could not read the data, resolve "
+            "the database error and re-run with --resume to verify it. "
+            "For a confirmed row mismatch, {2} and include report.txt when "
+            "reporting the discrepancy.".format(
                 len(bad), ctx["state_dir"],
-                rollback_hint(ctx["state"]).capitalize()))
+                rollback_hint(ctx["state"])))
     from . import o19signatures
     try:
         frozen, unresolved = o19signatures.install_owners(
@@ -2424,6 +2819,89 @@ def run_p6(ctx) -> None:
         return
     from . import o19props
     o19props.run_props(ctx)
+
+
+def _phone_inputs(ctx):
+    """The area code and the bundle's phoneprefix for the conversion."""
+    props = {}
+    if ctx.get("properties"):
+        try:
+            props = o19_preflight.parse_properties(ctx["properties"])
+        except (ValueError, OSError) as exc:
+            die("cannot parse {0} as a java.util.Properties file ({1})"
+                .format(ctx["properties"], exc))
+    return ctx.get("local_area_code"), phones.bundle_prefix(props)
+
+
+def run_phones(ctx) -> None:
+    """Convert the copied phone and fax numbers to E.164 (between props and
+    verify). Silent when the installed CARLOS has no phone conversion.
+
+    The conversion runs inside the deployed CARLOS against its own database,
+    so a --dev-target import (another database) is never converted and says
+    so. The run id is the FIRST import run: every launch writes a run row,
+    and a repeat after a crash adds an empty one. The ledger records the run id and the rows the step added as read
+    back from the database, never from the report, so a resumed import finds
+    them again; a repeated launch changes nothing (contract, route
+    `import`), which is what makes re-running an unfinished step safe."""
+    section = phones.feature()
+    if section is None:
+        return
+    if phase_done(ctx["state"], "phones"):
+        log("phones: already converted — skipping")
+        return
+    if ctx["dev_target"]:
+        message = ("phone numbers NOT converted: --dev-target imports into a "
+                   "database the deployed CARLOS does not use, so its phone "
+                   "numbers stay in their legacy form. No carlos-ctl command "
+                   "converts a development target.")
+        warn(message)
+        report_append(ctx["state_dir"], "Phone numbers", message)
+        return
+    area_code, prefix = _phone_inputs(ctx)
+    stale = phones.stale_tables(section, o19map_schema.TABLES)
+    report = HOST.phone_conversion(
+        "convert", "import", area_code=area_code,
+        stale_tables=stale)
+    query, target = ctx["query"], ctx["target_db"]
+    archive = section.get("archive_table") or "phone_number_original"
+    rows = query("SELECT MIN(id) FROM `{0}`.`{1}` WHERE kind='run' "
+                 "AND route='import'".format(target, archive))
+    run_id = rows[0][0] if rows and rows[0] else None
+    if not (isinstance(run_id, str) and run_id.isdigit()):
+        die("the phone number conversion left no run on record in {0}; "
+            "re-run with --resume".format(archive))
+    appended = {}
+    for table in sorted(section.get("added_row_keys") or {}):
+        # the same count P7's row parity makes (o19etl.APPENDED_ROW_KEYS):
+        # one definition of "a row this step added"
+        sql = o19etl.appended_row_count_sql(table, STAGING_SCHEMA, target)
+        if sql is None:
+            die("no natural key is declared to count the rows the phone "
+                "conversion added to {0}".format(table))
+        appended[table] = int(query(sql)[0][0])
+    report_append(ctx["state_dir"], "Phone numbers",
+                  "\n".join(phones.summary_lines(report, False, prefix)))
+    phones.print_summary(report, False, prefix)
+    mark_done(ctx["state_dir"], ctx["state"], "phones",
+              run_id=int(run_id), appended=appended, report=report)
+
+
+def run_phones_dry_run(ctx) -> None:
+    """The dry run's phone count over the staged dump: counts only."""
+    if phones.feature() is None:
+        return
+    title = "Phone numbers (dry run)"
+    if ctx["dev_target"]:
+        report_append(ctx["state_dir"], title,
+                      "not run: --dev-target has no deployed CARLOS to count with")
+        return
+    area_code, prefix = _phone_inputs(ctx)
+    report = HOST.phone_conversion(
+        "dry-run", "import", schema=STAGING_SCHEMA,
+        area_code=area_code)
+    report_append(ctx["state_dir"], title,
+                  "\n".join(phones.summary_lines(report, True, prefix)))
 
 
 def write_private(path: str, text: str) -> None:
@@ -2524,6 +3002,14 @@ def phase_report_rows(state: Dict, content: Optional[Dict]
         unchecked.append(
             "documents (P5): SKIPPED ({0} acknowledged) — document rows "
             "reference files that are not there".format(docs["skipped"]))
+    elif docs.get("status") == "done" and docs.get("placeholders"):
+        arrived.append("documents (P5): tree restored from tar {0}".format(docs["tar_sha256"][:12]))
+        findings.append(o19report.finding(
+            "advisory", "{0} chart attachment(s) absent from the OSCAR 19 backup".format(
+                docs["placeholders"]),
+            ["Source-unavailable PDF notices were attached under --accept {0}. "
+             "See documents-details.txt for the affected chart documents."
+             .format(o19docs.MISSING_DOCUMENTS_ACCEPT)]))
     elif docs.get("status") == "done":
         arrived.append(
             "documents (P5): tree restored from tar {0} and reconciled "
@@ -2570,22 +3056,10 @@ def split_parity_lines(parity_ok: Sequence[str]
     return passed, unchecked, acknowledged
 
 
-def package_version() -> str:
-    """The carlos-emr package version executing this run, for the report
-    header.
-
-    Provenance the manifest cannot give. `o19report.HEADER_ORDER`
-    reserved the row from the start but nothing ever filled it, so two
-    package builds shipping the SAME manifest produced reports a
-    reviewer could not tell apart -- and diffing two imports is the
-    stated purpose of the JSON twin. Read the way config.py reads it for
-    the build stamp; "unknown" rather than None on an unpackaged
-    development host, so the row prints the gap instead of silently
-    vanishing (an absent header row reads as a report format without the
-    field, not as a version nobody recorded)."""
+def package_version(package="carlos-emr") -> str:
+    """Installed Debian package version, or 'unknown' on an unpackaged host."""
     from .util import out
-    return out(["dpkg-query", "-f", "${Version}", "-W",
-                "carlos-emr"]) or "unknown"
+    return out(["dpkg-query", "-f", "${Version}", "-W", package]) or "unknown"
 
 
 def truncated_problems_note(total: int, path: Optional[str]) -> str:
@@ -2676,6 +3150,12 @@ def import_report(ctx, progress: Dict, parity_ok: Sequence[str],
         findings.append(o19report.finding(
             "advisory", "content mismatch(es) accepted with --accept "
                         "content-migration", body))
+    retained_text = progress.get("unrepairable_text") or {}
+    if retained_text:
+        findings.append(o19report.finding(
+            "advisory", "source text kept under --accept " + o19_preflight.KEEP_UNREPAIRABLE_TEXT,
+            ["{0}: {1} value(s) copied as stored in OSCAR 19".format(column, count)
+             for column, count in sorted(retained_text.items())]))
     for title, key in (("surrogate ids reassigned on merge", "idmap"),
                        ("historical billing filenames and file reconciliation", "billing"),
                        ("dangling foreign keys in the source", "fk"),
@@ -2705,6 +3185,11 @@ def import_report(ctx, progress: Dict, parity_ok: Sequence[str],
                    .format(len(acknowledged)))
     else:
         verdict = "PASSED"
+    if not problems and phases.get("documents", {}).get("placeholders"):
+        verdict += " — {0} SOURCE-DOCUMENT PLACEHOLDER(S)".format(phases["documents"]["placeholders"])
+    if not problems and retained_text:
+        verdict += " — {0} TEXT VALUE(S) KEPT WITH SOURCE ENCODING ISSUES".format(
+            sum(retained_text.values()))
     return o19report.build(
         header,
         verdict,
@@ -2779,6 +3264,7 @@ def run_p7(ctx) -> None:
     src, dst = STAGING_SCHEMA, ctx["target_db"]
     problems: List[str] = []
     lines: List[str] = []
+    placeholders: Dict[int, str] = {}
     if ctx.get("schema_contract"):
         actual = schema_contract.capture(query, dst)
         drift = schema_contract.differences(ctx["schema_contract"]["schema"], actual)
@@ -2885,22 +3371,30 @@ def run_p7(ctx) -> None:
                 tar_path = ctx.get("documents")
                 if not tar_path:
                     raise ValueError("no source documents tar is recorded")
-                entries = o19bundle.read_tar_entries(
-                    tar_path, tar_path.endswith(".gz"))
-                typed = [(kind, name) for kind, name, _ in entries]
-                o19bundle.validate_tar_members(typed, allow_dirs=True)
-                source_ctx = o19docs.detect_context_dir(typed)
+                entries, source_ctx = o19docs.read_documents_archive(tar_path)
+                if docs_phase.get("placeholders"):
+                    if o19docs.MISSING_DOCUMENTS_ACCEPT not in ctx["accepted"]:
+                        raise ValueError("document placeholders have no recorded sign-off")
+                    if sha256_file(tar_path) != docs_phase.get("tar_sha256"):
+                        raise ValueError("the source documents archive differs from the P5 checkpoint")
+                    planned, source_problems = o19docs.document_source_gaps(
+                        query, src, "document", o19docs.source_document_entries(entries, source_ctx))
+                    if (source_problems or len(planned) != docs_phase["placeholders"]
+                            or o19docs.placeholders_digest(planned) != docs_phase.get("placeholders_sha256")):
+                        raise ValueError("source document placeholders differ from the P5 checkpoint")
+                    placeholders = planned
                 doc_problems, doc_lines, doc_private = o19docs.reconcile(
                     query, dst, ctx_root,
                     o19docs.source_document_names(entries, source_ctx),
                     o19docs.source_eform_asset_names(entries, source_ctx),
                     o19docs.packaged_eform_asset_names()
-                    if not ctx.get("dev_target") else set())
+                    if not ctx.get("dev_target") else set(), placeholders=placeholders)
+                doc_problems.extend(o19billing.generation_file_problems(ctx, ctx_root))
                 write_private(os.path.join(ctx["state_dir"], "verify-documents-details.txt"),
                               "\n".join(doc_private + doc_problems) + "\n"
                               if doc_private or doc_problems else "clean\n")
                 if doc_problems:
-                    problems.append("{0} document or eForm asset problem(s) — see "
+                    problems.append("{0} document, billing file or eForm asset problem(s) — see "
                                     "verify-documents-details.txt".format(len(doc_problems)))
                 lines.extend(doc_lines)
                 if not ctx.get("dev_target"):
@@ -2931,7 +3425,7 @@ def run_p7(ctx) -> None:
                 problems.append("final document verification could not run — see "
                                 "verify-documents-details.txt")
 
-    ok, bad = _row_parity(ctx)
+    ok, bad = _row_parity(ctx, placeholders, phase="P7")
     # three counts, never one: NOT CHECKED lines and acknowledged
     # mismatches travel in `ok` so that the phase does not fail on
     # them, and `len(ok)` told the operator "345 check(s) pass" when 31
@@ -3205,16 +3699,17 @@ def _cleanup_home_parity(ctx) -> Tuple[List[str], List[str]]:
     writes, so they are re-counted -- and re-digested -- here, exactly,
     at the moment of the drop."""
     archive = ctx.get("archive_schema", ARCHIVE_SCHEMA)
+    progress = o19etl.load_progress(ctx["state_dir"])
+    generations = o19billing.generation_tables(progress)
     kept_ok, kept_bad = o19etl.preserved_parity(
-        ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive)
+        ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive, archived_copy_tables=generations)
     content_ok, content_bad = o19etl.preserved_content_parity(
-        ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive)
-    from . import o19billing
+        ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive, archived_copy_tables=generations)
     billing_ok, billing_bad = o19billing.verify(
         ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive,
         o19etl.introspect_columns(ctx["query"], STAGING_SCHEMA),
         o19etl.introspect_columns(ctx["query"], ctx["target_db"]),
-        o19map_schema.TABLES, live=False)
+        o19map_schema.TABLES, live=False, generation_tables=generations)
     return kept_ok + content_ok + billing_ok, kept_bad + content_bad + billing_bad
 
 
@@ -3364,13 +3859,19 @@ def archive_state(state_dir: str) -> Optional[str]:
     directory starts its own (the next roles step would otherwise append
     to the old lists and P7 would rewrite the wrong block)."""
     path = state_path(state_dir)
-    if not os.path.exists(path):
-        return None
+    has_state = os.path.exists(path)
+    # A verbose assessment can stop at P0, before the first staging ledger.
+    run_files = RUN_FILES if has_state else (o19debug.FILENAME,)
     suffix = ".completed-" + time.strftime("%Y%m%dT%H%M%S")
-    for name in RUN_FILES:
+    if os.path.exists(os.path.join(state_dir, o19debug.FILENAME) + suffix):
+        # A pre-staging assessment and the next cleanup can finish in the same second.
+        suffix += "-" + str(time.time_ns())
+    for name in run_files:
         run_file = os.path.join(state_dir, name)
         if os.path.exists(run_file):
             os.replace(run_file, run_file + suffix)
+    if not has_state:
+        return None
     target = path + suffix
     os.replace(path, target)
     return os.path.basename(target)
@@ -3436,11 +3937,14 @@ FAILED_NEXT_STEPS = (
 
 #: per-run outputs retired alongside state.json (admin-credentials.txt is
 #: deliberately not among them: the operator is told where it is)
-RUN_FILES = ("report.txt", "import-report.txt", "import-report.json",
+RUN_FILES = ("report.txt", "import-report.txt", "import-report.json", o19debug.FILENAME,
              "roles-details.txt", "privilege-diff.txt",
              "verify-details.txt", "verify-documents-details.txt", PRISTINE_DETAILS,
-             "documents-details.txt", "billing-files-details.txt",
+             "documents-details.txt", o19docs.DOCUMENT_PREFLIGHT_DETAILS, "billing-files-details.txt",
              CONTENT_DETAILS, VERIFY_PROBLEMS, "preflight.txt",
+             # the ledger, and what a P2 stopped while writing it leaves
+             *LEDGER_FILES, *LEDGER_STAGING,
+             o19etl.MERGE_DIFFERENCES_FILE, o19etl.CONSENT_REVIEW, o19etl.CONSENT_REVIEW + ".tmp",
              "preflight.json", "etl-progress.json",
              "content-transfer.json", "o19-digests.json",
              "source-set.json", "staging-diagnostics.txt",
@@ -3483,7 +3987,11 @@ def _parser(prog: str, import_mode: bool) -> argparse.ArgumentParser:
             "Writes nothing to the EMR schema and records neither a "
             "verdict nor a sign-off; the exit status is the verdict "
             "(0 go, 1 acknowledgements required, 2 no-go, 3 tool "
-            "failure)."))
+            "failure)."),
+        epilog=(
+            "Use --accept {0} to attach PDF notices for chart attachments "
+            "absent from the source backup.".format(o19docs.MISSING_DOCUMENTS_ACCEPT)
+            if import_mode else None))
     ap.add_argument("--bundle", metavar="FILE",
                     help="single handoff archive (.tar/.tar.gz/.tar.enc/"
                          ".tar.gz.enc) holding dump + documents tar + "
@@ -3521,15 +4029,15 @@ def _parser(prog: str, import_mode: bool) -> argparse.ArgumentParser:
                          "that differs from it is refused (default: the "
                          "host's own). It selects the manifest profile "
                          "this build carries for that province")
-    # the assessment evaluates only the preflight blockers, and opens
-    # bundles: the phase sign-offs (backup, documents, charset repair)
-    # belong to phases it never runs. choices stay the full set so a
-    # script may pass an import-side flag harmlessly.
+    # The host assessment can check attachments and billing files in the tar.
+    # Keep the other import-side choices valid for scripts sharing options.
     advertised = (ACCEPT_CLASSES if import_mode else
-                  tuple(o19_preflight.ACCEPT_IDS) + ("unverified-bundle",))
+                  tuple(o19_preflight.ACCEPT_IDS)
+                  + ("unverified-bundle", o19docs.MISSING_DOCUMENTS_ACCEPT,
+                     o19billing.LATEST_GENERATION_ACCEPT))
     ap.add_argument("--accept", action="append", default=[],
                     metavar="CLASS", choices=list(ACCEPT_CLASSES),
-                    help="acknowledge a blocker class (repeatable): "
+                    help="record a review decision (repeatable): "
                          + ", ".join(advertised)
                          + ("" if import_mode else
                             " (not recorded: this verb persists no "
@@ -3558,6 +4066,9 @@ def _parser(prog: str, import_mode: bool) -> argparse.ArgumentParser:
                          "default 'oscar'. Exists so two provinces can be "
                          "rehearsed on one development server without one "
                          "destroying the other's target")
+    ap.add_argument("--debug", action="store_true",
+                    help="trace database width, copy and value verification operations to the private "
+                         "import-debug.jsonl in the import workspace (failures are recorded by default)")
     if import_mode:
         ap.add_argument("--documents", metavar="FILE", action=_InputPart,
                         help="tar of the OscarDocument tree")
@@ -3588,11 +4099,16 @@ def _parser(prog: str, import_mode: bool) -> argparse.ArgumentParser:
                              "0 = no bound). A sparse or crafted dump "
                              "cannot then hold one statement forever")
         ap.add_argument("--dry-run", action="store_true",
-                        help="run P0-P2 plus the properties report; no "
+                        help="run P0-P2, including source documents and target column widths, plus the properties report; no "
                              "writes beyond the throwaway staging schema. "
                              "--accept flags are NOT recorded, and a "
                              "workspace whose import is in progress is "
                              "refused")
+        ap.add_argument("--local-area-code", metavar="NNN", default=None,
+                        help="the clinic's own area code: a seven-digit "
+                             "phone or fax number is completed with it when "
+                             "the stored phone numbers are converted to "
+                             "E.164 (needs a CARLOS with phone conversion)")
         ap.add_argument("--resume", action="store_true",
                         help="continue a previous run from its recorded "
                              "state (required whenever state exists)")
@@ -4055,9 +4571,13 @@ def merged_acknowledgements(cli_accept, state: Dict,
     consequential as `no-pre-backup` (which skips the rollback snapshot)
     or `charset-repair` (given for a different dump) apply to a run
     nobody acknowledged. Pure, for the state tests."""
-    if not resume:
-        return sorted(set(cli_accept or ()))
-    return sorted(set(cli_accept or ()) | set(state.get("accepted", [])))
+    accepted = set(cli_accept or ())
+    if resume:
+        accepted.update(state.get("accepted", []))
+    # Patient-level consent approval belongs to the exact review in the ETL
+    # ledger. Even a legacy run's general flag cannot attest to that file.
+    accepted.discard(o19etl.CONSENT_ACCEPT)
+    return sorted(accepted)
 
 
 def assessment_refusal(state: Dict, state_dir: str) -> Optional[str]:
@@ -4273,8 +4793,11 @@ def _make_ctx(args, import_mode: bool,
             die(refusal)
     elif state.get("cleanup") == "in-progress":
         die("a previous --cleanup was interrupted — run --cleanup again")
-    if real_run and etl_started(state_dir) and state.get("inputs", {}).get("etl_contract") != ETL_CONTRACT_VERSION:
-        die("this partial import was written by an older ETL contract. Finish it with the original carlos-ctl package or restore the pre-import snapshot; conversion and comparison rules cannot change mid-import")
+    if (real_run and (etl_started(state_dir) or phase_done(state, "etl"))
+            and state.get("inputs", {}).get("etl_contract") != ETL_CONTRACT_VERSION):
+        die("this partial import was written by a different ETL contract. Finish it with the original "
+            "carlos-ctl package or restore the pre-import snapshot. Consent approval, role-grant "
+            "and adaptive-column rules must be in effect before copying begins.")
 
     from . import o19roles
     try:
@@ -4303,7 +4826,7 @@ def _make_ctx(args, import_mode: bool,
             contract = HOST.schema_contract(province)
         except (ValueError, OSError) as exc:
             die("cannot load this application's physical schema contract ({0}); install matching carlos-emr and carlos-ctl packages".format(exc))
-    contract_sha = hashlib.sha256(json.dumps(contract, sort_keys=True).encode()).hexdigest() if contract else None
+    contract_sha = schema_contract.contract_sha256(contract) if contract else None
     previous_contract = state.get("inputs", {}).get("target_contract_sha256")
     contract_refresh = bool(previous_contract and previous_contract != contract_sha)
     if real_run and contract_refresh and (not getattr(args, "resume", False)
@@ -4397,11 +4920,13 @@ def _make_ctx(args, import_mode: bool,
         save_state(state_dir, state)
     retire_input_snapshots(inputs, state_dir, workdir_name)
 
-    return {
+    ctx = {
         "state_dir": state_dir,
         "state": state,
         "query": make_query(args.mariadb_arg,
                             getattr(args, "statement_timeout", 0)),
+        "query_etl": make_etl_query(HOST.client_base_argv(args.mariadb_arg),
+                                    getattr(args, "statement_timeout", 0)),
         # the unbuffered reader, for the one read whose size a CLINIC's
         # data decides: the archive CSV export (o19docs)
         "row_stream": make_row_stream(
@@ -4410,6 +4935,7 @@ def _make_ctx(args, import_mode: bool,
         "province": province,
         "tool_version": package_version(),
         "accepted": accepted,
+        "review_consent_now": o19etl.CONSENT_ACCEPT in (args.accept or ()),
         "dev_target": dev_target,
         "dump": inputs["dump"],
         "documents": inputs["documents"],
@@ -4434,7 +4960,15 @@ def _make_ctx(args, import_mode: bool,
         "admin_user": getattr(args, "admin_user", None),
         "role_templates": role_templates,
         "fixups_dir": getattr(args, "fixups_dir", None),
+        "local_area_code": getattr(args, "local_area_code", None),
     }
+    mode = "preflight" if not import_mode else "dry-run" if ctx["dry_run"] else "import"
+    ctx["diagnostics"] = o19debug.Diagnostics(
+        state_dir, append_private, verbose=getattr(args, "debug", False), mode=mode,
+        resume=ctx["resume"], version=package_version("carlos-ctl"), emr_version=ctx["tool_version"],
+        manifest=o19map_schema.SCHEMA_MAP_VERSION,
+        timeout=ctx["statement_timeout"])
+    return ctx
 
 
 def _nonnegative_seconds(text: str) -> int:
@@ -4694,6 +5228,19 @@ def _cmd_import_o19(argv) -> int:
             o19etl.validate_admin_user(args.admin_user)
         except ValueError as exc:
             die(str(exc))
+    if args.local_area_code is not None:
+        # before any phase: a bad value must never cost a half-run import
+        if args.dev_target or args.mariadb_arg:
+            die("--local-area-code cannot be used with --dev-target: the "
+                "phone conversion runs in the deployed CARLOS against its "
+                "own database, so a development target's phone numbers "
+                "cannot be converted by any carlos-ctl command")
+        if phones.feature() is None:
+            die("the installed CARLOS has no phone conversion, so "
+                "--local-area-code has nothing to do; upgrade CARLOS first")
+        if not phones.valid_area_code(args.local_area_code):
+            die("--local-area-code: not an area code (three digits, first "
+                "2-9, and not a service code such as 911)")
     state = load_state(HOST.state_dir)
     refusal = require_resume_for_existing_state(
         state, args.resume, args.dry_run)
@@ -4703,6 +5250,19 @@ def _cmd_import_o19(argv) -> int:
         state, args.resume, etl_started(HOST.state_dir))
     if refusal:
         die(refusal)
+    # the area code belongs to the run, not to the invocation: a --resume
+    # that omits it continues with the recorded one, and one that names a
+    # different one is refused rather than guessed at. State holding no
+    # phase is not a run (a dry run or a failed start), so nothing carries.
+    recorded_area = (state.get("phone_area_code")
+                     if set(state.get("phases", {})) - {"stage"} else None)
+    if (args.local_area_code and recorded_area
+            and args.local_area_code != recorded_area):
+        die("--local-area-code {0} differs from the {1} recorded when this "
+            "import started; resume with {1} (or without the option)"
+            .format(args.local_area_code, recorded_area))
+    if not args.local_area_code and recorded_area:
+        args.local_area_code = recorded_area
     if not args.dry_run:
         refusal = webapp_running_refusal()
         if refusal:
@@ -4720,6 +5280,14 @@ def _cmd_import_o19(argv) -> int:
     log("import-o19 (experimental) — manifest {0}, province {1}{2}".format(
         o19map_schema.SCHEMA_MAP_VERSION, ctx["province"],
         ", DEV TARGET" if ctx["dev_target"] else ""))
+    if (not args.dry_run and (args.local_area_code or state.get("phone_area_code"))
+            and ctx["state"].get("phone_area_code") != args.local_area_code):
+        # a three-digit area code is configuration, not PHI
+        if args.local_area_code:
+            ctx["state"]["phone_area_code"] = args.local_area_code
+        else:
+            ctx["state"].pop("phone_area_code", None)
+        save_state(ctx["state_dir"], ctx["state"])
 
     run_p0(ctx)
     if not args.dry_run:
@@ -4729,12 +5297,14 @@ def _cmd_import_o19(argv) -> int:
     if args.dry_run:
         from . import o19props
         o19props.run_props(ctx)  # report-only in dry-run (fragment flagged)
+        run_phones_dry_run(ctx)
         log("dry run complete — reports in {0}; nothing was written beyond "
             "the throwaway staging schema".format(ctx["state_dir"]))
         return int(report["exit_code"])
     run_p4(ctx)
     run_p5(ctx)
     run_p6(ctx)
+    run_phones(ctx)
     run_p7(ctx)
     log("import complete (experimental). Remaining operator steps:\n  "
         + "\n  ".join("{0}. {1}".format(i, step)

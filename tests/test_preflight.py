@@ -19,10 +19,12 @@ import shutil
 import tempfile
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from carlos_ctl import o19_preflight as pf
 from carlos_ctl import o19etl
 
+from . import MANIFEST_FIXTURES
 from .carlos_src import carlos_path, requires_carlos_src
 
 
@@ -38,12 +40,9 @@ class FakeDb(object):
         # was written to measure
         self.grants = ([["GRANT ALL PRIVILEGES ON *.* TO `root`@`localhost`"]]
                        if grants is None else grants)
-        # charset: {(table, column): {"n": .., "multi": .., "bad": ..}}
-        # The scan issues THREE different counts per column and the
-        # repairable predicate is a literal SUBSTRING of the other two,
-        # so fragment matching cannot tell them apart -- they are keyed
-        # by lane instead. regexp_hex=False is a Spencer-engine server,
-        # where the `bad` lane cannot be measured at all.
+        # charset: {(table, column): {"n": .., "multi": .., "partial": .., "bad": ..}}
+        # Several counts share the same round-trip predicate. Distinguish
+        # them by the whole query shape. Old regex engines skip markers.
         self.charset = dict(charset or {})
         self.regexp_hex = regexp_hex
         self.tables = dict(tables or {})
@@ -54,6 +53,9 @@ class FakeDb(object):
             self.where_counts[("Facility", "disabled = 0")] = \
                 self.tables["Facility"]
         self.columns = dict(columns or {})
+        for table, key in (("document", "document_no"), ("drugs", "drugid"), ("favorites", "id")):
+            if table in self.tables:
+                self.columns.setdefault(table, [key])
         self.rows = dict(rows or {})
         self.queries = []
 
@@ -70,12 +72,13 @@ class FakeDb(object):
             where = match.group(1)
             spec = self.charset.get(("drugs", "special"), {})
             if " OR NOT (BINARY candidate <=>" in where:
-                n = spec.get("n", 0) + spec.get("exact", 0)
+                n = max(0, spec.get("n", 0) + spec.get("exact", 0)
+                        - spec.get("rejected_candidates", spec.get("bad", 0) + spec.get("multi", 0)))
             elif where.startswith("candidate IS NOT NULL AND "):
                 n = spec.get("bad", 0) + spec.get("multi", 0)
-            elif where == pf.exact_charset_match("original", (pf.EXACT_CHARSET_RULES[0],)):
+            elif where.startswith(pf.exact_charset_match("original", (pf.EXACT_CHARSET_RULES[0],))):
                 n = spec.get("dash", 0)
-            elif where == pf.exact_charset_match("original", (pf.EXACT_CHARSET_RULES[1],)):
+            elif where.startswith(pf.exact_charset_match("original", (pf.EXACT_CHARSET_RULES[1],))):
                 n = spec.get("le", 0)
             else:
                 raise AssertionError("unexpected exact-scan predicate: " + where)
@@ -110,7 +113,9 @@ class FakeDb(object):
                 # the charset scan's "bad" lane is `col IS NOT NULL AND
                 # col REGEXP ...`; the login-name check's `NOT REGEXP`
                 # is an ordinary where_counts predicate
-                if " IS NOT NULL AND " in where and " REGEXP " in where:
+                if where.startswith("(") and " REGEXP " in where:
+                    lane = "partial"
+                elif " IS NOT NULL AND " in where and " REGEXP " in where:
                     lane = "bad"
                 elif ") AND (" in where:
                     lane = "multi"
@@ -319,8 +324,7 @@ class TestVerdicts(unittest.TestCase):
                                properties=clean_props())
         self.assertEqual(report["verdict"], "no-go")
         f = [x for x in report["findings"] if x["id"] == "query-errors"][0]
-        self.assertIn("information_schema.COLUMNS [identifier class]",
-                      f["data"])
+        self.assertIn("information_schema.COLUMNS", f["data"])
 
     def test_an_absent_column_is_reported_not_a_no_go(self):
         # the general policy: a lower patch level simply lacks columns
@@ -474,13 +478,24 @@ class TestVerdicts(unittest.TestCase):
         self.assertEqual(report["verdict"], "go")
 
     def test_dropped_column_usage_blocks(self):
-        db = FakeDb(base_tables(),
-                    where_counts={("drugs", "`dispensingUnits`"): 5})
+        db = FakeDb(base_tables(favorites=1),
+                    columns={"drugs": ["dispensingunits"], "document": ["fileSignature"],
+                             "favorites": ["DISPENSINGUNITS"]},
+                    where_counts={("drugs", "`dispensingUnits`"): 5,
+                                  ("document", "`fileSignature`"): 1,
+                                  ("favorites", "`dispensingUnits`"): 1})
         report = pf.run_checks(db, properties=clean_props())
         self.assertIn("dropped-columns", report["required_accepts"])
         f = [x for x in report["findings"]
              if x["id"] == "B3-dropped-columns"][0]
-        self.assertEqual(f["data"], {"drugs.dispensingUnits": 5})
+        self.assertEqual(f["data"], {
+            "drugs.dispensingUnits": 5, "document.fileSignature": 1, "favorites.dispensingUnits": 1})
+
+    def test_missing_optional_columns_are_never_queried(self):
+        db = FakeDb(base_tables(favorites=2))
+        report = pf.run_checks(db, properties=clean_props())
+        self.assertEqual(report["verdict"], "go")
+        self.assertFalse(any("fileSignature" in q or "dispensingUnits" in q for q in db.queries))
 
     def test_olis_preferences_block_with_olis_gone(self):
         db = FakeDb(base_tables(OLISSystemPreferences=1))
@@ -530,7 +545,9 @@ class TestVerdicts(unittest.TestCase):
         self.assertEqual(set(pf.ACCEPT_IDS),
                          {"archived-forms", "unknown-as-archive",
                           "olis-gone", "dropped-columns",
-                          "carry-credentials", "charset-repair"})
+                          "carry-credentials", "charset-repair",
+                          "keep-unrepairable-text",
+                          "appointment-status-codes"})
 
     def test_ambiguous_oauth_identifiers_are_not_clearable_by_credential_acceptance(self):
         report = pf.run_checks(FakeDb(base_tables(ServiceAccessToken=2),
@@ -751,6 +768,132 @@ class TestVerdicts(unittest.TestCase):
         self.assertEqual(pf.KNOWN_TABLES, before)
 
 
+STATUS_COLUMNS = ["status", "description", "color", "icon", "active",
+                  "short_letter_colour", "short_letters"]
+
+
+def status_db(rows, columns=None):
+    """A FakeDb whose appointment_status holds `rows`, each a list of
+    Python values in pf.APPOINTMENT_STATUS_RULES' column order, served
+    the way check_appointment_statuses reads them: strings as HEX of
+    their utf8mb4 bytes, numbers as text, NULL as '-'."""
+    columns = list(STATUS_COLUMNS if columns is None else columns)
+    order = pf.APPOINTMENT_STATUS_RULES["columns"]
+    served = []
+    for row in rows:
+        out = []
+        for col, value in zip(order, row):
+            if col not in columns:
+                continue
+            if value is None:
+                out.append("-")
+            elif isinstance(value, int):
+                out.append(str(value))
+            else:
+                out.append(value.encode("utf-8").hex().upper())
+        served.append(out)
+    return FakeDb(base_tables(appointment_status=len(rows)), rows={
+        "TABLE_NAME = 'appointment_status'": [[c] for c in columns],
+        "IFNULL(HEX(CONVERT(`status`": served})
+
+
+class TestAppointmentStatusCodes(unittest.TestCase):
+
+    """carlos issue #6479 A: a clinic's own status labels win over
+    CARLOS's, but a code CARLOS gives a meaning of its own (`f`, `h`) or
+    a code differing from a CARLOS code only by case is a decision."""
+
+    def setUp(self):
+        if not pf.APPOINTMENT_STATUS_RULES:
+            fixture = Path(MANIFEST_FIXTURES) / "o19_preflight.json"
+            rules = json.loads(fixture.read_text(encoding="utf-8"))["APPOINTMENT_STATUS_RULES"]
+            self.enterContext(patch.object(pf, "APPOINTMENT_STATUS_RULES", rules))
+
+    def stock(self, code):
+        return [list(r) for r in pf.APPOINTMENT_STATUS_RULES["stock"]
+                if r[0] == code][0]
+
+    def ids(self, report):
+        return {f["id"] for f in report["findings"]}
+
+    def test_the_rules_carry_carlos_codes_and_the_ones_it_adds(self):
+        rules = pf.APPOINTMENT_STATUS_RULES
+        self.assertEqual(rules["columns"][0], "status")
+        self.assertEqual(rules["carlos_added"], ["f", "h"])
+        self.assertIn("H", rules["carlos"])
+        self.assertIn("h", rules["carlos"])
+
+    def test_stock_and_renamed_statuses_need_no_decision(self):
+        renamed = self.stock("a")
+        renamed[1] = "Telephone visit"
+        report = pf.run_checks(status_db([self.stock("B"), renamed,
+                                          self.stock("f"), self.stock("T"),
+                                          self.stock("t")]),
+                               properties=clean_props())
+        self.assertNotIn("appointment-status-codes", self.ids(report))
+        self.assertEqual(report["verdict"], "go")
+
+    def test_a_clinic_h_blocks_until_accepted(self):
+        db = status_db([self.stock("H"),
+                        ["h", "Housecall", "#123456", "h.gif", 1, 0, "HC"]])
+        report = pf.run_checks(db, properties=clean_props())
+        self.assertEqual(report["verdict"], "go-with-acknowledgements")
+        self.assertIn("appointment-status-codes", report["required_accepts"])
+        f = [x for x in report["findings"]
+             if x["id"] == "appointment-status-codes"][0]
+        self.assertEqual(f["data"]["carlos_added"],
+                         [{"code": "h", "description": "Housecall"}])
+        self.assertIn("'h' (Housecall)", f["title"])
+        report = pf.run_checks(db, properties=clean_props(),
+                               accepted=["appointment-status-codes"])
+        self.assertEqual(report["verdict"], "go")
+
+    def test_a_relabelled_f_blocks(self):
+        own = self.stock("f")
+        own[1] = "Virtual"
+        report = pf.run_checks(status_db([own]), properties=clean_props())
+        self.assertIn("appointment-status-codes", self.ids(report))
+
+    def test_a_case_variant_of_a_carlos_code_blocks(self):
+        report = pf.run_checks(status_db([
+            ["A", "Arrived", "#00ff00", "1.gif", 1, 0, "ARR"]]),
+            properties=clean_props())
+        f = [x for x in report["findings"]
+             if x["id"] == "appointment-status-codes"][0]
+        self.assertEqual(f["data"]["case_variants"], [
+            {"code": "A", "description": "Arrived", "carlos_code": "a"}])
+
+    def test_a_code_carlos_does_not_know_at_all_is_not_a_decision(self):
+        report = pf.run_checks(status_db([
+            ["X", "Extra", "#00ff00", "x.gif", 1, 0, "EXT"]]),
+            properties=clean_props())
+        self.assertNotIn("appointment-status-codes", self.ids(report))
+
+    def test_a_column_the_patch_level_lacks_is_left_out(self):
+        # an older OSCAR 19 without the short-letter columns: its stock
+        # `f` row is still stock on the columns it has
+        cols = STATUS_COLUMNS[:5]
+        report = pf.run_checks(status_db([self.stock("f")], columns=cols),
+                               properties=clean_props())
+        self.assertNotIn("appointment-status-codes", self.ids(report))
+        own = ["h", "Here too", "#000000", "x.gif", 1, None, None]
+        report = pf.run_checks(status_db([own], columns=cols),
+                               properties=clean_props())
+        self.assertIn("appointment-status-codes", self.ids(report))
+
+    def test_an_unreadable_status_table_is_a_query_error(self):
+        db = status_db([])
+
+        def boom(sql, inner=db.__call__):
+            if "IFNULL(HEX(CONVERT(`status`" in sql:
+                raise RuntimeError("ERROR 1142: denied")
+            return inner(sql)
+        report = pf.run_checks(boom, properties=clean_props())
+        self.assertEqual(report["verdict"], "no-go")
+        self.assertIn("appointment_status [codes]",
+                      json.dumps(report["findings"]))
+
+
 class TestAdvisories(unittest.TestCase):
 
     """Findings that inform rather than block."""
@@ -840,7 +983,7 @@ class TestTheB8CharsetStop(unittest.TestCase):
     o19etl.detect_repairs over the same rows exited 1 with B8 both
     times."""
 
-    def test_thrice_encoded_text_is_a_hard_stop_not_a_repairable_one(self):
+    def test_thrice_encoded_text_requires_only_the_keep_text_signoff(self):
         # it SATISFIES the repairable predicate, so it used to be
         # reported as ordinary mojibake -- and the flag the report
         # offered could not clear the stop it was offered for
@@ -849,12 +992,15 @@ class TestTheB8CharsetStop(unittest.TestCase):
                              {"n": 1, "multi": 1}})
         report = pf.run_checks(db, properties=clean_props(),
                                accepted=["charset-repair"])
-        self.assertEqual(report["verdict"], "no-go")
+        self.assertEqual(report["verdict"], "go-with-acknowledgements")
+        self.assertEqual(report["required_accepts"], [pf.KEEP_UNREPAIRABLE_TEXT])
         f = [x for x in report["findings"]
              if x["id"] == "B8-charset-unrepairable"][0]
-        self.assertIsNone(f.get("accept"))
+        self.assertEqual(f.get("accept"), pf.KEEP_UNREPAIRABLE_TEXT)
         self.assertIn("encoded more than twice",
                       f["data"]["demographic.last_name"])
+        self.assertEqual(pf.run_checks(db, properties=clean_props(),
+                                      accepted=[pf.KEEP_UNREPAIRABLE_TEXT])["verdict"], "go")
 
     def test_mixed_encoding_text_blocks_although_it_never_round_trips(self):
         # counts 0 on the repairable predicate: the assessment used to
@@ -862,13 +1008,21 @@ class TestTheB8CharsetStop(unittest.TestCase):
         db = FakeDb(base_tables(),
                     charset={("casemgmt_note", "note"): {"bad": 2}})
         report = pf.run_checks(db, properties=clean_props())
-        self.assertEqual(report["verdict"], "no-go")
+        self.assertEqual(report["verdict"], "go-with-acknowledgements")
         f = [x for x in report["findings"]
              if x["id"] == "B8-charset-unrepairable"][0]
-        self.assertIsNone(f.get("accept"))
+        self.assertEqual(f.get("accept"), pf.KEEP_UNREPAIRABLE_TEXT)
         self.assertIn("do not round-trip", f["data"]["casemgmt_note.note"])
         self.assertEqual([x["id"] for x in report["findings"]
                           if x["id"] == "charset-mojibake"], [])
+
+    def test_a_partial_repair_requires_only_the_keep_text_signoff(self):
+        db = FakeDb(base_tables(),
+                    charset={("casemgmt_note", "note"): {"n": 1, "partial": 1}})
+        report = pf.run_checks(db, properties=clean_props())
+        self.assertEqual(report["required_accepts"], [pf.KEEP_UNREPAIRABLE_TEXT])
+        finding = next(f for f in report["findings"] if f["id"] == "B8-charset-unrepairable")
+        self.assertIn("retain mixed encoding", finding["data"]["casemgmt_note.note"])
 
     def test_a_spencer_engine_server_says_the_stop_was_not_measured(self):
         """The byte-signature half needs \\x{NN} escapes, which MySQL < 8
@@ -911,9 +1065,9 @@ class TestTheB8CharsetStop(unittest.TestCase):
         db = FakeDb(base_tables(), charset={
             ("drugs", "special"): {"exact": 1, "bad": 1, "dash": 1}})
         report = pf.run_checks(db, properties=clean_props(), accepted=["charset-repair"])
-        self.assertEqual(report["verdict"], "no-go")
+        self.assertEqual(report["required_accepts"], [pf.KEEP_UNREPAIRABLE_TEXT])
         f = next(x for x in report["findings"] if x["id"] == "B8-charset-unrepairable")
-        self.assertIsNone(f.get("accept"))
+        self.assertEqual(f.get("accept"), pf.KEEP_UNREPAIRABLE_TEXT)
 
     def test_an_invalid_derived_scan_is_not_a_clean_database(self):
         class BrokenExactDb(FakeDb):
@@ -1182,7 +1336,7 @@ class TestImportMode(unittest.TestCase):
         recipe = text.index("Next step on a 'go'")
         # the caveat must reach the operator BEFORE the recipe does
         self.assertLess(caveat, recipe)
-        self.assertIn("no --accept clears one", text)
+        self.assertIn("The target completes these checks before copying", text)
 
     def test_import_mode_makes_no_such_excuse(self):
         # carlos-ctl HAS the schema map and the target, so the caveat
@@ -1442,7 +1596,9 @@ class TestAViewStopsTheRestoreBeforeTheCutover(unittest.TestCase):
         self.assertTrue(line, text)
         self.assertIn("--ignore-table=<db>.v_a", line[0])
         self.assertIn("--ignore-table=<db>.v_b", line[0])
-        self.assertIn("<db> | gzip > o19.sql.gz", line[0])
+        self.assertTrue(line[0].endswith("<db> |"))
+        self.assertIn("export-medication-floats.py --complete-dump --db <db> | gzip > o19.sql.gz.tmp", text)
+        self.assertIn("mv o19.sql.gz.tmp o19.sql.gz", text)
 
     def test_a_hostile_view_name_cannot_break_out_of_the_recipe(self):
         """The recipe is copied into a shell by an operator.

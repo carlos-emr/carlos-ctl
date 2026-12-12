@@ -28,6 +28,8 @@ from unittest import mock
 
 from carlos_ctl import o19_preflight, o19manifest, o19map_props, o19map_schema
 
+from . import MANIFEST_FIXTURES
+
 
 def _write(directory, file_kind, **overrides):
     """A minimal manifest file of `kind` under `directory`, with the
@@ -93,9 +95,7 @@ class TestEnvelope(unittest.TestCase):
         # the fixtures are the generator's output: every required key is
         # there, and every data key is required (the two lists move together)
         for kind, filename in o19manifest.MANIFEST_FILES.items():
-            fixtures = os.path.join(os.path.dirname(__file__), "fixtures",
-                                    "o19-manifest")
-            with open(os.path.join(fixtures, filename), encoding="utf-8") as fh:
+            with open(os.path.join(MANIFEST_FIXTURES, filename), encoding="utf-8") as fh:
                 keys = {k for k in json.load(fh)
                         if k not in ("format", "kind", "generator")}
             self.assertEqual(keys, set(o19manifest.REQUIRED_KEYS[kind]), kind)
@@ -115,6 +115,21 @@ class TestEnvelope(unittest.TestCase):
             o19manifest.load("o19map-schema")
         self.assertIn("format", str(caught.exception))
         self.assertIn("carlos-ctl release that matches", str(caught.exception))
+
+    def test_previous_installed_manifest_formats_keep_their_original_rules(self):
+        for kind, (version, added_keys) in o19manifest.PREVIOUS_FORMATS.items():
+            with self.subTest(kind=kind):
+                path = _write(self.tmp.name, kind, format=version)
+                with open(path, encoding="utf-8") as fh:
+                    body = json.load(fh)
+                for key in added_keys:
+                    del body[key]
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(body, fh)
+                data = o19manifest.load(kind)
+                self.assertEqual(data["SCHEMA_MAP_VERSION"], body["SCHEMA_MAP_VERSION"])
+                self.assertEqual([data[key] for key in added_keys],
+                                 [{} for _ in added_keys])
 
     def test_a_file_of_another_kind_is_refused(self):
         _write(self.tmp.name, "o19map-schema", kind="o19map-props")
@@ -223,10 +238,17 @@ class TestPreflightManifest(unittest.TestCase):
         # a stale block is the drift --write-standalone exists to cure,
         # and here it would mean the assessment and the import disagree
         data = o19manifest.load("o19-preflight")
-        source = open(o19_preflight.__file__, encoding="utf-8").read()
+        with open(o19_preflight.__file__, encoding="utf-8") as fh:
+            source = fh.read()
         b = source.index(o19manifest.MARKER_BEGIN)
         e = source.index(o19manifest.MARKER_END) + len(o19manifest.MARKER_END)
-        self.assertEqual(source[b:e], o19manifest.render_preflight_block(data))
+        installed = o19manifest.render_preflight_block(data)
+        if not data["APPOINTMENT_STATUS_RULES"] and source[b:e] != installed:
+            # CARLOS CI exports a test copy using its installed manifest.
+            # An unmodified source checkout still carries the new rules.
+            with mock.patch.dict(os.environ, {o19manifest.MANIFEST_DIR_ENV: MANIFEST_FIXTURES}):
+                installed = o19manifest.render_preflight_block(o19manifest.load("o19-preflight"))
+        self.assertEqual(source[b:e], installed)
 
     def test_load_manifest_replaces_the_data_and_retakes_the_snapshot(self):
         data = o19manifest.load("o19-preflight")

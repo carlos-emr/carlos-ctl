@@ -20,6 +20,7 @@ Two environment variables shape a run:
 import os
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+MANIFEST_FIXTURES = os.path.join(_HERE, "fixtures", "o19-manifest")
 _SRC = os.environ.get("CARLOS_SRC")
 if "CARLOS_CTL_O19_MANIFEST_DIR" not in os.environ:
     if _SRC and os.path.isdir(os.path.join(_SRC, "debian", "assets",
@@ -27,5 +28,4 @@ if "CARLOS_CTL_O19_MANIFEST_DIR" not in os.environ:
         os.environ["CARLOS_CTL_O19_MANIFEST_DIR"] = os.path.join(
             _SRC, "debian", "assets", "o19-manifest")
     else:
-        os.environ["CARLOS_CTL_O19_MANIFEST_DIR"] = os.path.join(
-            _HERE, "fixtures", "o19-manifest")
+        os.environ["CARLOS_CTL_O19_MANIFEST_DIR"] = MANIFEST_FIXTURES

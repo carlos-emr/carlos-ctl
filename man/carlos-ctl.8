@@ -109,6 +109,23 @@ WAR is applied again, so a reportable table the migration created becomes
 readable to
 .BR carlos_report ;
 a grant list that does not apply is reported but does not fail the migration.
+.IP
+.BR db-migrate " [" \-\-local\-area\-code
+.IR NNN "]"
+When the installed
+.B carlos\-emr
+converts phone and fax numbers, the migration stores them as E.164 and the
+option gives the clinic's own three\-digit area code, which completes a
+seven\-digit number. The check after the migration warns, and does not fail
+the command, when values remain unconverted; run
+.B phone\-convert
+to finish them. If a migration fails, clear it with
+.B carlos\-ctl db\-repair
+and then run
+.B carlos\-ctl db\-migrate
+again. All of this is off beside a
+.B carlos\-emr
+without phone conversion.
 .TP
 .BR db-baseline " [" \-\-dry\-run "] [" \-\-stamp\-only "]"
 Adopt an existing pre\-Flyway (OSCAR 19 / OpenO) database, then stamp the
@@ -197,6 +214,39 @@ development credentials and must
 .B never
 hold real patient data; the only supported removal is
 .BR "destroy-data" .
+.TP
+.BR phone\-convert " [" \-\-dry\-run "] [" \-\-local\-area\-code
+.IR NNN "]"
+Convert every stored phone and fax number to E.164 (for example
+.BR +16045550123 ),
+keeping an extension as
+.BR ;ext=22 .
+Run as root.
+.B Take a verified backup first,
+and stop CARLOS (\fBcarlos\-ctl stop\fR): a real run is refused while the
+service runs and warns to back up. The originals are kept in the
+.B phone_number_original
+table.
+.B \-\-dry\-run
+changes nothing, does not need CARLOS stopped, and prints the counts only.
+.B \-\-local\-area\-code
+.I NNN
+gives the clinic's three\-digit area code (first digit 2\(en9, not a service
+code such as 911), which completes a seven\-digit number. The summary shows
+counts by kind and by fix, the seven\-digit numbers still without an area
+code, the
+.B phoneprefix
+setting, any table and field skipped and why, values emptied, rows added, and
+a warning when values were not stored. It never prints a number.
+.B db\-baseline \-\-dry\-run
+reports the same counts for an adopted database and, when seven\-digit numbers
+exist, names
+.B carlos\-ctl db\-migrate \-\-local\-area\-code
+.IR NNN ;
+.B demo\-data
+converts after its load. Everything about phone conversion is off beside a
+.B carlos\-emr
+without it; the verb then says so and changes nothing.
 .SS Certificates
 .TP
 .B cert status
@@ -493,18 +543,23 @@ resubmitting the input.
 .B --abandon --run RUN_ID --confirm RUN_ID --reason TEXT --provider ID
 Close a stopped import that has written charts and cannot complete, for
 example because the same defect stops every resume or an upgrade changed the
-ruleset it is bound to. Cancel the run first; the engine refuses an abandon
-of a run that is not stopped and cancelled, has a pending resume or review,
-or belongs to another operator or provider, and then changes nothing. The run
-ID is typed twice. The reason, one line of at most 1000 characters, is kept
-in the run's protected record and never printed; like every argument it is
-briefly visible to other administrators on the host, so never name a patient
-in it. No clinical data is deleted or changed: each held chart's committed
-rows are checked against their sealed receipts, the charts are released
-incomplete and marked ABANDONED, the run becomes ABANDONED for good, and the
-maintenance window reopens once no other import holds a chart. The command
-always exits 4; the released charts need clinical reconciliation. It requires
-a CARLOS engine that advertises the abandon operation.
+ruleset it is bound to. Cancel the run first. The engine requires committed
+work, a stopped and cancelled run, and no pending resume or review. A live
+root delegation covering the run's provider, facility and program also permits
+an operator to close a run started by someone else or in the browser. Type the
+run ID twice. The reason is one line of at most 1000 characters in the
+run's protected record. Other local users may see it in process arguments.
+Give an operational reason without patient identifiers or confidential details.
+The engine checks the committed rows against their sealed receipts and
+releases the held charts incomplete. A recorded abandonment returns 4.
+A refusal or incomplete outcome can also return 4. Invalid arguments return
+1, handshake or runtime failures return 2, and denied authority returns 3.
+Use
+.B --status RUN_ID --provider ID
+and confirm ABANDONED before treating the chart holds as released.
+Each released chart needs clinical reconciliation. Check maintenanceReleaseState
+separately. RELEASED confirms the maintenance window reopened. Another import
+holding a chart can defer release, and a failed release can require reconciliation.
 .IP
 The wrapper verifies a bounded version/capability handshake before execution,
 requires Java 25 and runs the engine as the carlos service account with the
@@ -516,8 +571,8 @@ supervisor relays signals and removes its own attestation after execution;
 root-owned expiry cleanup retires leftovers from abnormal termination.
 Its heap is configured by
 .B cds.import.cliHeapMiB
-(default 512 MiB, integer 128 through 16384). This is a configurable process
-budget, not a guarantee that arbitrary input fits the heap. The engine must
+(default 512 MiB). The engine accepts integers from 128 through 2147483647 MiB.
+Available host memory limits the usable heap. The engine must
 bound parsing/payloads, persistence and reporting and reserve resources across
 web and CLI workers.
 .IP
@@ -601,22 +656,49 @@ command refuses unless the host's own configured name is typed back to it.
 Migration output should receive a technical review \(em verification
 report, spot checks, UI smoke \(em before clinical use.
 .PP
-Historical Ontario billing filename collisions use an audited, resumable
-mapping across the shared OHIP and HTML file namespace, including a name
-used just once in each table. Every member receives a unique name; originals,
-IDs and timestamps are preserved. Files included in the restored document
-tree are preserved; check for missing source files and custom HOME_DIR
-locations separately, especially with \-\-skip-documents.
-Original names remain reserved.
-Ambiguous historical downloads and regeneration require file reconciliation;
-the report and root\-only billing-files-details.txt identify the work.
+Ontario billing generation rows enter the live tables when the backup
+contains the corresponding nonempty file in
+.BR HOME_DIR .
+OSCAR can regenerate an older billing file under a shared name.
+Repeated filenames are archive-only by default. When the clinic can
+confirm that the surviving files belong to the highest generation IDs,
+.B \-\-accept latest-billing-generation
+selects those rows for repeated exact names within one table.
+All source generation rows are preserved in
+.IR o19_archive .
+Files claimed by both billing tables and names that conflict in a target
+unique index are listed for review in the root\-only
+.IR billing-files-details.txt .
+The dry run reports the planned counts. An import that already started
+copying billing generations finishes with its recorded policy.
 The beta8 package pair requires schema manifest format 3 and ETL contract 6.
 It preserves OSCAR's unassigned digital signatures with patient sentinel \-1,
 and independently checks their original patient and module values.
-Known stock eForm collisions are reconciled with private receipts; missing
-source documents and clinic eForm assets cannot be covered by target-side
-placeholders. A beta7 partial copy must be restored to its pre\-import
+Known stock eForm collisions are reconciled with private receipts.
+A beta7 partial copy must be restored to its pre\-import
 backup before an upgrade and fresh import; see the application runbook.
+.PP
+Beta 11 uses ETL contract 7 to require consent approval before copying and
+explicit administrative role grants. If an older import has copied any rows,
+finish it with its original CLI or restore the pre\-import backup and start
+again. An import stopped before copying can retain its staging and backup.
+.TP
+.BR "import-o19 \-\-local\-area\-code" " " \fINNN\fR
+Completes seven\-digit phone and fax numbers while the import converts them
+(step
+.BR phones ,
+between P6 and P7). It is refused with
+.B \-\-dev\-target
+(whose numbers stay in legacy form) and with
+.BR \-\-mariadb\-arg ,
+is kept across
+.BR \-\-resume ,
+and a different code on resume is refused. The dry run adds a
+.B Phone numbers (dry run)
+section of counts, and P7 verification checks the conversion against the
+archive. Off beside a
+.B carlos\-emr
+without phone conversion.
 .TP
 .B import-o19 (experimental)
 Import an OSCAR 19 clinic backup into a STOCK initial deploy (a fresh
@@ -680,6 +762,69 @@ before setup, excluding package configure and provisioning through the
 last phase. A busy lock is refused without changing the workspace or database;
 wait for its owner to finish, then retry. The lock is released on return or
 process termination; never delete its file to bypass a running operation.
+.PP
+A dry run checks staged document references against the source archive
+and lists affected records in
+.IR preflight-documents-details.txt .
+With
+.BR "\-\-accept missing-source-documents" ,
+a real import attaches a PDF titled \(lqSource document unavailable\(rq
+to chart documents whose original file is absent from that archive.
+The final report counts the notices and
+.I documents-details.txt
+lists their original filenames. Unsafe paths, empty files, missing HRM
+reports and missing eForm assets require source correction.
+Preflight also checks for HRM report names already claimed by chart
+attachments. When incoming files could share a destination, it checks
+their sizes and compares the contents of equal-sized candidates.
+For an import that stopped at document reconciliation, repeat the command
+with the same inputs and add
+.BR "\-\-resume \-\-accept missing-source-documents" .
+.PP
+On the CARLOS host, preflight checks whether the staged values fit the
+target columns after conversion. For example, a stock OSCAR 19
+.B log.data
+TEXT column fits the CARLOS utf8mb4 MEDIUMTEXT column by definition.
+When a column definition cannot establish the bound, the importer measures
+the values. On large tables with a declared, indexed, non-null integer chunk key,
+it checks successive ID ranges. Oversized values and failed reads block
+the import. Copy verification also reads the audit log in ranges.
+.PP
+If a database operation fails during a width check, table copy or copied-value check, the
+importer writes a private diagnostic record in
+.IR /var/lib/carlos-emr/o19-import/import-debug.jsonl .
+Add
+.B \-\-debug
+to a hosted preflight, dry run, import or resume to also record the start
+and completion of these operations. Follow a long-running check with
+.BR "sudo tail \-f /var/lib/carlos-emr/o19-import/import-debug.jsonl" .
+Each attempt has its own ID and records the installed carlos-ctl and
+carlos-emr versions. Records include UTC time, elapsed seconds,
+schema, table and column names, and the inclusive key range when applicable.
+A resumed copy reports its last recorded checkpoint. Records of the
+operations that read or write the column values of a table with columns
+filled by the adaptive rule (its copy and its copied\-value checks) name
+every such column with its source column, declarations (an ENUM or SET
+by its kind alone), character set and the dated OSCAR script CARLOS has
+it from; a width check's record names only its own column, if that
+column is adaptive, and an operation on schema metadata, row counts or a
+range's bounds names none;
+.B \-\-debug
+also records the adaptation ledger's decisions at P2
+.RB ( adaptation_planned ).
+The trace identifies
+TEXT and BLOB widths proven from the column definitions. A direct column
+width measurement includes its read-only count query and target limit. For MariaDB
+error 1030, the trace gives the server error codes and a time-bounded
+journal command to run on the database host. If MariaDB logs to a file,
+use the same UTC interval in its configured error log. The record includes
+the query to locate that log on the database host.
+.PP
+The trace is mode 0600. It retains database identifiers and range boundaries
+for diagnosis. Row contents, credentials, server message text and derived SQL
+expressions are excluded. The database server's own
+log can contain clinical values and should be reviewed locally.
+.PP
 .B \-\-dry-run
 stages and reports without writing to the EMR schema (its
 .B \-\-accept
@@ -778,6 +923,7 @@ rehearsed profile for is refused);
 .BR \-\-role-template " CUSTOM=STOCK;"
 .BR \-\-accept " CLASS;"
 .BR \-\-dry-run ,
+.BR \-\-debug ,
 .BR \-\-resume ,
 .BR \-\-restage ,
 .BR \-\-cleanup ;
@@ -813,7 +959,29 @@ Sign-off classes for
 (tables the manifest does not know are preserved whole, in
 .I o19_archive
 and as
-.BR import_archived_ <table>),
+.BR import_archived_ <table>;
+columns it does not know are preserved as
+.BR import_archived_ <column>.
+A source column CARLOS has under the same name is instead copied into
+that column, needing no sign-off, when the manifest marks it adaptive
+and the source's declaration holds every value it can carry unchanged
+(text measured in characters, or for TEXT types in utf8mb4 bytes; an
+ENUM or SET only with the same members, each spelled exactly; so the
+width check can never refuse it) and the copy changes none of them (a
+nullable source never goes into a column CARLOS declares NOT NULL or
+reads as a Java primitive, and a date never into a nullable one, where
+a zero date would become NULL); P4 refuses, before its first write, a
+target that declares such a column so that a value would change, as a
+development or hand\-altered database can (another type or
+nullability, text not in utf8mb4, or a generated column, which no copy
+can write); the
+preflight lists those
+.RB ( adaptive-columns )
+and the same\-named columns it leaves to this sign-off
+.RB ( columns-need-ruling ),
+and
+.I adaptation-ledger.txt
+gives the reason for each),
 .B dropped-columns
 (columns CARLOS has no home for are preserved on the live table as
 .BR import_archived_ <column>,
@@ -822,10 +990,26 @@ and shadow-captured to
 .B charset-repair
 (double-encoded text is repaired per row; drugs.special also supports
 the exact ISO-8859-1 en-dash and less-than-or-equal sequences),
+.B keep-unrepairable-text
+(carry the full original source value when a verified repair leaves
+unresolved encoding),
+.B appointment-status-codes
+(the clinic gave a status code CARLOS adds,
+.B f
+or
+.BR h ,
+its own meaning, or uses a code that differs from a CARLOS code only by
+letter case; the clinic's row is carried and wins, so its appointments keep
+the meaning they were booked with),
+.B latest-billing-generation
+(use the highest ID for a repeated exact billing filename within one
+table after the clinic confirms which generation owns the surviving file),
 .B olis-gone
 (OLIS data is archive-only),
 .B no-documents
 (import without the documents tree),
+.B missing-source-documents
+(attach a PDF notice for a chart attachment absent from the OSCAR 19 backup),
 .B no-pre-backup
 (no pre-import restic snapshot; required when backups are not configured),
 .B unverified-bundle
@@ -842,6 +1026,10 @@ not a migration decision),
 .B no-content-digests
 (the transfer's content could not be fully verified, usually because no
 digest document was shipped; row counts still are),
+.B review-consent
+(inspect the private consent-review.tsv, then pass this flag when resuming.
+Changed decisions require a new review before Consent is copied.
+Consent_migration_audit retains the original flags and reasons),
 .B content-migration
 (a preserved copy, a copied row's twin in the live schema, a merge
 table's CARLOS seed rows, its appended rows or its archived backfill
@@ -881,6 +1069,7 @@ takes no lock. Options:
 .BR \-\-province ,
 .BR \-\-accept ,
 .BR \-\-restage ,
+.BR \-\-debug ,
 .BR \-\-mariadb-arg ,
 .B \-\-dev-target
 as for
@@ -903,9 +1092,9 @@ takes its own flags \(em
 .BR \-\-accept ", " \-\-json " and " \-\-digests
 \(em not this verb's, and its
 .B \-\-accept
-knows only the six classes an assessment can acknowledge: archived\-forms,
-unknown\-as\-archive, olis\-gone, dropped\-columns, carry\-credentials
-and charset\-repair.
+knows only the eight classes an assessment can acknowledge: archived\-forms,
+unknown\-as\-archive, olis\-gone, dropped\-columns, carry\-credentials,
+charset\-repair, keep\-unrepairable\-text and appointment\-status\-codes.
 .B \-\-digests
 .I PATH
 writes a content digest of every table (0600) for the clinic to ship in
@@ -982,10 +1171,38 @@ and
 .B \-\-resume
 continues from),
 .I report.txt
-(the running phase log),
+(the running phase log, with the adaptation ledger's summary at P2,
+the adaptive columns P4 plans to fill or archive, and any of those the
+target declares otherwise than the manifest the plan was decided from
+while still taking every value unchanged),
+.I import-debug.jsonl
+(database diagnostics from the run and its attempts),
 .I preflight.txt
 and
 .IR preflight.json ,
+the root\-only
+.I adaptation-ledger.txt
+and
+.I adaptation-ledger.json
+(written at P2, dry run included: one line for every staged table and,
+for each table copied or merged, for every column of it that is not a
+routine copy, with the decision
+and why \(em copied into CARLOS's same\-named column, needing a ruling,
+archived, dropped or absent \(em and the source's OSCAR patch level;
+names, types and dated scripts, never a row value; the text gives a
+declared ENUM or SET by its kind and member count, as the console,
+.I report.txt
+and the preflight report do, and the JSON its members, which can be
+values; written only when the workspace's volume keeps 16 MiB free
+after it for the rest of P2, which otherwise logs why and writes none),
+and any
+.I adaptation-ledger.json.partial
+or
+.I adaptation-ledger.txt.partial
+left by a P2 stopped while writing them, archived at cleanup with the
+ledger,
+.I preflight-documents-details.txt
+(the root\-only list of missing source files found during preflight),
 .I o19-digests.json
 (the run's own 0600 copy of the clinic's content digests; the ledger
 binds its sha256, so a resumed run cannot substitute another) and
@@ -1002,7 +1219,17 @@ the root\-only
 .I content-details.txt
 (the primary keys of the rows P7's value checks disagreed about \(em
 PHI\-correlating, so the report carries the counts and this file the
-keys),
+keys \(em and the codes of Disease Registry entries whose code has no row
+in its code table, a verification failure until the code row is added),
+the root\-only
+.I merge-differences.txt
+(for each merge table, the keys of the clinic rows that differ from the
+row live on the same key, for the clinic to review),
+the private
+.I consent-review.tsv
+(patient-level decisions awaiting clinic approval) and any partial
+.I consent-review.tsv.tmp
+left by an interrupted write, both archived at cleanup,
 .I roles-details.txt
 and
 .IR privilege-diff.txt ,
@@ -1010,6 +1237,7 @@ the derived
 .I o19-derived-carlos.properties
 fragment, the root\-only
 .I documents-details.txt
+(including original names for source\-unavailable PDF notices)
 and the root\-only
 .I verify-documents-details.txt
 (P7's document source-provenance, stock collision, or service-account read
@@ -1050,9 +1278,8 @@ A successful observation does not establish a completed export.
 .B cds-import
 uses 0 for a clean complete import, verified no-op or valid dry run; 1 for
 arguments; 2 for configuration/runtime/protocol failure; 3 for denied authority;
-4 for refused/busy/failed/partial/uncertain or incomplete import, and for every
-.B --abandon
-(an abandoned import is never complete). An interrupted
+4 for refused/busy/failed/partial/uncertain or incomplete import, including
+a recorded abandonment. An interrupted
 process may use 130 or the conventional signal status. For
 .B --status
 or

@@ -16,6 +16,7 @@ import shutil
 import tempfile
 import textwrap
 import unittest
+from unittest.mock import Mock
 
 from carlos_ctl import o19etl, o19map_schema
 
@@ -177,10 +178,12 @@ class TestMergeStatement(unittest.TestCase):
         doc = o19map_schema.TABLES["document"]
         sql = o19etl.copy_statement("document", doc, "src", "dst",
                                     {c: col() for c in doc["cols"]})
-        # bound to the TARGET column, not merely present somewhere in the
-        # select list (observationdate is copied as itself too)
-        self.assertEqual(selected_expr(sql, "receivedDate"),
-                         "s.`observationdate`")
+        # Earlier manifests supply observationdate. Newer manifests omit
+        # receivedDate so the target retains its NULL default.
+        if "receivedDate" in doc["cols"]:
+            self.assertEqual(selected_expr(sql, "receivedDate"), "s.`observationdate`")
+        else:
+            self.assertNotIn("`receivedDate`", sql)
         tick = o19map_schema.TABLES["tickler"]
         sql = o19etl.copy_statement("tickler", tick, "src", "dst",
                                     {c: col() for c in tick["cols"]})
@@ -1124,7 +1127,7 @@ class TestCharsetRepairPredicate(unittest.TestCase):
         # on MariaDB 11.8 (measured on Ubuntu 26.04's 11.8.6, whose
         # utf8mb4 default is uca1400_ai_ci); 10.11 resolved it silently
         self.assertTrue(
-            expr.endswith("ELSE CONVERT(s.`note` USING utf8mb4) END"), expr)
+            expr.endswith("ELSE CONVERT(s.`note` USING utf8mb4) END END"), expr)
         self.assertNotIn("ELSE s.`note` END", expr)
 
     def test_marker_regex_targets_utf8_lead_bytes_only(self):
@@ -1800,6 +1803,24 @@ class TestIntrospectColumns(unittest.TestCase):
         self.assertIsNone(got["t"]["id"]["collation"])
         self.assertTrue(got["t"]["id"]["auto_increment"])
 
+    def test_it_records_a_generated_column_from_extra_word_by_word(self):
+        """MariaDB 10.2+ and MySQL 5.7+ answer `VIRTUAL GENERATED` or
+        `STORED GENERATED`, MariaDB 10.0 and 10.1 `VIRTUAL` or
+        `PERSISTENT`. MySQL 8's `DEFAULT_GENERATED` is an expression
+        default on a column any INSERT writes, so it is not one."""
+        extras = {"v": "VIRTUAL GENERATED", "s": "STORED GENERATED",
+                  "p": "PERSISTENT", "old": "VIRTUAL",
+                  "d": "DEFAULT_GENERATED",
+                  "u": "DEFAULT_GENERATED on update CURRENT_TIMESTAMP",
+                  "m": "on update current_timestamp()",
+                  "id": "auto_increment", "n": ""}
+        got = o19etl.introspect_columns(self.query([
+            ["t", c, "varchar", "varchar(20)", "YES", 20, "\\0NONE", e,
+             80, "utf8mb4", "utf8mb4_general_ci"]
+            for c, e in sorted(extras.items())]), "stage")["t"]
+        self.assertEqual(sorted(c for c in got if got[c]["generated"]),
+                         ["old", "p", "s", "v"])
+
     def test_a_string_default_is_recorded_as_its_value(self):
         """MariaDB answers COLUMN_DEFAULT as a quoted EXPRESSION, and
         `enum_fallback` escapes what is recorded here a second time. Left
@@ -2440,6 +2461,87 @@ class TestOverlengthByteCapacity(unittest.TestCase):
     A same-declared TEXT column is not the same capacity once the
     charset widens, which is exactly the latin1 -> utf8mb4 move this
     import makes."""
+    def test_proven_direct_log_width_issues_no_queries(self):
+        entry = {"cols": ["data"], "chunk_by": "id", "renames": {"data": "Data"}}
+        target = {"data": dict(col("mediumtext", char_len=16777215), charset="utf8mb4")}
+        source = {"DATA": dict(col("text", char_len=65535), charset="latin1"),
+                  "id": col("bigint", nullable=False)}
+        no_reads = Mock(side_effect=AssertionError("a proven width must not read the table"))
+        self.assertEqual(o19etl.width_problems(no_reads, "log", entry, "src", target, source), [])
+        no_reads.assert_not_called()
+
+    def test_a_proof_applies_only_to_the_direct_copy_in_the_known_target_encoding(self):
+        source = {"data": dict(col("text", char_len=65535), charset="latin1")}
+        target = {"data": dict(col("mediumtext", char_len=16777215), charset="utf8mb4")}
+        for entry, repaired, src, dst in (
+                ({"cols": ["data"], "value_exprs": {"data": "REPEAT(s.`data`, 999)"}}, None, source, target),
+                ({"cols": ["data"]}, {"data"}, source, target),
+                ({"cols": ["data"]}, None, {"data": dict(source["data"], charset=None)}, target),
+                ({"cols": ["data"]}, None, source, {"data": dict(target["data"], charset="utf32")}),
+                ({"cols": ["data"]}, None, source, {"data": dict(col("text", char_len=65535), charset="utf8mb4")})):
+            with self.subTest(entry=entry, repaired=repaired, src=src, dst=dst):
+                self.assertEqual(len(o19etl.overlength_precheck_sql("log", entry, "src", dst, src, repaired)), 1)
+        for charset in ("utf8mb3", "utf8mb4", "ascii"):
+            self.assertTrue(o19etl.direct_bytes_fit(dict(source["data"], charset=charset),
+                            dict(col("text", char_len=65535), charset="utf8mb4")))
+        self.assertTrue(o19etl.direct_bytes_fit(col("blob", char_len=65535), col("mediumblob", char_len=16777215)))
+
+    def test_measured_width_uses_the_actual_target_encoding_and_type_byte_ceiling(self):
+        source = {"data": dict(col("mediumtext", char_len=16777215), charset="latin1")}
+        target = {"data": dict(col("text", char_len=0), charset="utf32")}
+        entry = {"cols": ["data"]}
+        check, = o19etl.overlength_precheck_sql("log", entry, "stage", target, source)
+        self.assertIn("LENGTH(CONVERT(s.`data` USING utf32)) > 65535", check[1])
+        target["data"]["charset"] = None
+        with self.assertRaisesRegex(o19etl.QueryError, "log.data.*target text encoding"):
+            o19etl.overlength_precheck_sql("log", entry, "stage", target, source)
+
+    def test_only_identical_successful_direct_checks_can_be_reused_in_one_import(self):
+        source = {"data": dict(col("mediumtext", char_len=16777215), charset="latin1")}
+        target = {"data": dict(source["data"], charset="utf8mb4")}
+        entry = {"cols": ["data"]}
+        verified = set()
+        query = Mock(return_value=[["0", "0"]])
+        for table, columns, measured in (("log", entry, 1), ("log", entry, 1), ("LOG", entry, 2),
+                ("log", dict(entry, value_exprs={"data": "UPPER(s.`data`)"}), 3)):
+            self.assertEqual(o19etl.width_problems(query, table, columns, "stage", target, source,
+                                                  verified=verified), [])
+            self.assertEqual(query.call_count, measured)
+        query.return_value = [["1", "65536"]]
+        for _ in range(2):
+            self.assertTrue(o19etl.width_problems(query, "log", entry, "stage",
+                            {"data": dict(col("text", char_len=65535), charset="utf8mb4")}, source, verified=verified))
+        self.assertEqual(query.call_count, 5)
+
+    def test_an_unproven_width_counts_every_window_and_fails_closed_on_a_late_read_error(self):
+        entry = {"cols": ["data"], "chunk_by": "id"}
+        dst = {"data": dict(col("mediumtext", char_len=16777215), charset="utf8mb4")}
+        src = {"id": col("bigint", nullable=False), "data": dict(dst["data"], charset="latin1")}
+        for last in ([["3", "18000000"]], [], [["1", "NULL"]], o19etl.QueryError("ERROR 1030: Got error 168 from InnoDB")):
+            query = Mock(side_effect=[[["id"]], [["-1", "50000"]], [["2", "20000000"]], last])
+            with self.subTest(last=last):
+                if last == [["3", "18000000"]]:
+                    problems = o19etl.width_problems(query, "log", entry, "src", dst, src)
+                    self.assertTrue(problems[0].startswith("log.data: 5 value(s)"), problems)
+                    self.assertIn("16777215 bytes (longest 20000000 bytes)", problems[0])
+                else:
+                    with self.assertRaisesRegex(o19etl.QueryError, r"log\.data \(id 49999\.\.50000\)") as error:
+                        o19etl.width_problems(query, "log", entry, "src", dst, src)
+                    if isinstance(last, Exception):
+                        self.assertIn("1030: Got error 168", str(error.exception))
+                counts = [call.args[0] for call in query.call_args_list[2:]]
+                self.assertIn("s.`id` > -2 AND s.`id` <= 49998", counts[0])
+                self.assertIn("s.`id` > 49998 AND s.`id` <= 50000", counts[1])
+
+    def test_nullable_or_unindexed_keys_do_not_omit_rows_from_width_checks(self):
+        for key, metadata in ((col("int", nullable=True), []), (col("varchar"), []),
+                              (col("int", nullable=False), [[]])):
+            query = Mock(side_effect=metadata + [[["1", "65536"]]])
+            problems = o19etl.width_problems(query, "log", {"cols": ["data"], "chunk_by": "id"}, "src",
+                {"data": col("text", char_len=65535)}, {"data": col("mediumtext", char_len=16777215), "id": key})
+            self.assertIn("1 value(s)", problems[0])
+            self.assertNotIn("s.`id`", query.call_args.args[0])
+
     def test_a_same_declared_text_column_is_measured_in_bytes(self):
         # latin1 `text` holds 65535 CHARACTERS, utf8mb4 `text` 65535
         # BYTES: identical declarations, different capacity, and the
@@ -2736,9 +2838,85 @@ class TestManifestDrivenGeneration(unittest.TestCase):
             for k in entry["merge_keys"]:
                 # the anti-join compares the SAME expression the insert
                 # stores (a value_exprs key such as property.provider_no
-                # joins through its NULLIF, not the raw column)
-                self.assertIn("d.`{0}` <=> {1}".format(
-                    k, o19etl.source_expr(entry, k)), sql)
+                # joins through its NULLIF, not the raw column); an
+                # exact key compares it as bytes (#6479 A)
+                expr = o19etl.source_expr(entry, k)
+                if k in (entry.get("exact_keys") or ()):
+                    expr = "CAST({0} AS BINARY)".format(expr)
+                self.assertIn("d.`{0}` <=> {1}".format(k, expr), sql)
+
+
+class TestClinicWinsSql(unittest.TestCase):
+    """carlos issue #6479 A, as SQL: exact keys, the stock comparison and
+    the clinic-wins write."""
+
+    ENTRY = {"class": "merge", "merge_keys": ["status"],
+             "exact_keys": ["status"], "surrogate_pk": "id",
+             "cols": ["id", "status", "description", "short_letters"],
+             "clinic_wins": {"cols": ["description", "short_letters"],
+                             "stock": [["B", "Billed", "BILL"],
+                                       ["B", "Billed", None]]}}
+
+    def dst(self):
+        return {c: col() for c in self.ENTRY["cols"]}
+
+    def test_should_run_staging_outer_statements_without_subquery_cache(self):
+        dst = self.dst()
+        for sql in (
+                o19etl.merge_statement("t", self.ENTRY, "src", "dst", dst,
+                                       set(), "arch"),
+                o19etl.merge_overridden_count_sql("t", self.ENTRY, "src",
+                                                  "dst", dst, "arch"),
+                o19etl.merge_missing_count_sql("t", self.ENTRY, "src",
+                                               "dst", dst, "arch"),
+                o19etl.merge_differing_sql("t", self.ENTRY, "src", "dst",
+                                           dst, "arch")):
+            self.assertTrue(sql.startswith(o19etl.NO_SUBQUERY_CACHE), sql)
+            self.assertIn("CAST(", sql)
+        plain = dict(self.ENTRY)
+        del plain["exact_keys"]
+        self.assertFalse(o19etl.merge_statement(
+            "t", plain, "src", "dst", dst, set(), "arch").startswith("SET "))
+
+    def test_should_compare_stock_rows_exactly_on_present_columns(self):
+        pred = o19etl.stock_match_predicate("t", self.ENTRY)
+        self.assertIn("BINARY CONVERT(s.`description` USING utf8mb4) <=> "
+                      "BINARY CONVERT('Billed' USING utf8mb4)", pred)
+        self.assertIn("s.`short_letters` IS NULL", pred)
+        older = dict(self.ENTRY, cols=["id", "status", "description"])
+        pred = o19etl.stock_match_predicate("t", older)
+        self.assertNotIn("short_letters", pred)
+        self.assertEqual(o19etl.clinic_wins_columns(older), ["description"])
+
+    def test_should_refuse_a_clinic_wins_rule_without_stock_rows(self):
+        entry = dict(self.ENTRY, clinic_wins={"cols": ["description"]})
+        with self.assertRaisesRegex(ValueError, "clinic-wins rule needs stock rows"):
+            o19etl.clinic_wins_statement("t", entry, "src", "dst", self.dst(),
+                                         set(), "arch")
+
+    def test_should_write_only_clinic_wins_columns_onto_seed_rows(self):
+        sql = o19etl.clinic_wins_statement("t", self.ENTRY, "src", "dst",
+                                           self.dst(), set(), "arch")
+        self.assertTrue(sql.startswith("UPDATE `dst`.`t` d JOIN "))
+        self.assertIn("d.`description` = ", sql)
+        self.assertIn("d.`short_letters` = ", sql)
+        self.assertNotIn("d.`id` = ", sql)
+        self.assertIn("`arch`.`t__preseed`", sql)
+        self.assertIn("o19_clinic_rank = 1", sql)
+        self.assertIsNone(o19etl.clinic_wins_statement(
+            "t", dict(self.ENTRY, clinic_wins=None), "src", "dst",
+            self.dst(), set(), "arch"))
+        with self.assertRaises(ValueError):
+            o19etl.clinic_wins_statement("t", self.ENTRY, "src", "dst",
+                                         self.dst(), set(), None)
+
+    def test_should_name_registry_entries_by_the_registry_join(self):
+        sql = o19etl.dx_orphan_sql("dst", "icd9", "icd9")
+        self.assertIn("d.`coding_system` = 'icd9'", sql)
+        self.assertIn("d.`status` <> 'D'", sql)
+        self.assertIn("c.`icd9` = d.`dxresearch_code`", sql)
+        lost = o19etl.dx_orphan_sql("dst", "icd9", "icd9", src_schema="src")
+        self.assertIn("FROM `src`.`icd9` o", lost)
 
 
 class TestChunkSpanRefusal(unittest.TestCase):
@@ -3280,6 +3458,56 @@ class TestConsentLiveHelper(unittest.TestCase):
 
     def test_consent_is_still_value_checked(self):
         self.assertNotIn("Consent", o19etl.POST_ETL_REWRITTEN)
+
+
+class TestPostCopyPairs(unittest.TestCase):
+    """`post_copy` replacements: a bare expression keeps the table's
+    condition (the document placeholders); a (condition, expression) pair
+    decides its own column (the phone conversion's archive rows)."""
+
+    ENTRY = {"class": "copy", "cols": ["id", "phone", "note"]}
+    DST = {c: {"type": "varchar", "column_type": "varchar(32)",
+               "nullable": True, "char_len": 32, "octet_len": 128,
+               "has_default": False, "default": None,
+               "auto_increment": False} for c in ("phone", "note")}
+    DST["id"] = {"type": "int", "column_type": "int(11)", "nullable": False,
+                 "char_len": 0, "octet_len": 0, "has_default": False,
+                 "default": None, "auto_increment": False}
+
+    def sql(self, post_copy):
+        return o19etl.copy_value_mismatch_sql(
+            "t", self.ENTRY, "src", "dst", self.DST, ["id"], post_copy=post_copy)
+
+    def test_a_bare_expression_keeps_the_tables_condition(self):
+        sql = self.sql(("T_COND", {"phone": "'p'"}))
+        self.assertIn("CASE WHEN T_COND THEN 'p' ELSE s.`phone` END", sql)
+
+    def test_a_pair_decides_its_own_column(self):
+        sql = self.sql(("FALSE", {"phone": ("P_COND", "'p'"),
+                                  "note": ("N_COND", "'n'")}))
+        self.assertIn("CASE WHEN P_COND THEN 'p' ELSE s.`phone` END", sql)
+        self.assertIn("CASE WHEN N_COND THEN 'n' ELSE s.`note` END", sql)
+        self.assertNotIn("WHEN FALSE", sql)
+
+    def test_both_forms_mix_in_one_table(self):
+        sql = self.sql(("T_COND", {"phone": ("P_COND", "'p'"), "note": "'n'"}))
+        self.assertIn("CASE WHEN P_COND THEN 'p' ELSE s.`phone` END", sql)
+        self.assertIn("CASE WHEN T_COND THEN 'n' ELSE s.`note` END", sql)
+
+    def test_a_column_no_replacement_names_is_the_copys_own(self):
+        sql = self.sql(("FALSE", {"phone": ("P_COND", "'p'")}))
+        self.assertNotIn("ELSE s.`note`", sql)
+        self.assertIn("BINARY CONVERT(s.`note` USING utf8mb4)", sql)
+
+    def test_no_post_copy_is_todays_statement(self):
+        self.assertEqual(self.sql(None), self.sql(("FALSE", {})))
+        self.assertNotIn("CASE WHEN", self.sql(None))
+
+    def test_post_copy_expr_returns_the_original_unnamed(self):
+        self.assertEqual(o19etl.post_copy_expr(None, "c", "X"), "X")
+        self.assertEqual(o19etl.post_copy_expr(("C", {"d": "Y"}), "c", "X"), "X")
+        self.assertEqual(o19etl.post_copy_expr(("C", {"c": ("O", "Y")}), "c", "X"),
+                         "CASE WHEN O THEN Y ELSE X END")
 
 
 if __name__ == "__main__":

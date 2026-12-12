@@ -9,6 +9,9 @@ Example in an Ubuntu 26.04 test container after installing carlos-ctl:
   export CARLOS_TEST_MARIADB_SOCKET=/run/mysqld/mysqld.sock
   python3 -m unittest -v test_o19_compat_mariadb.py
 """
+import contextlib
+import io
+import json
 import os
 import subprocess
 import tempfile
@@ -18,7 +21,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from carlos_ctl import o19_preflight as pf, o19etl, o19host, o19import, o19sources
+from carlos_ctl import o19_preflight as pf, o19debug, o19digest, o19docs, o19etl, o19host, o19import, o19sources
+from tests.test_docs_driver import make_tar
 
 
 @unittest.skipUnless(os.environ.get("CARLOS_TEST_MARIADB_SOCKET"),
@@ -45,6 +49,361 @@ class TestO19Compatibility(unittest.TestCase):
         cp = subprocess.run(self.base + list(o19import.CLIENT_COMMON_ARGS), input=sql,
                             text=True, capture_output=True, timeout=30, check=True)
         return o19import.batch_rows(cp.stdout)
+
+    def test_transfer_digests_separate_distinct_stored_floats_with_the_same_display(self):
+        columns = ["id", "dose"]
+        types = {"id": "int", "dose": "float"}
+        self.q("CREATE TABLE {0}.drugs (id INT PRIMARY KEY, dose FLOAT); "
+               "CREATE TABLE {1}.drugs LIKE {0}.drugs; "
+               "INSERT INTO {0}.drugs VALUES (1,1/3),(2,NULL),(3,0),(4,-1),"
+               "(5,0.3333333730697632)".format(self.src, self.dst))
+        dump = subprocess.check_output(["mariadb-dump"] + self.base[1:] + [
+            "--single-transaction", "--skip-triggers", "--no-create-info", self.src, "drugs"])
+        subprocess.run(self.base + [self.dst], input=dump, check=True)
+        expected = self.q(pf.digest_sql(self.src, "drugs", columns, types))
+        actual = o19digest.digest_sql(self.dst, "drugs", columns, types)
+        # A repaired dump from a newer client can already match. Also exercise a
+        # rounded staging value explicitly so the refusal holds on either client.
+        source_values = self.q("SELECT id, dose + 0e0 FROM {0}.drugs ORDER BY id".format(self.src))
+        restored_values = self.q("SELECT id, dose + 0e0 FROM {0}.drugs ORDER BY id".format(self.dst))
+        self.assertEqual(self.q(actual) == expected, source_values == restored_values)
+        self.assertNotEqual(source_values[0][1], source_values[4][1])
+        self.q("UPDATE {0}.drugs SET dose=0.333333 WHERE id=1".format(self.dst))
+        self.assertEqual(self.q("SELECT CONVERT(dose USING utf8mb4) FROM {0}.drugs WHERE id=1".format(self.src)),
+                         self.q("SELECT CONVERT(dose USING utf8mb4) FROM {0}.drugs WHERE id=1".format(self.dst)))
+        self.assertNotEqual(self.q(actual), expected)
+
+    def diagnostics(self, mode="import", verbose=False, resume=False):
+        return o19debug.Diagnostics(self.temp.name, o19import.append_private, verbose=verbose, mode=mode,
+                                    resume=resume, version="test", manifest="test", timeout=0)
+
+    def events(self):
+        return [json.loads(line) for line in Path(self.temp.name, o19debug.FILENAME).read_text().splitlines()]
+
+    def test_optional_dropped_columns_on_older_and_patched_sources(self):
+        for table in ("document", "drugs", "favorites"):
+            self.q(f"CREATE TABLE {self.src}.{table} (id INT PRIMARY KEY)")
+
+        def assess():
+            return pf.run_checks(lambda sql: self.q(f"USE {self.src}; " + sql), db_name=self.src)["findings"]
+
+        # The other OSCAR tables are intentionally absent from this fixture.
+        missing = assess()
+        self.assertFalse(any(f["id"] == "B3-dropped-columns" for f in missing))
+        self.assertNotIn("fileSignature", json.dumps(missing))
+        self.assertNotIn("dispensingUnits", json.dumps(missing))
+
+        for table, column, size in (("document", "fileSignature", 255),
+                                    ("drugs", "dispensingUnits", 20), ("favorites", "dispensingUnits", 20)):
+            self.q(f"ALTER TABLE {self.src}.{table} ADD `{column}` VARCHAR({size}); "
+                   f"INSERT INTO {self.src}.{table} VALUES (1, NULL), (2, ''), (3, 'synthetic')")
+        flagged, = [f for f in assess() if f["id"] == "B3-dropped-columns"]
+        self.assertEqual(flagged["data"], {
+            "document.fileSignature": 1, "drugs.dispensingUnits": 1, "favorites.dispensingUnits": 1})
+        self.assertEqual(flagged["accept"], "dropped-columns")
+
+    def test_audit_log_width_on_the_host_dry_run_and_before_copy(self):
+        self.q("CREATE TABLE {0}.Log (id BIGINT PRIMARY KEY, data TEXT CHARACTER SET latin1); "
+               "INSERT INTO {0}.Log VALUES (0, REPEAT(0x80, 65535)), (50001, 'last'); "
+               "CREATE TABLE {1}.log (id BIGINT PRIMARY KEY, data MEDIUMTEXT CHARACTER SET utf8mb4)"
+               .format(self.src, self.dst))
+        queries = []
+        etl_query = o19import.make_etl_query(self.base)
+
+        def counted(sql):
+            queries.append(sql)
+            return etl_query(sql)
+
+        ctx = {"state_dir": self.temp.name, "state": {}, "target_db": self.dst, "query": self.q,
+               "query_etl": counted, "dry_run": True, "accepted": ["content-migration"], "province": "on",
+               "diagnostics": self.diagnostics("dry-run")}
+
+        def assess():
+            with patch.object(pf, "run_checks", return_value={"schema_map_version": "test", "findings": []}), \
+                    patch.object(o19import, "STAGING_SCHEMA", self.src):
+                return o19import.run_p2(ctx)
+
+        self.assertEqual(assess()["verdict"], "go")
+        self.assertEqual(queries, [])
+        self.assertEqual(self.q("SELECT LENGTH(CONVERT(data USING utf8mb4)) FROM {0}.Log WHERE id=0"
+                                .format(self.src)), [["196605"]])
+        self.q("ALTER TABLE {0}.Log MODIFY data MEDIUMTEXT CHARACTER SET latin1; "
+               "UPDATE {0}.Log SET data=REPEAT(0x80, 6000000) WHERE id=50001".format(self.src))
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            report = assess()
+        self.assertEqual((report["verdict"], report["exit_code"]), ("no-go", 2))
+        finding, = report["findings"]
+        self.assertNotIn("accept", finding)
+        overflow = ("Log.data: 1 value(s) exceed the target limit of 16777215 bytes "
+                    "(longest 18000000 bytes) — refusing to truncate. "
+                    "First affected range (id 50000..50001)")
+        self.assertEqual(finding["detail"], overflow)
+        self.assertIn(overflow, errors.getvalue())
+        self.assertIn(overflow, Path(self.temp.name, "preflight.txt").read_text(encoding="utf-8"))
+        self.assertIn("preflight.txt", errors.getvalue())
+        counts = [q for q in queries if "LENGTH(CONVERT(" in q]
+        self.assertEqual(len(counts), 2)
+        self.assertTrue(all(" AND s.`id` > " in q for q in counts))
+        self.assertEqual(self.q("SELECT COUNT(*) FROM {0}.log".format(self.dst)), [["0"]])
+
+        # An engine failure in a later range also withholds the verdict.
+        def failed_read(sql):
+            if "LENGTH(CONVERT(" in sql and "s.`id` > 49999" in sql:
+                raise o19etl.QueryError('ERROR 1030 (HY000): Got error 168 from InnoDB')
+            return etl_query(sql)
+        ctx["query_etl"] = failed_read
+        unreadable = assess()
+        self.assertEqual(unreadable["exit_code"], 2)
+        self.assertRegex(unreadable["findings"][0]["detail"], r"Log\.data \(id 50000\.\.50001\).*1030.*168")
+        failed, = self.events()
+        self.assertEqual((failed["phase"], failed["source_table"], failed["target_table"],
+                          failed["first_id"], failed["last_id"]), ("P2", "Log", "log", 50000, 50001))
+        self.assertEqual((failed["sqlstate"], failed["engine_errno"]), ("HY000", 168))
+        self.assertEqual(self.q(failed["width_count_sql"]), [["1", "18000000"]])
+
+        o19etl.normalize_table_case(self.q, self.src, ["Log"])
+        src = o19etl.introspect_columns(self.q, self.src)
+        dst = o19etl.introspect_columns(self.q, self.dst)
+        entry, _ = o19etl.effective_entry("log", o19import.o19map_schema.TABLES["log"], src["log"])
+        args = self.src, self.src + "_archive", src, dst, {"log": entry}, {}, "MigrationAdmin"
+        problems = o19etl.etl_precheck_problems(ctx, self.q, etl_query, *args)
+        self.assertTrue(any(p.startswith("log.data: 1 value(s)") for p in problems), problems)
+        with self.assertRaisesRegex(o19etl.QueryError, r"log\.data \(id 50000\.\.50001\).*1030.*168"):
+            o19etl.etl_precheck_problems(ctx, self.q, failed_read, *args)
+
+    def test_preflight_keeps_completed_measurements_when_a_later_column_scan_fails(self):
+        self.q(f"CREATE TABLE {self.src}.billing_on_header (provider_reg_num VARCHAR(300), specialty VARCHAR(300)); "
+               f"INSERT INTO {self.src}.billing_on_header VALUES (REPEAT('x',270), '01'); "
+               f"CREATE TABLE {self.dst}.billing_on_header (provider_reg_num VARCHAR(255), specialty VARCHAR(255))")
+
+        def scan(sql):
+            if "CHAR_LENGTH(s.`specialty`)" in sql:
+                raise o19etl.QueryError("ERROR 1969 (70100): scan timed out")
+            return self.q(sql)
+
+        ctx = {"state_dir": self.temp.name, "state": {}, "target_db": self.dst, "query": self.q,
+               "query_etl": scan, "dry_run": True, "accepted": [], "province": "on"}
+        errors = io.StringIO()
+        with patch.object(pf, "run_checks", return_value={"schema_map_version": "test", "findings": []}), \
+                patch.object(o19import, "STAGING_SCHEMA", self.src), contextlib.redirect_stderr(errors):
+            report = o19import.run_p2(ctx)
+        self.assertEqual(report["verdict"], "no-go")
+        for output in (report["findings"][0]["detail"], errors.getvalue(),
+                       Path(self.temp.name, "preflight.txt").read_text()):
+            self.assertIn("provider_reg_num: 1 value(s) exceed the target limit of 255 characters "
+                          "(longest 270 characters)", output)
+            self.assertIn("billing_on_header.specialty could not be checked", output)
+        self.assertNotIn("verified_width_sql", ctx)
+
+    def test_width_report_keeps_an_overflow_after_a_later_column_read_fails(self):
+        self.q(f"CREATE TABLE {self.src}.log (id INT PRIMARY KEY, data VARCHAR(20), details VARCHAR(20)); "
+               f"INSERT INTO {self.src}.log VALUES (7, 'abcde', 'fghij'); "
+               f"CREATE TABLE {self.dst}.log (id INT PRIMARY KEY, data VARCHAR(3), details VARCHAR(3))")
+        query = o19import.make_etl_query(self.base)
+
+        def failed_read(sql):
+            if "CHAR_LENGTH(s.`details`)" in sql:
+                raise o19etl.QueryError("ERROR 1030 (HY000): Got error 168 from InnoDB")
+            return query(sql)
+
+        ctx = {"state_dir": self.temp.name, "state": {}, "target_db": self.dst, "query": self.q,
+               "query_etl": failed_read, "dry_run": True, "accepted": ["content-migration"], "province": "on"}
+        entry = {"class": "copy", "cols": ["id", "data", "details"], "chunk_by": "id"}
+        errors = io.StringIO()
+        with patch.object(pf, "run_checks", return_value={"schema_map_version": "test", "findings": []}), \
+                patch.object(o19import, "STAGING_SCHEMA", self.src), \
+                patch.object(o19import.o19map_schema, "TABLES", {"log": entry}), \
+                contextlib.redirect_stderr(errors):
+            report = o19import.run_p2(ctx)
+        self.assertEqual((report["verdict"], report["exit_code"]), ("no-go", 2))
+        finding, = report["findings"]
+        lines = finding["detail"].splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith("log.data: 1 value(s)"), lines)
+        self.assertRegex(lines[1], r"^log\.details \(id 7\.\.7\).*1030.*168")
+        saved = Path(self.temp.name, "preflight.txt").read_text(encoding="utf-8")
+        for line in lines:
+            self.assertIn(line, saved)
+            self.assertIn(line, errors.getvalue())
+
+    def test_text_foreign_key_width_is_checked_when_its_parent_map_exists(self):
+        for db in (self.src, self.dst):
+            self.q("CREATE TABLE {0}.validations (id INT PRIMARY KEY); "
+                   "CREATE TABLE {0}.measurementType (validation VARCHAR(100) NOT NULL)".format(db))
+        ctx = {"query": self.q, "query_etl": o19import.make_etl_query(self.base), "target_db": self.dst}
+        names = {"validations": "validations", "measurementtype": "measurementType"}
+        findings = []
+        with patch.object(o19import, "STAGING_SCHEMA", self.src):
+            self.assertEqual(o19import.preflight_width_problems(ctx, names, findings, None), [])
+            self.assertEqual(findings, [])
+            self.q("ALTER TABLE {0}.measurementType MODIFY validation VARCHAR(200) NOT NULL; "
+                   "INSERT INTO {0}.measurementType VALUES (CONCAT(REPEAT('0',100),'7'))".format(self.src))
+            self.assertEqual(o19import.preflight_width_problems(ctx, names, findings, None), [])
+        self.assertEqual(findings[0]["data"], ["measurementType.validation"])
+        dst = o19etl.introspect_columns(self.q, self.dst)["measurementType"]
+        src = o19etl.introspect_columns(self.q, self.src)["measurementType"]
+        entry = dict(o19import.o19map_schema.TABLES["measurementType"], cols=["validation"])
+        args = ctx["query_etl"], "measurementType", entry, self.src, dst, src
+        self.q("CREATE TABLE {0}.validations__idmap (old_id BIGINT PRIMARY KEY, new_id BIGINT NOT NULL)"
+               .format(self.dst))
+        self.assertIn("1 value(s)", o19etl.width_problems(*args, archive_schema=self.dst)[0])
+        self.q("INSERT INTO {0}.validations__idmap VALUES (7,23)".format(self.dst))
+        self.assertEqual(o19etl.width_problems(*args, archive_schema=self.dst), [])
+
+    def test_audit_log_resume_and_final_verification_cover_all_ranges(self):
+        for schema in (self.src, self.dst):
+            self.q("CREATE TABLE {0}.log (id BIGINT PRIMARY KEY, data TEXT)".format(schema))
+        self.q("INSERT INTO {0}.log VALUES (-1, NULL), (0,'first'), (49998,'edge'), (50000,'last')"
+               .format(self.src))
+        src = o19etl.introspect_columns(self.q, self.src)
+        dst = o19etl.introspect_columns(self.q, self.dst)
+        entry, _ = o19etl.effective_entry("log", o19import.o19map_schema.TABLES["log"], src["log"])
+        state = {}
+        progress = {"tables": {"log": state}}
+        query = o19import.make_etl_query(self.base)
+
+        def interrupted(sql):
+            if " JOIN " in sql and "s.`id` > 49998" in sql:
+                raise o19etl.QueryError("ERROR 1030: Got error 168 from InnoDB")
+            return query(sql)
+
+        run = SimpleNamespace(query=interrupted, plain=self.q, src=self.src, dst=self.dst, arch=self.src,
+                              state_dir=self.temp.name, progress=progress, counts={"copy": 0},
+                              seed_group=set(), admin_user=None, admin_pn=None,
+                              src_info=src, diagnostics=self.diagnostics())
+        with self.assertRaisesRegex(o19etl.QueryError, r"log \(id 49999\.\.50000\).*1030.*168"):
+            o19etl.etl_copy_table(run, "log", entry, state, dst["log"], set())
+        self.assertEqual(o19etl.load_progress(self.temp.name)["tables"]["log"], {"started": True, "done_through": 49998})
+        failed, = self.events()
+        self.assertEqual((failed["phase"], failed["operation"], failed["checkpoint_through"]),
+                         ("P4", "verify copied values before checkpoint", 49998))
+        self.assertEqual(failed["source_column_by_target"], {"id": "id", "data": "data"})
+        run.query = query
+        run.diagnostics = self.diagnostics(verbose=True, resume=True)
+        o19etl.etl_copy_table(run, "log", entry, state, dst["log"], set())
+        self.assertTrue(state["done"])
+        retried = [e for e in self.events() if e["event"] == "started" and "first_id" in e]
+        self.assertEqual([e["operation"] for e in retried], ["clear unconfirmed range on resume", "insert copied rows",
+                                                              "verify copied values before checkpoint"])
+        self.assertTrue(all(e["resume"] and e["first_id"] == 49999 and e["last_id"] == 50000 for e in retried))
+        args = self.src, self.dst, src, dst
+        self.assertEqual(o19etl.copy_content_parity(query, *args)[1], [])
+        ok, bad = o19etl.copy_content_parity(interrupted, *args, diagnostics=run.diagnostics)
+        self.assertFalse(ok)
+        self.assertRegex(bad[0], r"id 49999\.\.50000.*1030.*168")
+        final = self.events()[-1]
+        self.assertEqual((final["phase"], final["operation"], final["event"], final["engine_errno"]),
+                         ("P7", "compare copied values", "failed", 168))
+        # Same row count, but one changed value and one missing twin.
+        self.q("UPDATE {0}.log SET data='changed' WHERE id=49998; "
+               "UPDATE {0}.log SET id=50001 WHERE id=50000".format(self.dst))
+        details = []
+        ok, bad = o19etl.copy_content_parity(query, *args, details=details)
+        self.assertFalse(ok)
+        self.assertIn("log: 2 copied row(s)", bad[0])
+        self.assertIn("id=49998", details[0])
+        self.assertIn("id=50000", details[1])
+
+        def blocked_detail(sql):
+            if " JOIN " in sql and " LIMIT " in sql and not sql.startswith("SELECT COUNT("):
+                raise o19etl.QueryError("ERROR 1030 (HY000): Got error 168 from InnoDB")
+            return query(sql)
+
+        missing_details = []
+        self.assertEqual(o19etl.copy_content_parity(blocked_detail, *args, details=missing_details,
+                                                   diagnostics=run.diagnostics)[1], bad)
+        self.assertTrue(all("keys unavailable" in line for line in missing_details))
+        failed_details = [e for e in self.events() if e.get("operation") == "collect mismatch details"
+                          and e["event"] == "failed"]
+        self.assertEqual([(e["first_id"], e["engine_errno"]) for e in failed_details], [(-1, 168), (49999, 168)])
+
+    def test_hrm_and_chart_file_ownership_use_exact_linux_names(self):
+        for schema, table, charset in ((self.src, "hrmDOCUMENT", "latin1"), (self.dst, "HRMDocument", "utf8mb4")):
+            self.q(f"CREATE TABLE `{schema}`.`{table}` (id INT PRIMARY KEY, reportFile VARCHAR(255)) "
+                   f"DEFAULT CHARSET={charset} COLLATE={charset}_{'swedish_ci' if charset == 'latin1' else 'general_ci'}")
+            self.q(f"INSERT INTO `{schema}`.`{table}` VALUES "
+                   "(1, '/HRM/A/café.hl7'), (2, '/HRM/a/café.hl7'), "
+                   "(3, '/2010/Report.hl7'), (4, '/2020/report.hl7'), "
+                   "(5, '/2012/Cafe.hl7'), (6, '/2013/Café.hl7')")
+        self.assertEqual(self.q(o19docs.hrm_basename_twins_sql(self.dst)), [["café.hl7", "2"]])
+        problems = o19docs.source_hrm_basename_problems(self.q, self.src, "hrmDOCUMENT", self.dst)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("'café.hl7': 2 distinct source paths", problems[0])
+
+        self.q(f"CREATE TABLE `{self.dst}`.document (docfilename VARCHAR(255)) "
+               "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci")
+        self.q(f"INSERT INTO `{self.dst}`.document VALUES "
+               "(NULL), (''), (' '), ('Resume.pdf'), ('resume.pdf'), ('résumé.pdf'), ('resume.pdf ')")
+        self.assertEqual(o19docs.claimed_document_names(self.q, self.dst),
+                         {" ", "Resume.pdf", "resume.pdf", "résumé.pdf", "resume.pdf "})
+
+    def test_document_notice_resumes_and_preserves_exact_document_parity(self):
+        for schema in (self.src, self.dst):
+            self.q("CREATE TABLE {0}.document (document_no INT PRIMARY KEY, docfilename VARCHAR(255), "
+                   "contenttype VARCHAR(255), number_of_pages INT, docdesc VARCHAR(255)); "
+                   "INSERT INTO {0}.document VALUES(1,'present.pdf','application/pdf',2,'Original'), "
+                   "(9,'source-scan.tiff','image/tiff',6,'Historic scan')".format(o19etl.ident(schema)))
+        self.q("CREATE TABLE {0}.HRMDocument (id INT PRIMARY KEY, reportFile VARCHAR(255)); "
+               "CREATE TABLE {0}.eform (fid INT PRIMARY KEY, form_name VARCHAR(255), form_html TEXT)"
+               .format(o19etl.ident(self.dst)))
+        state_dir = Path(self.temp.name, "state")
+        state_dir.mkdir()
+        documents_root = Path(self.temp.name, "documents")
+        ctx_root = documents_root / o19docs.TARGET_CTX
+        ctx_root.mkdir(parents=True)
+        archive = make_tar(str(Path(self.temp.name, "source.tar.gz")),
+                           {"document/present.pdf": "Original synthetic source bytes"})
+        ctx = {"state_dir": str(state_dir), "state": {"phases": {}}, "query": self.q,
+               "documents_root": str(documents_root), "documents": archive,
+               "accepted": [], "dev_target": True, "target_db": self.dst,
+               "archive_schema": self.src + "_archive"}
+        with patch.object(o19import, "STAGING_SCHEMA", self.src):
+            with self.assertRaises(SystemExit):
+                o19docs.run_docs(ctx)
+            ctx["accepted"] = [o19docs.MISSING_DOCUMENTS_ACCEPT]
+            original_path = ctx_root / "document" / "source-scan.tiff"
+            original_path.write_bytes(b"Recovered file")
+            with self.assertRaises(SystemExit):
+                o19docs.run_docs(ctx)
+            self.assertEqual(original_path.read_bytes(), b"Recovered file")
+            original_path.unlink()
+            o19docs.run_docs(ctx)
+            notice = ctx_root / "document" / o19docs.placeholder_name(9)
+            inode = notice.stat().st_ino
+            ctx["state"]["phases"]["documents"]["status"] = "in-progress"
+            o19docs.run_docs(ctx)
+            self.assertEqual(notice.stat().st_ino, inode)
+
+        name = o19docs.placeholder_name(9)
+        values = self.q("SELECT docfilename, contenttype, number_of_pages, docdesc "
+                        "FROM {0}.document ORDER BY document_no".format(o19etl.ident(self.dst)))
+        self.assertEqual(values, [["present.pdf", "application/pdf", "2", "Original"],
+                                  [name, "application/pdf", "1", "Historic scan"]])
+        self.assertEqual((ctx_root / "document" / "present.pdf").read_text(),
+                         "Original synthetic source bytes")
+        self.assertTrue(o19docs.is_placeholder(str(notice)))
+        self.assertIn("Source document unavailable", notice.read_bytes().decode("ascii"))
+        self.assertEqual(ctx["state"]["phases"]["documents"]["placeholders"], 1)
+        self.assertIn("source-scan.tiff", (state_dir / "documents-details.txt").read_text())
+
+        overrides = {"document": (o19docs.placeholder_predicate([9], "s"),
+                                  o19docs.placeholder_values("s"))}
+        source_columns = o19etl.introspect_columns(self.q, self.src)
+        target_columns = o19etl.introspect_columns(self.q, self.dst)
+        args = self.q, self.src, self.dst, source_columns, target_columns
+        ok, bad = o19etl.copy_content_parity(*args, post_copy=overrides)
+        self.assertEqual(bad, [])
+        self.assertIn("document (copy): copied values and the documented post-copy changes match", ok)
+        self.q("UPDATE {0}.document SET docdesc='Changed' WHERE document_no=9"
+               .format(o19etl.ident(self.dst)))
+        _ok, bad = o19etl.copy_content_parity(*args, post_copy=overrides)
+        self.assertTrue(any("document: 1 copied row(s)" in finding for finding in bad))
+
+        notice.write_bytes(b"Something else")
+        problems, _lines, _private = o19docs.reconcile(
+            self.q, self.dst, str(ctx_root), {"present.pdf"}, placeholders={9: "source-scan.tiff"})
+        self.assertTrue(any("differs from the generated notice" in problem for problem in problems))
 
     def test_plain_and_etl_queries_pin_utc_for_temporal_conversions(self):
         base = self.base + ["--init-command=SET time_zone='+05:30'"]

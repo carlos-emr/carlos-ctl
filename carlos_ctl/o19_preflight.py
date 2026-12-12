@@ -39,10 +39,12 @@ arguments, unreadable file, database error) — never confused with a
 verdict. Blocker classes this mode can acknowledge (--accept, repeatable):
 archived-forms, unknown-as-archive, olis-gone, dropped-columns,
 carry-credentials (B9 — live OAuth consumer secrets or signing keys the
-copy would carry verbatim; rotate or verify them before go-live) and
-charset-repair (double-encoded text repaired per row on the copy; B8 is
-the neighbouring HARD stop for text that does not round-trip, which no
-flag clears). The
+copy would carry verbatim; rotate or verify them before go-live),
+charset-repair (apply a lossless repair per value),
+keep-unrepairable-text (carry the source text when a repair cannot be
+verified), and appointment-status-codes (carry a clinic's own meaning for
+a status code CARLOS defines, or a code differing from one only by
+letter case). The
 remaining import-side sign-offs belong to phases this mode never runs.
 The JSON report (--json) is the machine contract.
 
@@ -71,7 +73,7 @@ import subprocess
 import sys
 
 # === BEGIN GENERATED DATA (generate_manifests.py) ===
-SCHEMA_MAP_VERSION = 'o19map-8+3dce0b8d'
+SCHEMA_MAP_VERSION = 'o19map-9+be2bc4fd'
 O19_PROFILE = 'on'
 SUPPORTED_PROVINCES = ['on', 'bc']
 REQUIRED_TABLES = [
@@ -228,7 +230,7 @@ KNOWN_TABLES = {
     'OcanStaffForm': 'archive',
     'OcanStaffFormData': 'archive',
     'OcanSubmissionLog': 'archive',
-    'OscarCode': 'reference',
+    'OscarCode': 'merge',
     'OscarJob': 'reference',
     'OscarJobType': 'reference',
     'PHRVerification': 'archive',
@@ -485,9 +487,9 @@ KNOWN_TABLES = {
     'hsfo_patient': 'archive',
     'hsfo_recommit_schedule': 'copy',
     'hsfo_system': 'archive',
-    'icd10': 'reference',
-    'icd9': 'reference',
-    'ichppccode': 'reference',
+    'icd10': 'merge',
+    'icd9': 'merge',
+    'ichppccode': 'merge',
     'immunizations': 'copy',
     'incident': 'archive',
     'incomingLabRules': 'copy',
@@ -576,7 +578,7 @@ KNOWN_TABLES = {
     'measurementCSSLocation': 'copy',
     'measurementGroup': 'merge',
     'measurementGroupStyle': 'merge',
-    'measurementMap': 'reference',
+    'measurementMap': 'merge',
     'measurementType': 'merge',
     'measurementTypeDeleted': 'copy',
     'measurements': 'copy',
@@ -739,6 +741,10 @@ B3_FLAGGED_COLUMNS = {
             "`fileSignature` IS NOT NULL AND `fileSignature` <> ''",
     },
     'drugs': {
+        'dispensingUnits':
+            "`dispensingUnits` IS NOT NULL AND `dispensingUnits` <> ''",
+    },
+    'favorites': {
         'dispensingUnits':
             "`dispensingUnits` IS NOT NULL AND `dispensingUnits` <> ''",
     },
@@ -917,8 +923,66 @@ LEGACY_PREVENTION_TYPES = [
     'dTap',
     'fIPV',
 ]
+APPOINTMENT_STATUS_RULES = {
+    'columns': [
+        'status',
+        'description',
+        'color',
+        'icon',
+        'active',
+        'short_letter_colour',
+        'short_letters',
+    ],
+    'stock': [
+        ['B', 'Billed', '#3ea4e1', 'billed.gif', 1, 0, 'BILL'],
+        ['B', 'Billed', '#3ea4e1', 'billed.gif', 1, None, None],
+        ['C', 'Cancelled', '#999999', 'cancel.gif', 1, 0, 'CAN'],
+        ['C', 'Cancelled', '#999999', 'cancel.gif', 1, None, None],
+        ['E', 'Empty Room', '#FFFF33', 'empty.gif', 1, 0, 'EmpRm'],
+        ['E', 'Empty Room', '#FFFF33', 'empty.gif', 1, None, None],
+        ['H', 'Here', '#00ee00', 'here.gif', 1, 0, 'HERE'],
+        ['H', 'Here', '#00ee00', 'here.gif', 1, None, None],
+        ['N', 'No Show', '#cccccc', 'noshow.gif', 1, 0, 'NOSHO'],
+        ['N', 'No Show', '#cccccc', 'noshow.gif', 1, None, None],
+        ['P', 'Picked', '#FFBBFF', 'picked.gif', 1, 0, 'PICK'],
+        ['P', 'Picked', '#FFBBFF', 'picked.gif', 1, None, None],
+        ['T', 'Daysheet Printed', '#FDFEC7', 'todo.gif', 1, 0, 'DSPrt'],
+        ['T', 'Daysheet Printed', '#FDFEC7', 'todo.gif', 1, None, None],
+        ['a', 'Customized 1', '#897DF8', '1.gif', 1, 0, 'CUST1'],
+        ['a', 'Customized 1', '#897DF8', '1.gif', 1, None, None],
+        ['b', 'Customized 2', '#897DF8', '2.gif', 1, 0, 'CUST2'],
+        ['b', 'Customized 2', '#897DF8', '2.gif', 1, None, None],
+        ['c', 'Customized 3', '#897DF8', '3.gif', 0, 0, 'CUST3'],
+        ['c', 'Customized 3', '#897DF8', '3.gif', 0, None, None],
+        ['d', 'Customized 4', '#897DF8', '4.gif', 1, 0, 'CUST4'],
+        ['d', 'Customized 4', '#897DF8', '4.gif', 1, None, None],
+        ['e', 'Customized 5', '#897DF8', '5.gif', 1, 0, 'CUST5'],
+        ['e', 'Customized 5', '#897DF8', '5.gif', 1, None, None],
+        ['f', 'Custumized 6', '#897DF8', '6.gif', 0, None, None],
+        ['t', 'To Do', '#FDFEC7', 'starbill.gif', 1, 0, 'TODO'],
+        ['t', 'To Do', '#FDFEC7', 'starbill.gif', 1, None, None],
+    ],
+    'carlos': [
+        'B',
+        'C',
+        'E',
+        'H',
+        'N',
+        'P',
+        'T',
+        'a',
+        'b',
+        'c',
+        'd',
+        'e',
+        'f',
+        'h',
+        't',
+    ],
+    'carlos_added': ['f', 'h'],
+}
 PROFILE_BC = {
-    'SCHEMA_MAP_VERSION': 'o19map-8+783f30f4',
+    'SCHEMA_MAP_VERSION': 'o19map-9+958f564b',
     'O19_PROFILE': 'bc',
     'PATIENT_DATA_TABLES': [
         'DrugDispensing',
@@ -1055,7 +1119,7 @@ PROFILE_BC = {
         'OcanStaffForm': 'archive',
         'OcanStaffFormData': 'archive',
         'OcanSubmissionLog': 'archive',
-        'OscarCode': 'reference',
+        'OscarCode': 'merge',
         'OscarJob': 'reference',
         'OscarJobType': 'reference',
         'PHRVerification': 'archive',
@@ -1331,9 +1395,9 @@ PROFILE_BC = {
         'hsfo_patient': 'archive',
         'hsfo_recommit_schedule': 'copy',
         'hsfo_system': 'archive',
-        'icd10': 'reference',
-        'icd9': 'reference',
-        'ichppccode': 'reference',
+        'icd10': 'merge',
+        'icd9': 'merge',
+        'ichppccode': 'merge',
         'immunizations': 'copy',
         'incident': 'archive',
         'incomingLabRules': 'copy',
@@ -1422,7 +1486,7 @@ PROFILE_BC = {
         'measurementCSSLocation': 'copy',
         'measurementGroup': 'merge',
         'measurementGroupStyle': 'merge',
-        'measurementMap': 'reference',
+        'measurementMap': 'merge',
         'measurementType': 'merge',
         'measurementTypeDeleted': 'copy',
         'measurements': 'copy',
@@ -1602,6 +1666,10 @@ PROFILE_BC = {
             'dispensingUnits':
                 "`dispensingUnits` IS NOT NULL AND `dispensingUnits` <> ''",
         },
+        'favorites': {
+            'dispensingUnits':
+                "`dispensingUnits` IS NOT NULL AND `dispensingUnits` <> ''",
+        },
     },
     'CHARSET_SCAN': {
         'appointment': ['reason', 'notes', 'name'],
@@ -1653,6 +1721,886 @@ PROFILE_BC = {
 PROFILES = {'bc': PROFILE_BC}
 # === END GENERATED DATA ===
 
+# === BEGIN GENERATED SCHEMA PATCHES (generate_manifests.py) ===
+#: Dated OSCAR schema scripts and the tables (`table`) and columns
+#: (`table.column`) each one left, lower-cased: (script, origin,
+#: province, objects). origin 'oscar' is a script of the OSCAR 19
+#: commit a7900d569d3f; 'later' is one only
+#: the later lines CARLOS inherited carry (upstream `stable`,
+#: Open-O), never credited with an object an OSCAR 19 install
+#: creates itself. province is '' for every province. A script
+#: that left nothing visible, or whose objects a later one removed,
+#: is only counted (SCHEMA_PATCH_UNMARKED). Read by
+#: check_source_fingerprint.
+SCHEMA_PATCH_UNMARKED = 258
+SCHEMA_PATCHES = (
+    ('update-2006-12-05.sql', 'oscar', '', (
+        'formrourke2006.p1_signature2w', 'formrourke2006.p1_signature1w',
+        'formrourke2006.p1_signature1m', 'formrourke2006.p2_signature6m',
+    )),
+    ('update-2007-01-04.sql', 'oscar', '', ('formrhimmuneglobulin',)),
+    ('update-2007-01-07.sql', 'oscar', '', ('reporttemplates',)),
+    ('update-2007-01-17.sql', 'oscar', 'bc', (
+        'formbcbirthsummo.pplos', 'formbcbirthsummo.admisdatetime',
+        'formbcbirthsummo.dischargedatetime',
+    )),
+    ('update-2007-01-29.sql', 'oscar', '', (
+        'rschedule.id', 'rschedule.status', 'scheduledate.id',
+        'scheduledate.status',
+    )),
+    ('update-2007-04-13.sql', 'oscar', '', (
+        'drugs.dosage', 'favorites.dosage', 'drugs.custom_instructions',
+        'favorites.custom_instructions',
+    )),
+    ('update-2007-04-30.sql', 'oscar', '', ('reporttemplates.templatexml',)),
+    ('update-2007-05-29.sql', 'oscar', 'on', (
+        'billing_on_favourite.deleted',
+    )),
+    ('update-2007-06-11.sql', 'oscar', 'on', ('ctl_billingtype',)),
+    ('update-2007-06-26.sql', 'oscar', 'bc', (
+        'formbcnewborn.pg1_bloodrh', 'formbcnewborn.pg1_delromdonormilk',
+    )),
+    ('update-2007-07-13.sql', 'oscar', '', (
+        'hl7textinfo', 'hl7textmessage', 'oscarkeys', 'publickeys',
+    )),
+    ('update-2007-07-17.sql', 'oscar', '', ('formconsult',)),
+    ('update-2007-07-25.sql', 'oscar', '', ('gstcontrol',)),
+    ('update-2007-08-01.sql', 'oscar', '', (
+        'waitinglist.id', 'waitinglist.is_history', 'waitinglistname.group_no',
+        'waitinglistname.provider_no', 'waitinglistname.create_date',
+        'waitinglistname.is_history',
+    )),
+    ('update-2007-08-15.sql', 'oscar', '', ('issuegroup', 'issuegroupissues')),
+    ('update-2007-08-16(2).sql', 'oscar', '', (
+        'measurementsext', 'measurementmap', 'incominglabrules',
+    )),
+    ('update-2007-08-16.sql', 'oscar', 'on', ('formlabreq07',)),
+    ('update-2007-09-18.sql', 'oscar', '', ('demographic_merged',)),
+    ('update-2007-10-09.sql', 'oscar', '', (
+        'hl7textmessage.fileuploadcheck_id',
+    )),
+    ('update-2007-10-16(2).sql', 'oscar', '', ('billingservice.gstflag',)),
+    ('update-2007-10-16.sql', 'oscar', '', (
+        'formconsult.t_name2', 'formconsult.consulttime',
+    )),
+    ('update-2007-10-23.sql', 'oscar', '', ('appointment.updatedatetime',)),
+    ('update-2007-10-29.sql', 'oscar', '', (
+        'demographic.alias', 'demographic.previousaddress',
+        'demographic.children', 'demographic.sourceofincome',
+        'demographic.citizenship', 'demographic.sin',
+    )),
+    ('update-2007-12-20.sql', 'oscar', '', ('hash_audit',)),
+    ('update-2008-01-15(2).sql', 'oscar', '', ('study.current1',)),
+    ('update-2008-01-15.sql', 'oscar', '', ('oscarcommlocations.current1',)),
+    ('update-2008-01-16.sql', 'oscar', '', ('providerbillcenter',)),
+    ('update-2008-01-28.sql', 'oscar', 'on', (
+        'billing_on_cheader1.comment1', 'billing_on_cheader1.timestamp1',
+    )),
+    ('update-2008-01-29.sql', 'oscar', '', ('studylogin.current1',)),
+    ('update-2008-01-30.sql', 'oscar', '', ('document.public1',)),
+    ('update-2008-02-21.sql', 'oscar', 'bc', ('formbcar2007',)),
+    ('update-2008-03-03.sql', 'oscar', '', ('provider_facility',)),
+    ('update-2008-03-06.sql', 'oscar', '', ('tickler.program_id',)),
+    ('update-2008-03-07.sql', 'oscar', '', ('document.program_id',)),
+    ('update-2008-03-10.sql', 'oscar', '', ('relationships.facility_id',)),
+    ('update-2008-03-13.sql', 'oscar', '', ('provider_facility.provider_no',)),
+    ('update-2008-03-16.sql', 'oscar', '', ('formbchp',)),
+    ('update-2008-03-19.sql', 'oscar', '', (
+        'formgrowthchart.date_8', 'formgrowthchart.bmi_14',
+        'formgrowthchart.bmi_21', 'formgrowthchart.bmi_28',
+        'formgrowthchart.bmi_35', 'formgrowthchart.bmi_42',
+    )),
+    ('update-2008-03-24.sql', 'oscar', '', ('formchf',)),
+    ('update-2008-03-31.sql', 'oscar', '', ('user_ds_message_prefs',)),
+    ('update-2008-04-04.sql', 'oscar', '', ('hash_audit.pkid',)),
+    ('update-2008-04-06.sql', 'oscar', 'bc', (
+        'formbcar2007.ar2_epds1', 'formbcar2007.ar2_epds4',
+        'formbcar2007.ar2_epds7', 'formbcar2007.ar2_epds10',
+        'formbcar2007.ar2_tweakw', 'formbcar2007.ar2_tweakk',
+    )),
+    ('update-2008-04-07.sql', 'oscar', '', (
+        'lst_orgcd', 'secrole.description', 'secuserrole',
+        'secobjectname.description', 'secobjectname.orgapplicable',
+    )),
+    ('update-2008-04-22.sql', 'oscar', 'on', (
+        'formlabreq07.fobt_nonccc', 'formlabreq07.fobt_ccc',
+    )),
+    ('update-2008-05-09.sql', 'oscar', '', (
+        'demographic.country_of_origin', 'country_codes',
+    )),
+    ('update-2008-07-09.sql', 'oscar', '', (
+        'drugs.unitname', 'favorites.unitname',
+    )),
+    ('update-2008-08-27.sql', 'oscar', '', ('demographic.newsletter',)),
+    ('update-2008-08-28.sql', 'oscar', '', ('icd10',)),
+    ('update-2008-09-03.sql', 'oscar', '', ('favoritesprivilege',)),
+    ('update-2008-09-07.sql', 'oscar', '', ('provider.practitionerno',)),
+    ('update-2008-11-27.sql', 'oscar', '', ('reporttemplates.type',)),
+    ('update-2008-12-10.sql', 'oscar', '', ('oscar_annotations',)),
+    ('update-2008-12-15.sql', 'oscar', '', (
+        'demographic.title', 'drugs.long_term', 'drugs.past_med',
+        'drugs.patient_compliance', 'drugs.last_refill_date',
+        'favorites.drug_form',
+    )),
+    ('update-2008-12-16.sql', 'oscar', 'bc', ('formbcar2007.ar2_urinecstxt',)),
+    ('update-2009-01-14.sql', 'oscar', 'on', (
+        'formlabreq07.psa_total', 'formlabreq07.psa_free',
+        'formlabreq07.psa_insured', 'formlabreq07.psa_uninsured',
+    )),
+    ('update-2009-01-22.sql', 'oscar', '', (
+        'allergies.start_date', 'document.reviewer', 'document.reviewdatetime',
+        'casemgmt_note_link', 'casemgmt_note_ext',
+    )),
+    ('update-2009-01-26.sql', 'oscar', 'on', (
+        'formlabreq07.copy2clinician', 'formlabreq07.copylname',
+        'formlabreq07.copyfname', 'formlabreq07.copyaddress',
+    )),
+    ('update-2009-02-19.sql', 'oscar', '', ('document.source',)),
+    ('update-2009-02-20.sql', 'oscar', '', ('flowsheet_customization',)),
+    ('update-2009-02-23.sql', 'oscar', '', (
+        'demographic.official_lang', 'demographic.spoken_lang',
+        'drugs.outside_provider_name', 'drugs.outside_provider_ohip',
+        'drugs.written_date',
+    )),
+    ('update-2009-02-25.sql', 'oscar', '', ('allergies.regional_identifier',)),
+    ('update-2009-02-28.sql', 'oscar', '', ('tickler_link',)),
+    ('update-2009-03-02.sql', 'oscar', '', ('prescription.rx_comments',)),
+    ('update-2009-03-05.sql', 'oscar', '', ('labrequestreportlink',)),
+    ('update-2009-03-06.sql', 'oscar', '', ('flowsheet_drug',)),
+    ('update-2009-03-10.sql', 'oscar', '', ('view',)),
+    ('update-2009-03-13.sql', 'oscar', '', ('flowsheet_dx',)),
+    ('update-2009-03-13b.sql', 'oscar', '', (
+        'scheduletemplatecode.bookinglimit',
+    )),
+    ('update-2009-03-14.sql', 'oscar', '', ('document.responsible',)),
+    ('update-2009-03-14b.sql', 'oscar', '', ('radetail.claim_no',)),
+    ('update-2009-03-16.sql', 'oscar', '', ('demographicsets.archive',)),
+    ('update-2009-03-19.sql', 'oscar', '', ('log.demographic_no',)),
+    ('update-2009-06-06.sql', 'oscar', '', (
+        'dsguidelines', 'dsguidelineprovidermap',
+    )),
+    ('update-2009-06-08.sql', 'oscar', '', (
+        'billingperclimit.effective_date',
+    )),
+    ('update-2009-06-12.sql', 'oscar', '', (
+        'billingservice.termination_date',
+    )),
+    ('update-2009-06-15.sql', 'oscar', '', ('log.data',)),
+    ('update-2009-07-02.sql', 'oscar', '', (
+        'provider.signed_confidentiality',
+    )),
+    ('update-2009-07-31.sql', 'oscar', 'bc', ('billingmaster.wcb_id',)),
+    ('update-2009-08-20.sql', 'oscar', '', ('dx_associations',)),
+    ('update-2009-08-20b.sql', 'oscar', '', ('dxresearch.association',)),
+    ('update-2009-10-02.sql', 'oscar', '', ('site', 'providersite')),
+    ('update-2009-10-22.sql', 'oscar', '', (
+        'drugs.archived_reason', 'drugs.archived_date',
+        'drugs.hide_from_drug_profile',
+    )),
+    ('update-2010-02-01.sql', 'oscar', '', ('drugs.special_instruction',)),
+    ('update-2010-02-25.sql', 'oscar', '', ('demographic.anonymous',)),
+    ('update-2010-03-26.sql', 'oscar', '', ('integratorcontrol',)),
+    ('update-2010-03-30.sql', 'oscar', '', ('drugs.custom_note',)),
+    ('update-2010-04-29.sql', 'oscar', '', (
+        'eform.patient_independent', 'eform_data.patient_independent',
+    )),
+    ('update-2010-05-05.sql', 'oscar', '', ('document.number_of_pages',)),
+    ('update-2010-05-21.sql', 'oscar', '', (
+        'professionalspecialists.lastupdated',
+    )),
+    ('update-2010-06-02.sql', 'oscar', '', ('other_id',)),
+    ('update-2010-06-04.sql', 'oscar', '', ('queue', 'queue_document_link')),
+    ('update-2010-06-16.sql', 'oscar', '', (
+        'publickeys.matchingprofessionalspecialistid',
+    )),
+    ('update-2010-06-21.sql', 'oscar', '', ('program.sitespecificfield',)),
+    ('update-2010-06-25.sql', 'oscar', '', (
+        'hl7textmessage.servicename', 'hl7textmessage.created',
+        'professionalspecialists.edataurl',
+        'professionalspecialists.edataoscarkey',
+        'professionalspecialists.edataservicekey', 'publickeys.privatekey',
+    )),
+    ('update-2010-06-29-2.sql', 'oscar', '', (
+        'gstcontrol.id', 'billingperclimit.id',
+    )),
+    ('update-2010-09-05.sql', 'oscar', '', ('providerpreference',)),
+    ('update-2010-10-07.sql', 'oscar', '', (
+        'demographic.lastupdateuser', 'demographic.lastupdatedate',
+        'appointment.lastupdateuser', 'demographicarchive', 'providerarchive',
+        'appointmentarchive',
+    )),
+    ('update-2010-10-20.sql', 'oscar', '', (
+        'providerpreferenceappointmentscreenform',
+        'providerpreferenceappointmentscreeneform',
+    )),
+    ('update-2010-11-04.sql', 'oscar', '', ('document.appointment_no',)),
+    ('update-2010-11-06.sql', 'oscar', '', ('queue_document_link.status',)),
+    ('update-2010-11-10-2.sql', 'oscar', '', ('eyeform',)),
+    ('update-2010-11-12.1.sql', 'oscar', '', (
+        'professionalspecialists.annotation',
+        'consultationrequests.followupdate',
+    )),
+    ('update-2010-11-12.sql', 'oscar', '', (
+        'demographic.roster_date', 'demographicarchive.roster_date',
+    )),
+    ('update-2010-11-30.sql', 'oscar', '', (
+        'site.providerid_from', 'site.providerid_to',
+        'consultationrequests.site_name',
+    )),
+    ('update-2010-12-01.sql', 'oscar', '', ('formrourke2009',)),
+    ('update-2011-01-18.sql', 'oscar', '', ('consultationrequestext',)),
+    ('update-2011-02-15.sql', 'oscar', '', ('casemgmt_note.appointmentno',)),
+    ('update-2011-02-22.sql', 'oscar', '', ('measurements.appointmentno',)),
+    ('update-2011-03-10.sql', 'oscar', '', ('eyeformconsultationreport',)),
+    ('update-2011-03-15.sql', 'oscar', '', (
+        'providerpreference.defaultdonotdeletebilling',
+        'providerpreference.defaultdxcode',
+    )),
+    ('update-2011-03-22.sql', 'oscar', '', (
+        'eyeformfollowup', 'eyeformprocedurebook', 'eyeformtestbook',
+        'eyeformocularprocedure', 'eyeformspecshistory', 'eyeformmacro',
+    )),
+    ('update-2011-04-01.sql', 'oscar', '', ('demographiccontact', 'contact')),
+    ('update-2011-04-11.1.sql', 'oscar', '', ('ctl_billingservice.id',)),
+    ('update-2011-04-15.sql', 'oscar', '', (
+        'providerpreferenceappointmentscreenquicklink',
+        'providerpreference.appointmentscreenlinknamedisplaylength',
+    )),
+    ('update-2011-04-20.1.sql', 'oscar', '', ('scheduletemplatecode.id',)),
+    ('update-2011-04-21.sql', 'oscar', '', (
+        'appointment.urgency', 'appointmentarchive.urgency',
+    )),
+    ('update-2011-04-29.sql', 'oscar', '', ('drugs.non_authoritative',)),
+    ('update-2011-05-09.sql', 'oscar', '', ('allergies.life_stage',)),
+    ('update-2011-05-10.sql', 'oscar', '', ('drugs.pickup_datetime',)),
+    ('update-2011-05-11.sql', 'oscar', '', (
+        'pharmacyinfo.servicelocationidentifier',
+    )),
+    ('update-2011-05-16.sql', 'oscar', '', ('appointmenttype',)),
+    ('update-2011-05-24.sql', 'oscar', '', ('drugreason',)),
+    ('update-2011-05-26.sql', 'oscar', '', (
+        'drugs.etreatmenttype', 'formrourke2009.p2_choking6mnotdiscussed',
+        'formrourke2009.p3_liquids9mokconcerns',
+        'formrourke2009.p3_corneal9mnotdiscussed',
+        'formrourke2009.p4_points2wantnotdiscussed',
+        'formrourke2009.p4_nippisingattained',
+    )),
+    ('update-2011-05-30.sql', 'oscar', '', (
+        'facility.enableencountertime',
+        'facility.enableencountertransportationtime',
+        'casemgmt_note.hourofencountertime',
+        'casemgmt_note.minuteofencountertime',
+        'casemgmt_note.hourofenctransportationtime',
+        'casemgmt_note.minuteofenctransportationtime',
+    )),
+    ('update-2011-06-13.sql', 'oscar', '', ('securitytoken',)),
+    ('update-2011-06-17.sql', 'oscar', '', (
+        'drugs.dispense_interval', 'drugs.refill_quantity',
+        'drugs.refill_duration',
+    )),
+    ('update-2011-06-18.sql', 'oscar', '', (
+        'hrmcategory', 'hrmdocument', 'hrmdocumentsubclass',
+        'hrmdocumenttodemographic', 'hrmdocumenttoprovider', 'dataexport',
+    )),
+    ('update-2011-06-19.sql', 'oscar', '', (
+        'demographic.patient_status_date',
+        'demographicarchive.patient_status_date', 'drugs.rxstatus',
+    )),
+    ('update-2011-06-20.sql', 'oscar', '', (
+        'drugs.hide_cpp', 'demographic.roster_termination_date',
+        'demographicarchive.roster_termination_date',
+    )),
+    ('update-2011-06-21.sql', 'oscar', '', (
+        'facility.rxinteractionwarninglevel',
+    )),
+    ('update-2011-06-25.sql', 'oscar', '', (
+        'document_storage', 'demographicarchive.id',
+    )),
+    ('update-2011-06-26.1.sql', 'oscar', '', ('drugs.position',)),
+    ('update-2011-06-27.sql', 'oscar', '', (
+        'document.docclass', 'document.docsubclass', 'ctl_doc_class',
+        'allergies.position',
+    )),
+    ('update-2011-06-29.1.sql', 'oscar', '', (
+        'hrmdocumenttoprovider.viewed', 'hrmdocumentcomment',
+        'hrmproviderconfidentialitystatement',
+    )),
+    ('update-2011-06-29.sql', 'oscar', '', ('casemgmt_note_link.other_id',)),
+    ('update-2011-07-12.sql', 'oscar', '', ('flowsheetusercreated',)),
+    ('update-2011-07-19.sql', 'oscar', '', (
+        'hrmdocument.hrmcategoryid', 'hrmcategory.subclassnamemnemonic',
+    )),
+    ('update-2011-07-26.sql', 'oscar', '', ('issue.sortorderid',)),
+    ('update-2011-07-27.sql', 'oscar', '', (
+        'hrmdocument.sourcefacility', 'providerlabroutingfavorites',
+    )),
+    ('update-2011-08-03.sql', 'oscar', '', ('partial_date',)),
+    ('update-2011-08-04.sql', 'oscar', 'on', (
+        'olissystempreferences.filterpatients',
+    )),
+    ('update-2011-08-11.sql', 'oscar', '', ('demographic.myoscarusername',)),
+    ('update-2011-08-16.sql', 'oscar', '', ('remotedatalog',)),
+    ('update-2011-08-17.sql', 'oscar', '', (
+        'demographicarchive.myoscarusername', 'flowsheet',
+    )),
+    ('update-2011-08-21.sql', 'oscar', '', (
+        'drugs.comment', 'drugs.start_date_unknown',
+    )),
+    ('update-2011-09-28.sql', 'oscar', '', ('demographiccontact.note',)),
+    ('update-2011-10-14.sql', 'oscar', '', (
+        'demographic.roster_termination_reason',
+        'demographicarchive.roster_termination_reason',
+    )),
+    ('update-2011-10-20.sql', 'oscar', 'on', ('formlabreq10',)),
+    ('update-2011-10-21.sql', 'oscar', '', ('phrverification',)),
+    ('update-2011-10-23.sql', 'oscar', '', ('document.sourcefacility',)),
+    ('update-2011-10-24.sql', 'oscar', '', (
+        'appointment.imported_status', 'appointmentarchive.imported_status',
+    )),
+    ('update-2011-11-30.sql', 'oscar', '', (
+        'formrourke2009.p2_fallsokconcerns',
+    )),
+    ('update-2011-12-07.sql', 'oscar', '', ('senttophrtracking',)),
+    ('update-2012-01-11.sql', 'oscar', '', ('prescription.lastupdatedate',)),
+    ('update-2012-01-13.sql', 'oscar', '', ('drugs.lastupdatedate',)),
+    ('update-2012-01-16.sql', 'oscar', '', (
+        'allergies.lastupdatedate', 'allergies.providerno',
+    )),
+    ('update-2012-01-17.sql', 'oscar', '', ('preventions.lastupdatedate',)),
+    ('update-2012-01-19.1.sql', 'oscar', '', (
+        'measurementsdeleted.originalid',
+    )),
+    ('update-2012-01-19.sql', 'oscar', '', ('measurementtype.createdate',)),
+    ('update-2012-02-07.sql', 'oscar', '', ('ocanstaffform.consent',)),
+    ('update-2012-02-16.sql', 'oscar', '', (
+        'doc_category', 'doc_manager', 'uploadfile_from',
+    )),
+    ('update-2012-02-23.sql', 'oscar', '', ('remotereferral',)),
+    ('update-2012-02-28_on.sql', 'oscar', 'on', (
+        'billactivity.id', 'billactivity.sentdate',
+    )),
+    ('update-2012-02-29.1.sql', 'oscar', '', (
+        'demographicsets.id', 'demographicpharmacy.id', 'groupmembers_tbl.id',
+    )),
+    ('update-2012-02-29.2.sql', 'oscar', '', (
+        'measurementgroup.id', 'messagelisttbl.id',
+    )),
+    ('update-2012-02-29.3.sql', 'oscar', '', (
+        'providerarchive.id', 'quicklist.id', 'quicklistuser.id',
+    )),
+    ('update-2012-02-29.4.sql', 'oscar', '', (
+        'recycle_bin.id', 'remoteattachments.id', 'reportagesex.id',
+        'reportprovider.id',
+    )),
+    ('update-2012-02-29.5.sql', 'oscar', '', ('specialistsjavascript.id',)),
+    ('update-2012-02-29.sql', 'oscar', '', (
+        'clinic_location.id', 'ctl_billingservice_premium.id',
+        'ctl_diagcode.id', 'ctl_doctype.id',
+    )),
+    ('update-2012-03-05.sql', 'oscar', '', (
+        'hl7textinfo.filler_order_num', 'hl7textinfo.sending_facility',
+        'hl7handlermshmapping',
+    )),
+    ('update-2012-03-06.1.sql', 'oscar', '', ('hl7textinfo.label',)),
+    ('update-2012-03-06.sql', 'oscar', '', (
+        'log.securityid', 'billingservice.sliflag', 'clinic_nbr',
+    )),
+    ('update-2012-03-08.sql', 'oscar', '', (
+        'cssstyles', 'billingservice.displaystyle',
+    )),
+    ('update-2012-03-12.sql', 'oscar', '', ('appointmentarchive.id',)),
+    ('update-2012-03-15.1.sql', 'oscar', '', ('remoteintegrateddatacopy',)),
+    ('update-2012-03-15.sql', 'oscar', '', ('appointment.creatorsecurityid',)),
+    ('update-2012-03-20.1.sql', 'oscar', '', (
+        'program.enableencountertime',
+        'program.enableencountertransportationtime',
+    )),
+    ('update-2012-03-20.sql', 'oscar', '', ('eyeformmacro.slicode',)),
+    ('update-2012-03-21.sql', 'oscar', '', (
+        'appointmentarchive.creatorsecurityid',
+    )),
+    ('update-2012-03-26.sql', 'oscar', 'on', ('batch_billing',)),
+    ('update-2012-03-27.sql', 'oscar', '', (
+        'appointment.bookingsource', 'appointmentarchive.bookingsource',
+    )),
+    ('update-2012-03-29.sql', 'oscar', '', (
+        'consultationrequests.signature_img',
+        'consultationrequests.letterheadname',
+        'consultationrequests.letterheadaddress',
+        'consultationrequests.letterheadphone',
+        'consultationrequests.letterheadfax',
+    )),
+    ('update-2012-03-30.sql', 'oscar', '', (
+        'demographiccontact.facilityid', 'demographiccontact.creator',
+    )),
+    ('update-2012-04-09.sql', 'oscar', '', ('billing.billingtype',)),
+    ('update-2012-04-11.sql', 'oscar', '', (
+        'program.emailnotificationaddressescsv',
+        'program.lastreferralnotification',
+    )),
+    ('update-2012-04-16.sql', 'oscar', '', ('vacancy_template',)),
+    ('update-2012-04-24.sql', 'oscar', '', (
+        'criteria_type', 'criteria_type_option', 'criteria',
+        'criteria_selection_option', 'vacancy',
+    )),
+    ('update-2012-04-29.sql', 'oscar', '', ('mygroupaccessrestriction',)),
+    ('update-2012-05-06.sql', 'oscar', '', (
+        'vacancy_template.wl_program_id',
+    )),
+    ('update-2012-05-07.1.sql', 'oscar', '', (
+        'tickler_update.assignedto', 'tickler_update.servicedate',
+        'tickler_update.priority',
+    )),
+    ('update-2012-05-07.sql', 'oscar', '', ('tickler_text_suggest',)),
+    ('update-2012-05-08.sql', 'oscar', '', (
+        'professionalspecialists.referralno',
+    )),
+    ('update-2012-05-09-bc_only.sql', 'oscar', 'bc', (
+        'billingreferral.country',
+    )),
+    ('update-2012-05-09.sql', 'oscar', '', ('episode',)),
+    ('update-2012-05-18.sql', 'oscar', '', ('billing_on_payment',)),
+    ('update-2012-05-21.1.sql', 'oscar', '', ('formonarenhanced',)),
+    ('update-2012-05-29.sql', 'oscar', '', (
+        'vacancy.id', 'vacancy.templateid', 'vacancy.dateclosed',
+        'vacancy.reasonclosed', 'vacancy.emailnotificationaddressescsv',
+    )),
+    ('update-2012-05-30-hsfo2.sql', 'oscar', '', (
+        'form_hsfo2_visit', 'hsfo2_patient', 'hsfo2_system',
+        'hsfo_recommit_schedule',
+    )),
+    ('update-2012-06-07.sql', 'oscar', '', ('pagemonitor',)),
+    ('update-2012-06-08.sql', 'oscar', '', ('formonarenhanced.episodeid',)),
+    ('update-2012-06-13.sql', 'oscar', '', (
+        'formonarenhanced.pg1_labcustom1label',
+        'formonarenhanced.pg1_labcustom2result',
+        'formonarenhanced.pg1_labcustom4label',
+        'formonarenhanced.ar2_labcustom1result',
+        'formonarenhanced.ar2_labcustom3label',
+        'formonarenhanced.ar2_labcustom4result',
+    )),
+    ('update-2012-06-14.sql', 'oscar', '', (
+        'formonarenhanced.pg1_geneticd1', 'formonarenhanced.pg1_geneticd2',
+        'episode.notes',
+    )),
+    ('update-2012-06-19.sql', 'oscar', '', (
+        'formonarenhanced.pg1_year11', 'formonarenhanced.pg1_length11',
+        'formonarenhanced.pg1_ass11', 'formonarenhanced.pg1_oh_gest12',
+        'formonarenhanced.pg1_svb12', 'formonarenhanced.pg1_comments2ar1',
+    )),
+    ('update-2012-06-22.sql', 'oscar', '', ('borntransmissionlog',)),
+    ('update-2012-06-23.sql', 'oscar', '', (
+        'formonarenhanced.pg2_date55', 'formonarenhanced.pg2_gest58',
+        'formonarenhanced.pg2_wt61', 'formonarenhanced.pg2_fhr64',
+        'formonarenhanced.pg2_urinegl67', 'formonarenhanced.pg2_comments70',
+    )),
+    ('update-2012-06-26.sql', 'oscar', '', (
+        'providerpreference.erxenabled', 'providerpreference.erx_sso_url',
+        'providerpreference.erxusername', 'providerpreference.erxpassword',
+        'providerpreference.erxfacility', 'providerpreference.erxtrainingmode',
+    )),
+    ('update-2012-06-29.sql', 'oscar', '', (
+        'vacancy.wlprogramid', 'vacancy.datecreated',
+    )),
+    ('update-2012-07-06.sql', 'oscar', '', ('mygroup.default_billing_form',)),
+    ('update-2012-07-10.sql', 'oscar', '', ('formonarenhanced.sent_to_born',)),
+    ('update-2012-07-11.sql', 'oscar', '', ('pagemonitor.pageid',)),
+    ('update-2012-07-18.sql', 'oscar', '', (
+        'providerpreference.encryptedmyoscarpassword',
+    )),
+    ('update-2012-07-19.sql', 'oscar', '', ('printresourcelog',)),
+    ('update-2012-07-26.sql', 'oscar', '', (
+        'eyeform_macro_def', 'eyeform_macro_billing',
+    )),
+    ('update-2012-08-09.sql', 'oscar', '', ('formintakehx',)),
+    ('update-2012-08-23.sql', 'oscar', 'on', ('billing_on_premium',)),
+    ('update-2012-09-18.sql', 'oscar', '', ('formcounseling',)),
+    ('update-2012-09-28.sql', 'oscar', '', ('formnoshowpolicy',)),
+    ('update-2012-10-01.sql', 'oscar', '', (
+        'studydata.keyname', 'providerstudy',
+    )),
+    ('update-2012-10-17.sql', 'oscar', '', ('workflow',)),
+    ('update-2012-10-19.sql', 'oscar', '', ('formselfassessment',)),
+    ('update-2012-10-22.sql', 'oscar', 'on', ('frm_labreq_preset',)),
+    ('update-2012-10-23.sql', 'oscar', 'on', (
+        'formlabreq10.patientchartno', 'formlabreq07.patientchartno',
+    )),
+    ('update-2012-10-25.sql', 'oscar', 'on', ('formpositionhazard',)),
+    ('update-2012-10-31.sql', 'oscar', '', ('validations.maxvalue1',)),
+    ('update-2012-11-09.sql', 'oscar', '', (
+        'vacancy.vacancyname', 'vacancy_client_match',
+    )),
+    ('update-2012-11-14.sql', 'oscar', '', ('oscarcode',)),
+    ('update-2012-12-01.sql', 'oscar', '', (
+        'demographiccontact.consenttocontact', 'demographiccontact.active',
+    )),
+    ('update-2012-12-16.sql', 'oscar', '', (
+        'institution', 'department', 'institutiondepartment',
+    )),
+    ('update-2012-12-18.sql', 'oscar', '', ('casemgmt_note_lock',)),
+    ('update-2012-12-23.sql', 'oscar', '', ('facility.enablephoneencounter',)),
+    ('update-2012-12-31.sql', 'oscar', '', (
+        'client_referral.select_vacancy',
+    )),
+    ('update-2013-01-10.sql', 'oscar', '', (
+        'professionalspecialists.institutionid',
+        'professionalspecialists.departmentid',
+    )),
+    ('update-2013-01-15.1.sql', 'oscar', '', ('facility.registrationintake',)),
+    ('update-2013-01-15.sql', 'oscar', '', ('client_referral.vacancy_id',)),
+    ('update-2013-01-29.sql', 'oscar', '', ('facility.displayallvacancies',)),
+    ('update-2013-01-30.1.sql', 'oscar', '', (
+        'vacancy_client_match.proportion',
+    )),
+    ('update-2013-01-30.sql', 'oscar', '', ('default_issue',)),
+    ('update-2013-02-02.sql', 'oscar', 'on', ('formlabreq10.letterhead',)),
+    ('update-2013-02-22.sql', 'oscar', '', (
+        'facility.assignnewvacancyticklerprovider',
+        'facility.assignnewvacancyticklerdemographic',
+    )),
+    ('update-2013-02-23.sql', 'oscar', '', (
+        'facility.assignrejectedvacancyapplicant',
+    )),
+    ('update-2013-02-25.sql', 'oscar', '', (
+        'facility.vacancywithdrawnticklerprovider',
+        'facility.vacancywithdrawnticklerdemographic',
+        'vacancy.statusupdateuser', 'vacancy.statusupdatedate',
+    )),
+    ('update-2013-03-06.sql', 'oscar', '', ('default_issue.update_time',)),
+    ('update-2013-04-29.sql', 'oscar', '', (
+        'demographicqueryfavourites.demoids',
+    )),
+    ('update-2013-05-01.sql', 'oscar', '', ('demographicextarchive',)),
+    ('update-2013-05-02-bc.sql', 'oscar', 'bc', ('labpatientphysicianinfo',)),
+    ('update-2013-05-23.sql', 'oscar', '', ('document.contentdatetime',)),
+    ('update-2013-06-03.sql', 'oscar', '', ('custom_filter.message',)),
+    ('update-2013-06-10.sql', 'oscar', '', ('lookuplist', 'lookuplistitem')),
+    ('update-2013-06-27.sql', 'oscar', '', ('ctlrelationships',)),
+    ('update-2013-07-04.sql', 'oscar', '', (
+        'eform.showlatestformonly', 'eform_data.showlatestformonly',
+    )),
+    ('update-2013-07-30.sql', 'oscar', '', ('appointment.reasoncode',)),
+    ('update-2013-08-06.sql', 'oscar', '', ('studydata.deleted',)),
+    ('update-2013-08-14.sql', 'oscar', '', (
+        'facility.enablecbiform', 'ocanstaffform.lastnameatbirth',
+        'ocanstaffform.estimatedage',
+    )),
+    ('update-2013-08-15.sql', 'oscar', '', ('documentdescriptiontemplate',)),
+    ('update-2013-09-03.sql', 'oscar', '', ('security.forcepasswordreset',)),
+    ('update-2013-10-06.sql', 'oscar', '', (
+        'secuserrole.lastupdatedate', 'admission.lastupdatedate',
+        'labpatientphysicianinfo.lastupdatedate', 'patientlabrouting.created',
+    )),
+    ('update-2013-10-07.sql', 'oscar', '', (
+        'formonarenhanced.pg1_genetica_risklevel',
+        'formonarenhanced.pg1_geneticb_risklevel',
+        'formonarenhanced.pg1_geneticc_risklevel',
+        'formonarenhanced.pg1_labcustom3result_risklevel',
+    )),
+    ('update-2013-10-31.sql', 'oscar', '', (
+        'ocansubmissionlog.submissiontype', 'ocanstaffform.referraldate',
+        'ocanstaffform.admissiondate', 'ocanstaffform.serviceinitdate',
+        'ocanstaffform.dischargedate',
+    )),
+    ('update-2013-11-05.sql', 'oscar', '', ('ornpreimplementationreportlog',)),
+    ('update-2013-11-25.sql', 'oscar', '', (
+        'servicerequesttoken', 'serviceaccesstoken', 'serviceclient',
+    )),
+    ('update-2013-12-17.sql', 'oscar', '', ('preventionslotnrs',)),
+    ('update-2014-03-03.sql', 'oscar', '', (
+        'sharing_affinity_domain', 'sharing_acl_definition',
+        'sharing_clinic_info', 'sharing_patient_network',
+        'sharing_mapping_eform', 'sharing_exported_doc',
+    )),
+    ('update-2014-04-08.sql', 'oscar', '', (
+        'patientlabrouting.datemodified',
+    )),
+    ('update-2014-04-15.sql', 'oscar', '', ('raheader.filename',)),
+    ('update-2014-04-16.sql', 'oscar', '', ('program.enableocan',)),
+    ('update-2014-05-26.sql', 'oscar', '', ('oscarjob', 'oscarjobtype')),
+    ('update-2014-06-12.sql', 'oscar', '', (
+        'drugs.dispenseinternal', 'favorites.dispenseinternal', 'drugproduct',
+        'drugdispensing', 'drugdispensingmapping',
+    )),
+    ('update-2014-06-24.sql', 'oscar', '', ('ornckdscreeningreportlog',)),
+    ('update-2014-08-01.sql', 'oscar', '', ('demographiccustarchive',)),
+    ('update-2014-08-25.sql', 'oscar', '', ('productlocation',)),
+    ('update-2014-09-05.sql', 'oscar', '', ('faxes', 'fax_config')),
+    ('update-2014-09-29.sql', 'oscar', '', ('reporttemplates.sequence',)),
+    ('update-2014-10-10.sql', 'oscar', '', (
+        'demographicpharmacy.preferredorder',
+    )),
+    ('update-2014-11-28.sql', 'oscar', '', (
+        'formonarenhancedrecord', 'formonarenhancedrecordext1',
+        'formonarenhancedrecordext2',
+    )),
+    ('update-2014-12-05.sql', 'oscar', '', (
+        'faxes.statusstring', 'faxes.demographicno',
+    )),
+    ('update-2014-12-09.sql', 'oscar', '', ('drugproducttemplate',)),
+    ('update-2014-12-17.sql', 'oscar', '', ('facility_message.programid',)),
+    ('update-2015-01-19.sql', 'oscar', '', (
+        'integratorprogress', 'integratorprogressitem',
+    )),
+    ('update-2015-01-26.sql', 'oscar', '', (
+        'eyeformconsultationreport.contactid',
+        'eyeformconsultationreport.contact_type',
+        'eyeformconsultationreport.otherreferralid',
+        'eyeformconsultationreport.siteid', 'eyeformspecshistory.note',
+    )),
+    ('update-2015-02-06.sql', 'oscar', '', ('appdefinition', 'appuser')),
+    ('update-2015-02-12.sql', 'oscar', '', (
+        'consultationresponse', 'consultresponsedoc',
+    )),
+    ('update-2015-02-13.sql', 'oscar', '', (
+        'professionalspecialists.privatephonenumber',
+        'professionalspecialists.cellphonenumber',
+        'professionalspecialists.pagernumber',
+        'professionalspecialists.salutation',
+    )),
+    ('update-2015-03-08.sql', 'oscar', '', ('contactspecialty',)),
+    ('update-2015-03-17.sql', 'oscar', '', ('drugdispensing.archived',)),
+    ('update-2015-03-23.sql', 'oscar', '', ('eformreporttool',)),
+    ('update-2015-03-30.sql', 'oscar', '', ('icd9synonym',)),
+    ('update-2015-04-07.sql', 'oscar', '', ('document.restricttoprogram',)),
+    ('update-2015-04-09.bc.sql', 'oscar', 'bc', ('formbpmh',)),
+    ('update-2015-04-26.sql', 'oscar', '', (
+        'billing_on_item_payment', 'billing_on_transaction',
+        'billing_on_payment.creator', 'billing_on_payment.total_discount',
+        'billing_on_payment.total_credit', 'site.siteurl',
+    )),
+    ('update-2015-04-27.1.sql', 'oscar', '', (
+        'preventions.restricttoprogram', 'preventions.programno',
+    )),
+    ('update-2015-04-27.sql', 'oscar', '', (
+        'eform.programno', 'eform.restricttoprogram',
+    )),
+    ('update-2015-06-25.sql', 'oscar', '', (
+        'professionalspecialists.hidefromview',
+    )),
+    ('update-2015-07-09.sql', 'oscar', '', ('dxresearch.providerno',)),
+    ('update-2015-08-20.sql', 'oscar', '', ('demographiccontact.mrp',)),
+    ('update-2015-09-10.sql', 'oscar', 'on', (
+        'billing_on_cheader1.programno',
+    )),
+    ('update-2015-09-17.sql', 'oscar', '', (
+        'drugproduct.datecreated', 'drugproduct.lastupdatedate',
+        'drugproduct.lastupdateuser',
+    )),
+    ('update-2015-10-23.sql', 'oscar', '', (
+        'drugs.dispensingunits', 'favorites.dispensingunits',
+    )),
+    ('update-2015-11-12.sql', 'oscar', '', ('security.storageversion',)),
+    ('update-2015-11-16.sql', 'oscar', '', (
+        'security.passwordupdatedate', 'security.pinupdatedate',
+        'security.lastupdateuser', 'security.lastupdatedate',
+        'securityarchive',
+    )),
+    ('update-2015-11-23.sql', 'oscar', '', ('hrmdocument.description',)),
+    ('update-2015-11-24.sql', 'oscar', '', ('resourcestorage',)),
+    ('update-2015-11-26.sql', 'oscar', '', ('mygroupprogram',)),
+    ('update-2015-12-01.sql', 'oscar', '', ('document.filesignature',)),
+    ('update-2015-12-07.sql', 'oscar', '', (
+        'lookuplist.listtitle', 'consultationrequests.appointmentinstructions',
+    )),
+    ('update-2015-12-08.sql', 'oscar', '', ('reporttemplates.uuid',)),
+    ('update-2016-01-10.sql', 'oscar', '', (
+        'functionalcentreadmission', 'functionalcentre.enablecbiform',
+        'cdsclientform.serviceinitiationdate',
+    )),
+    ('update-2016-01-11.sql', 'oscar', '', ('scratch_pad.status',)),
+    ('update-2016-02-18.sql', 'oscar', '', ('demographiccontact.programno',)),
+    ('update-2016-02-19.sql', 'oscar', '', (
+        'consultationrequests.lastupdatedate',
+        'professionalspecialists.eformid', 'consultationrequests.fdid',
+        'consultationrequests.source',
+    )),
+    ('update-2016-03-10.sql', 'oscar', '', (
+        'eformreporttool.startdate', 'eformreporttool.enddate',
+    )),
+    ('update-2016-03-15.sql', 'oscar', '', ('bornpathwaymapping',)),
+    ('update-2016-03-30.sql', 'oscar', '', ('consent', 'consenttype')),
+    ('update-2016-04-15.sql', 'oscar', '', (
+        'encountertype', 'programencountertype',
+    )),
+    ('update-2016-04-25-bc.sql', 'oscar', 'bc', ('billingperclimit',)),
+    ('update-2016-04-28.sql', 'oscar', '', ('reporttemplates.category',)),
+    ('update-2016-06-06.sql', 'oscar', '', (
+        'resident_oscarmsg', 'messagetbl.type', 'messagetbl.type_link',
+        'msgdemomap.id', 'provider.supervisor', 'oscar_msg_type',
+    )),
+    ('update-2016-06-16.sql', 'oscar', '', ('fax_config.senderemail',)),
+    ('update-2016-07-15.sql', 'oscar', '', ('dashboard', 'indicatortemplate')),
+    ('update-2016-07-19.sql', 'oscar', '', (
+        'demographicsite', 'site_role_mpg',
+    )),
+    ('update-2016-08-30.sql', 'oscar', '', (
+        'tickler_category', 'tickler.category_id', 'preventionsbilling',
+    )),
+    ('update-2016-12-02.sql', 'oscar', '', ('indicatortemplate.shared',)),
+    ('update-2017-01-19.sql', 'oscar', '', (
+        'program_provider.lastupdateuser', 'program_provider.lastupdatedate',
+    )),
+    ('update-2017-01-31.sql', 'oscar', '', ('oncallclinicdates',)),
+    ('update-2017-02-16.sql', 'oscar', '', (
+        'contacttype', 'programcontacttype',
+    )),
+    ('update-2017-03-09.sql', 'oscar', '', ('drugs.short_term',)),
+    ('update-2017-04-04.sql', 'later', '', ('integratorfilelog',)),
+    ('update-2017-07-20.sql', 'oscar', '', ('issue.archived',)),
+    ('update-2017-08-24.sql', 'oscar', '', ('eform.disableupdate',)),
+    ('update-2017-10-18.sql', 'oscar', '', (
+        'demographiccontact.contacttypeid',
+    )),
+    ('update-2017-10-24.sql', 'later', '', (
+        'resourcestorage.update_date', 'resourcestorage.reference_date',
+        'surveydata.period', 'surveydata.randomness', 'surveydata.version',
+        'surveillancedata',
+    )),
+    ('update-2018-01-08.sql', 'later', '', (
+        'cvcmedication', 'cvcmedicationgtin', 'cvcmedicationlotnumber',
+        'cvcimmunization', 'preventions.snomedid', 'cvcmapping',
+    )),
+    ('update-2018-01-15.sql', 'later', '', (
+        'provider.practitionernotype', 'providerarchive.practitionernotype',
+    )),
+    ('update-2018-01-31.sql', 'later', '', (
+        'indicatortemplate.metricsetname', 'indicatortemplate.metriclabel',
+    )),
+    ('update-2018-02-16.sql', 'oscar', '', ('contact.programno',)),
+    ('update-2018-05-06.sql', 'later', '', ('consent.deleted',)),
+    ('update-2018-05-31.sql', 'later', '', ('view.providerno',)),
+    ('update-2018-07-23.sql', 'later', '', (
+        'dhirsubmissionlog', 'borntransmissionlog.demographicno',
+        'borntransmissionlog.type', 'borntransmissionlog.httpresult',
+        'borntransmissionlog.httpheaders',
+        'borntransmissionlog.contentlocation',
+    )),
+    ('update-2018-10-02.sql', 'later', '', ('oscarjob.config',)),
+    ('update-2018-10-18.sql', 'later', '', (
+        'consenttype.providerno', 'consenttype.remoteenabled',
+    )),
+    ('update-2018-11-09.sql', 'later', '', ('appointmentsearch',)),
+    ('update-2019-02-22.sql', 'later', '', (
+        'demographic.middlenames', 'demographic.roster_enrolled_to',
+        'demographicarchive.middlenames',
+        'demographicarchive.roster_enrolled_to',
+    )),
+    ('update-2019-02-25.sql', 'later', '', (
+        'consultationrequestsarchive', 'consultationrequestextarchive',
+    )),
+    ('update-2019-02-26.sql', 'later', '', (
+        'document.receiveddate', 'document.abnormal', 'documentextrareviewer',
+    )),
+    ('update-2019-03-02.sql', 'later', '', ('allergies.nondrug',)),
+    ('update-2019-03-04.sql', 'later', '', (
+        'drugs.protocol', 'drugs.priorrxprotocol', 'drugs.pharmacyid',
+    )),
+    ('update-2019-03-07.sql', 'later', '', (
+        'flowsheetusercreated.createdby', 'flowsheetusercreated.scope',
+        'flowsheetusercreated.scopeproviderno',
+        'flowsheetusercreated.scopedemographicno',
+        'flowsheetusercreated.template', 'flowsheetusercreated.xmlcontent',
+    )),
+    ('update-2019-03-08.sql', 'later', '', ('preventionreport',)),
+    ('update-2019-03-11.sql', 'later', '', (
+        'hrmdocument.formattedname', 'hrmdocument.gender',
+        'hrmdocument.recipientid', 'hrmdocument.recipientproviderno',
+        'hrmdocument.subclassname', 'hrmlogentry',
+    )),
+    ('update-2019-03-12.sql', 'later', '', ('olisresults', 'olisquerylog')),
+    ('update-2019-03-28.sql', 'later', '', (
+        'groupmembers_tbl.facilityid',
+        'groupmembers_tbl.destinationfacilityid',
+        'messagelisttbl.destinationfacilityid',
+        'messagelisttbl.sourcefacilityid', 'oscar_msg_type.code',
+        'msgintegratordemomap',
+    )),
+    ('update-2019-04-10.sql', 'later', '', ('appdefinition.consenttypeid',)),
+    ('update-2019-06-13.sql', 'later', '', ('serviceclient.lifetime',)),
+    ('update-2019-07-12.1.sql', 'later', '', ('iso36612',)),
+    ('update-2019-07-12.sql', 'later', '', (
+        'demographic.residentialaddress', 'demographic.residentialcity',
+        'demographic.residentialprovince',
+        'demographicarchive.residentialaddress',
+        'demographicarchive.residentialcity',
+        'demographicarchive.residentialpostal',
+    )),
+    ('update-2019-10-09.sql', 'later', '', ('eformdocs',)),
+    ('update-2019-10-30.sql', 'later', '', (
+        'demographic.consenttouseemailforcare',
+    )),
+    ('update-2020-04-13.sql', 'later', '', (
+        'demographicpharmacy.consenttocontact',
+        'consultationrequests.demographiccontactid',
+    )),
+    ('update-2020-04-24.sql', 'later', '', ('faxclientlog.transactiontype',)),
+    ('update-2020-05-31.sql', 'later', '', ('systempreferences',)),
+    ('update-2020-06-26.sql', 'later', '', (
+        'hrmdocumentsubclass.sendingfacilityid',
+        'hrmcategory.sendingfacilityid',
+    )),
+    ('update-2020-11-05.sql', 'later', '', ('bcpeligiblecodes',)),
+    ('update-2020-11-09.sql', 'later', '', ('incominglabrulestype',)),
+    ('update-2020-12-08.sql', 'later', '', ('rbt_groups',)),
+    ('update-2021-01-15_bc_only.sql', 'later', 'bc', ('formecares',)),
+    ('update-2021-06-03.sql', 'later', '', (
+        'allergies.atc', 'allergies.reaction_type',
+    )),
+    ('update-2021-09-03.sql', 'later', '', (
+        'read_lab', 'hrmdocumenttoprovider.filed',
+    )),
+    ('update-2021-10-20.sql', 'later', '', (
+        'formbcar2020', 'formbcar2020data', 'formbcar2020text',
+    )),
+    ('update-2022-01-03.sql', 'later', '', (
+        'document.report_media', 'document.sent_date_time', 'document_review',
+    )),
+    ('update-2022-01-30.sql', 'later', '', ('fax_config.accountname',)),
+    ('update-2022-05-13.sql', 'later', '', ('drugs.demographic_contact_id',)),
+    ('update-2023-02-20.sql', 'later', '', (
+        'providerpreferenceappointmentscreeneform.eformname',
+    )),
+    ('update-2023-03-30.sql', 'later', '', ('tickler.creation_date',)),
+    ('update-2023-05-17.sql', 'later', '', ('form_boolean_value',)),
+    ('update-2023-08-16.sql', 'later', '', ('fax_config.download',)),
+    ('update-2023-11-15.sql', 'later', '', (
+        'fax_config.gatewayname', 'fax_config.faxreply',
+    )),
+    ('update-2023-12-13.sql', 'later', '', (
+        'professionalspecialists.province',
+    )),
+    ('update-2024-01-09.sql', 'later', '', (
+        'demographic.genderid', 'demographic.pronoun', 'demographic.pronounid',
+        'demographicarchive.genderid', 'demographicarchive.pronoun',
+        'demographicarchive.gender',
+    )),
+    ('update-2024-01-30.sql', 'later', '', (
+        'demographic.pref_name', 'demographicarchive.pref_name',
+    )),
+    ('update-2024-01-31.sql', 'later', '', (
+        'providerpreference.defaultbillinglocation',
+        'providerpreference.defaultslicode',
+    )),
+    ('update-2024-03-05.sql', 'later', '', (
+        'erefer_attachment', 'erefer_attachment_data',
+    )),
+    ('update-2024-04-22.sql', 'later', '', ('pharmacyinfo.uid',)),
+    ('update-2024-04-30.sql', 'later', '', ('eform.stable', 'eform.errorlog')),
+    ('update-2024-05-28.sql', 'later', '', (
+        'emailconfig', 'emaillog', 'emailattachment',
+    )),
+    ('update-2024-11-25.sql', 'later', '', ('digitalsignature.moduletype',)),
+    ('update-2024-12-04.sql', 'later', '', (
+        'prescription.digital_signature_id',
+    )),
+    ('update-2025-01-29.sql', 'later', '', ('emaillog.internalcomment',)),
+    ('update-2025-02-27.sql', 'later', '', (
+        'security.usingmfa', 'security.mfasecret',
+    )),
+)
+# === END GENERATED SCHEMA PATCHES ===
+
 #: the names above bind() rebinds -- the PER-PROVINCE part of the data --
 #: and their module-level values captured BEFORE any bind can run, so
 #: bind() can always return to the default profile instead of being a
@@ -1676,7 +2624,7 @@ _MANIFEST_NAMES = (
     'REQUIRED_TABLES', 'PATIENT_DATA_TABLES', 'KNOWN_TABLES',
     'B3_FLAGGED_COLUMNS', 'CHARSET_SCAN', 'DROPPED_PROP_PREFIXES',
     'DROPPED_PROP_KEYS', 'STOCK_ROLE_NAMES', 'LEGACY_PREVENTION_TYPES',
-    'PROFILES',
+    'APPOINTMENT_STATUS_RULES', 'PROFILES',
 )
 
 
@@ -1730,10 +2678,13 @@ def load_manifest(data):
 BLOCKER = "blocker"
 ADVISORY = "advisory"
 INFO = "info"
+KEEP_UNREPAIRABLE_TEXT = "keep-unrepairable-text"
 #: the blocker classes an assessment can acknowledge (a subset of the
 #: import verb's --accept classes; a typo must not read as "accepted")
+APPOINTMENT_STATUS_ACCEPT = "appointment-status-codes"
 ACCEPT_IDS = ("archived-forms", "unknown-as-archive", "olis-gone",
-              "dropped-columns", "carry-credentials", "charset-repair")
+              "dropped-columns", "carry-credentials", "charset-repair",
+              KEEP_UNREPAIRABLE_TEXT, APPOINTMENT_STATUS_ACCEPT)
 #: copy-class tables whose rows are live credentials (OAuth consumer
 #: secrets, signing keys); mirrors o19map_schema.CREDENTIAL_TABLES
 CREDENTIAL_TABLES = ("ServiceClient", "ServiceAccessToken", "oscarKeys", "publicKeys")
@@ -1741,9 +2692,7 @@ CREDENTIAL_TABLES = ("ServiceClient", "ServiceAccessToken", "oscarKeys", "public
 # exit code for "the check itself failed" — distinct from every verdict
 EXIT_TOOL_ERROR = 3
 
-#: findings that mean "a P4 refusal was NOT measured here". They are not
-#: blockers -- nothing was found -- but nothing was LOOKED for either,
-#: and every class behind them refuses at P4 with no --accept, so
+#: Findings for checks that must be completed on the target server.
 #: render_text repeats them beside the bundling recipe: a `go` above
 #: that recipe otherwise reads as a green light for the whole import.
 UNMEASURED_FINDING_IDS = ("column-checks-deferred", "charset-b8-unmeasured",
@@ -1781,7 +2730,12 @@ REPAIR_TEMPLATE = "CONVERT(BINARY CONVERT({0} USING latin1) USING utf8mb4)"
 #: regex engine that understands \x{} escapes: the Spencer engine of
 #: MySQL < 8 / MariaDB < 10.0.5 reads it as a literal bracket
 #: expression, so it is only used behind _hex_escape_regexp_supported().
-MOJIBAKE_MARKER_RE = "'[\\\\x{C3}\\\\x{C2}][\\\\x{80}-\\\\x{BF}]'"
+_MOJIBAKE_LATIN = r"[\\x{C3}\\x{C2}][\\x{80}-\\x{BF}]"
+# Windows-1252 forms of UTF-8 punctuation such as â€ and â„¢.
+_MOJIBAKE_PUNCTUATION = r"\\x{E2}(?:\\x{20AC}|\\x{201E}\\x{A2})"
+MOJIBAKE_MARKER_RE = "'{0}'".format(_MOJIBAKE_LATIN)
+TEXT_ENCODING_MARKER_RE = "'(?:{0}|{1})'".format(
+    _MOJIBAKE_LATIN, _MOJIBAKE_PUNCTUATION)
 #: proves the engine really understands the escape: a latin1 'Ã©' must
 #: match and plain ASCII must not. Spencer answers 0 to both (or errors
 #: on the reversed range), which is what makes the two-sided test
@@ -2028,6 +2982,45 @@ def exact_charset_candidate(expr):
         guarded_legacy_repair_expr(expr))
 
 
+def needs_another_charset_pass(expr):
+    return "NOT (BINARY {0} <=> BINARY CONVERT({1} USING utf8mb4))".format(
+        guarded_legacy_repair_expr(expr), expr)
+
+
+def charset_marker(expr, pattern=TEXT_ENCODING_MARKER_RE):
+    return ("CONVERT({0} USING utf8mb4) COLLATE utf8mb4_general_ci "
+            "REGEXP {1}").format(expr, pattern)
+
+
+def partial_charset_repair(expr):
+    """Find values whose first pass leaves a mixed, still-encoded value."""
+    candidate = REPAIR_TEMPLATE.format(expr)
+    return "({0}) AND ({1}) AND NOT ({2})".format(
+        double_encoded_expr(expr), charset_marker(candidate),
+        double_encoded_expr(candidate))
+
+
+def exact_charset_bad_candidate(expr, protect_charset_residuals=True):
+    pattern = TEXT_ENCODING_MARKER_RE if protect_charset_residuals else MOJIBAKE_MARKER_RE
+    repeated = needs_another_charset_pass(expr)
+    residual = ("CONVERT({0} USING utf8mb4) COLLATE utf8mb4_bin "
+                "REGEXP '[\\\\x{{E2}}][\\\\x{{80}}-\\\\x{{9F}}]'").format(expr)
+    return "{0} IS NOT NULL AND ({1} OR {2} OR {3})".format(
+        expr, residual, charset_marker(expr, pattern), repeated)
+
+
+def validated_charset_repair(expr, exact=False, protect_charset_residuals=True):
+    """Carry the original value when one approved repair leaves doubt."""
+    candidate = (exact_charset_candidate(expr) if exact else
+                 guarded_legacy_repair_expr(expr))
+    bad = (exact_charset_bad_candidate(candidate, protect_charset_residuals) if exact else
+           needs_another_charset_pass(candidate))
+    if not exact and protect_charset_residuals:
+        bad = "({0}) OR ({1})".format(bad, charset_marker(candidate))
+    return "CASE WHEN {0} THEN CONVERT({1} USING utf8mb4) ELSE {2} END".format(
+        bad, expr, candidate)
+
+
 def checked_charset_count(query, qualified_table, where):
     rows = query("SELECT COUNT(*) FROM {0} WHERE {1}; "
                  "SHOW COUNT(*) WARNINGS".format(qualified_table, where))
@@ -2041,7 +3034,7 @@ def checked_charset_count(query, qualified_table, where):
     return n
 
 
-def exact_charset_counts(query, qualified_table, expr):
+def exact_charset_counts(query, qualified_table, expr, protect_charset_residuals=True):
     """Authoritative modern-server scan. Counts are read-only and checked.
 
     The candidate is named once in a derived table to keep the residual
@@ -2053,26 +3046,17 @@ def exact_charset_counts(query, qualified_table, expr):
     known = exact_charset_match("original")
     changed = "NOT (BINARY candidate <=> BINARY " \
         "CONVERT(original USING utf8mb4))"
-    # A second guarded hop changing the candidate means one hop did not
-    # finish. Neither a flag nor a known token elsewhere can clear it.
-    repeated = "NOT (BINARY {0} <=> BINARY candidate)".format(
-        guarded_legacy_repair_expr("candidate"))
-    marker = "CONVERT(candidate USING utf8mb4) COLLATE " \
-        "utf8mb4_general_ci REGEXP {0}".format(MOJIBAKE_MARKER_RE)
-    # Modern engines can scan this Unicode span in one pass; keep the
-    # 32 portable LOCATE checks for old source engines only.
-    residual = ("CONVERT(candidate USING utf8mb4) COLLATE utf8mb4_bin "
-                "REGEXP '[\\\\x{E2}][\\\\x{80}-\\\\x{9F}]'")
-    bad = "candidate IS NOT NULL AND ({0} OR {1} OR {2})".format(
-        residual, marker, repeated)
+    bad = exact_charset_bad_candidate("candidate", protect_charset_residuals)
+    repairable = "({0} OR {1}) AND NOT ({2})".format(known, changed, bad)
     result = {
-        "rows": checked_charset_count(query, relation, known + " OR " + changed),
+        "rows": checked_charset_count(query, relation, repairable),
         "bad": checked_charset_count(query, relation, bad),
         "rules": {},
     }
     for rule in EXACT_CHARSET_RULES:
         result["rules"][rule[0]] = checked_charset_count(
-            query, relation, exact_charset_match("original", (rule,)))
+            query, relation, "{0} AND NOT ({1})".format(
+                exact_charset_match("original", (rule,)), bad))
     return result
 
 
@@ -2359,7 +3343,7 @@ DIGEST_LARGE_TYPES = (
 #: hashed on their own, NULL-propagating row join, the `unhashed` lane.
 #: 3: large binary values hashed as raw bytes, and a rendering the
 #: server refuses counted in that lane rather than filed as a NULL
-DIGEST_FORMAT = 3
+DIGEST_FORMAT = 4
 
 
 def digest_value_expr(col, coltype):
@@ -2386,6 +3370,11 @@ def digest_value_expr(col, coltype):
         else:
             rendered = "HEX({0})".format(quoted)
             length = "CHAR_LENGTH({0})".format(rendered)
+    elif normalised == "float":
+        # Direct character conversion keeps only six significant digits on
+        # MariaDB. Widen binary32 exactly before requesting the decimal text.
+        rendered = "CONVERT(({0} + 0e0) USING utf8mb4)".format(quoted)
+        length = "CHAR_LENGTH({0})".format(rendered)
     elif normalised in DIGEST_CONVERTED_TYPES:
         rendered = "CONVERT({0} USING utf8mb4)".format(quoted)
         length = "CHAR_LENGTH({0})".format(rendered)
@@ -2963,7 +3952,15 @@ def check_dropped_column_data(c):
     for t, cols in B3_FLAGGED_COLUMNS.items():
         if t not in tables:
             continue
+        live = c.columns.get(tables[t], ())
+        if not live:
+            c.query_errors[t + " column inventory"] = (
+                "No columns visible for this listed base table.")
+            continue
+        present = set(name.lower() for name in live)
         for col, predicate in cols.items():
+            if col.lower() not in present:
+                continue
             n = count_live(t, predicate)
             if n > 0:
                 b3_hits["{0}.{1}".format(t, col)] = n
@@ -3083,6 +4080,42 @@ def check_digital_signatures(c):
                 "Resolve it in the source; no --accept flag exists."))
 
 
+def live_column_inventory(c):
+    """Read the source once for optional, unknown and unsafe columns:
+    {table: {column: {"column_type": COLUMN_TYPE, "charset":
+    CHARACTER_SET_NAME or None, "nullable": IS_NULLABLE = 'YES' or
+    None}}}, the shape o19etl.introspect_columns gives the same three
+    facts. Read as names everywhere but the adaptive rule, which needs the
+    declaration (adaptive_type_refusal, adaptive_value_refusal): a server
+    answering without the type leaves it '' and no column is taken as
+    adaptive, one answering without the character set leaves it None,
+    which that rule counts at four bytes a stored byte, and one answering
+    without the nullability leaves it None, which it reads as nullable."""
+    try:
+        rows = c.query(
+            "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, "
+            "IFNULL(CHARACTER_SET_NAME, ''), IS_NULLABLE "
+            "FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = {0}".format(c.schema_expr))
+    except Exception as exc:
+        text = str(exc).strip()
+        c.query_errors["information_schema.COLUMNS"] = (
+            text.splitlines()[-1] if text else "metadata read failed")
+        return {}
+    # COLUMNS includes views. Match the BASE TABLE spelling exactly on
+    # servers that permit a table and a view differing only by case.
+    tables = set(c.live_names)
+    columns = {}
+    for row in rows:
+        if len(row) in (2, 3, 4, 5) and row[0] in tables and row[1]:
+            nullable = (str(row[4]).upper() if len(row) > 4 else "")
+            columns.setdefault(row[0], {})[row[1]] = {
+                "column_type": (row[2] if len(row) > 2 else "") or "",
+                "charset": (row[3] if len(row) > 3 else "") or None,
+                "nullable": {"YES": True, "NO": False}.get(nullable)}
+    return columns
+
+
 def check_identifier_class(c):
     """Table AND column names outside the identifier class the ETL
     accepts.
@@ -3101,10 +4134,8 @@ def check_identifier_class(c):
     `vendorlabs`.`result-value` gave verdict `go`, exit 0 and no
     identifier finding, while o19etl.unsafe_identifiers over the same
     schema returned ['vendorlabs.result-value']."""
-    query = c.query
     findings = c.findings
     live_names = c.live_names
-    schema_expr = c.schema_expr
     # --- identifier class -------------------------------------------------
     # the ETL refuses any table or column name outside [A-Za-z0-9_$]
     # before its first write, and no flag clears it; an assessment that
@@ -3112,38 +4143,12 @@ def check_identifier_class(c):
     # operator to a refusal the sign-off cannot reach
     odd_names = sorted(n for n in live_names if not IDENTIFIER_RE.match(n))
     odd = dict((n, "outside [A-Za-z0-9_$]") for n in odd_names)
-    # a failure here must not read as "no odd columns": it is a check
-    # that could not run, which report_query_diagnostics turns into the
-    # same no-go the count closures produce
-    try:
-        rows = query(
-            "SELECT TABLE_NAME, COLUMN_NAME FROM "
-            "information_schema.COLUMNS WHERE TABLE_SCHEMA = {0}"
-            .format(schema_expr))
-    except Exception as exc:                               # noqa: BLE001
-        text = str(exc).strip()
-        c.query_errors["information_schema.COLUMNS [identifier class]"] = (
-            text.splitlines()[-1] if text else "")
-        rows = []
-    # COLUMNS spans VIEWS too, while `live_names` -- and the dump the
-    # operator is told to take, and the ETL's own introspection -- is
-    # BASE TABLE only. A view's odd column name is not an identifier the
-    # import will ever meet, and this finding is a no-go no --accept
-    # clears, so it must not be raised on one. (A view in the schema is
-    # separately a blocker of its own: see check_views.)
-    # EXACTLY, not case-folded: both sides of this comparison come from
-    # the same information_schema on the same schema, so the spellings
-    # already agree -- and where MySQL allows `Foo` (a table) beside
-    # `foo` (a view), folding would hand the view's columns to the table
-    # and raise the blocker this filter exists to prevent.
-    base_tables = set(live_names)
-    for row in rows:
-        if len(row) < 2 or not row[0] or row[0] in odd:
+    for table, columns in c.columns.items():
+        if table in odd:
             continue
-        if row[0] not in base_tables:
-            continue
-        if not IDENTIFIER_RE.match(row[1] or ""):
-            odd["{0}.{1}".format(row[0], row[1])] = "outside [A-Za-z0-9_$]"
+        for col in columns:
+            if not IDENTIFIER_RE.match(col):
+                odd[table + "." + col] = "outside [A-Za-z0-9_$]"
     if odd:
         findings.append(finding(
             "identifier-class", BLOCKER,
@@ -3433,13 +4438,143 @@ def check_prevention_types(c):
         n = count_live("preventions",
                        "BINARY prevention_type IN ({0})".format(legacy))
         if n:
+            per_code = []
+            for code in LEGACY_PREVENTION_TYPES:
+                count = count_live("preventions",
+                                   "BINARY prevention_type = '{0}'".format(_sql_literal(code)))
+                if count:
+                    per_code.append("{0} ({1})".format(code, count))
             findings.append(finding(
                 "prevention-legacy-types", ADVISORY,
                 "{0} prevention(s) use legacy type codes".format(n),
                 "CARLOS renders Health Canada codes (Flu -> Inf, VZ -> Var, "
                 "...); the import normalises the codes it knows (exact, "
                 "case-sensitive match) and reports every other code it "
-                "cannot render, which stays as it is for review."))
+                "cannot render, which stays as it is for review. Counts by code: "
+                + ", ".join(per_code)))
+
+
+#: an absent value in check_appointment_statuses' rows (HEX never
+#: produces it, and a CAST to CHAR of a number never does either)
+_STATUS_NULL = "-"
+
+
+def _status_value(raw, numeric):
+    """One column of an appointment_status row as the manifest's stock
+    rows hold it: None for NULL, an int for a numeric column, otherwise
+    the text decoded from the HEX the query returned."""
+    if raw is None or raw == _STATUS_NULL or raw == "NULL":
+        return None
+    if numeric:
+        try:
+            return int(raw)
+        except ValueError:
+            return raw
+    try:
+        return bytearray.fromhex(raw).decode("utf-8", "replace")
+    except ValueError:
+        return raw
+
+
+def check_appointment_statuses(c):
+    """Appointment status codes whose meaning needs a decision.
+
+    The import lets the clinic's own status names, colours and settings
+    win over CARLOS's placeholder rows wherever the clinic's row is not a
+    stock OSCAR row (carlos issue #6479). Two cases are not a matter of
+    labels and are stopped here:
+
+    * a code CARLOS adds to the OSCAR 19 set (`f`, `h`) holding the
+      clinic's own values: CARLOS gives `h` a fixed meaning (Confirmed,
+      followed by Here), and the clinic's appointments carry its own;
+    * a code that differs from a CARLOS code only by letter case: the
+      codes are compared exactly, so it is carried as a status of its
+      own beside CARLOS's.
+
+    Acknowledged with --accept appointment-status-codes: the import then
+    carries the clinic's rows as described."""
+    findings = c.findings
+    tables = c.tables
+    rules = APPOINTMENT_STATUS_RULES or {}
+    columns = list(rules.get("columns") or [])
+    if "appointment_status" not in tables or not columns:
+        return
+    live = tables["appointment_status"]
+    try:
+        present = set(r[0].lower() for r in c.query(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE "
+            "TABLE_SCHEMA = {0} AND TABLE_NAME = '{1}'".format(
+                c.schema_expr, live.replace("'", "''"))) if r)
+    except Exception as exc:
+        c.query_errors["appointment_status [columns]"] = (
+            str(exc).strip().splitlines() or [""])[-1]
+        return
+    stock = [list(r) for r in rules.get("stock") or []]
+    numeric = [any(isinstance(r[i], int) for r in stock)
+               for i in range(len(columns))]
+    if columns[0].lower() not in present:
+        return
+    # a column this patch level lacks holds no clinic value: it is left
+    # out of the comparison, as the import leaves it out
+    # (o19etl.stock_match_predicate)
+    kept = [i for i, col in enumerate(columns) if col.lower() in present]
+    exprs = []
+    for i in kept:
+        col, num = columns[i], numeric[i]
+        if num:
+            exprs.append("IFNULL(CAST({0} AS CHAR), '{1}')".format(
+                _ident(col), _STATUS_NULL))
+        else:
+            exprs.append("IFNULL(HEX(CONVERT({0} USING utf8mb4)), '{1}')"
+                         .format(_ident(col), _STATUS_NULL))
+    try:
+        rows = c.query("SELECT {0} FROM {1}".format(", ".join(exprs),
+                                                     _ident(live)))
+    except Exception as exc:
+        c.query_errors["appointment_status [codes]"] = (
+            str(exc).strip().splitlines() or [""])[-1]
+        return
+    stock_set = set(tuple(r[i] for i in kept) for r in stock)
+    carlos = list(rules.get("carlos") or [])
+    added = set(rules.get("carlos_added") or [])
+    named_at = kept.index(1) if 1 in kept else None
+    own, variants = [], []
+    for row in rows:
+        if not row or len(row) < len(kept):
+            continue
+        values = [_status_value(v, numeric[i]) for v, i in zip(row, kept)]
+        code = values[0]
+        if code is None:
+            continue
+        name = values[named_at] if named_at is not None else None
+        if code in added and tuple(values) not in stock_set:
+            own.append({"code": code, "description": name})
+        elif code not in carlos:
+            twins = [x for x in carlos if x.lower() == code.lower()]
+            if twins:
+                variants.append({"code": code, "description": name,
+                                 "carlos_code": twins[0]})
+    if not own and not variants:
+        return
+    named = ["'{0}' ({1})".format(x["code"], x["description"] or "")
+             for x in own + variants]
+    findings.append(finding(
+        "appointment-status-codes", BLOCKER,
+        "{0} appointment status code(s) need a decision: {1}".format(
+            len(named), ", ".join(named)),
+        "The import keeps the clinic's own status names, colours and "
+        "settings because appointments can carry a status code. "
+        "These codes are not just labels. CARLOS adds `f` (Customized 6) "
+        "and `h` (Confirmed, which the schedule follows with `H`, Here) "
+        "to the OSCAR 19 set; a clinic row on one of them with its own "
+        "values keeps the clinic's meaning, and CARLOS's is gone for "
+        "this clinic. A code that differs from a CARLOS code only by "
+        "letter case is compared exactly and carried as a status of its "
+        "own beside CARLOS's. Accept with --accept "
+        "appointment-status-codes, or recode those appointments in "
+        "OSCAR 19 and export again.",
+        accept=APPOINTMENT_STATUS_ACCEPT,
+        data={"carlos_added": own, "case_variants": variants}))
 
 
 def check_rich_text_letter(c):
@@ -3634,8 +4769,8 @@ def check_text_encoding(c):
                  raw latin1 bytes, the ordinary state of a database that
                  has been through a charset move).
 
-    The last two are B8: `die("...no flag overrides it")` at P4, after
-    the pre-import snapshot and the full staging restore. `multi` is pure
+    The last two are B8 and require --accept keep-unrepairable-text.
+    `multi` is pure
     CONVERT/LENGTH and runs anywhere; `bad` needs a regex engine the
     2014-era assessment host may not have, so when the probe says it
     cannot be trusted the report SAYS the stop was not measured rather
@@ -3708,8 +4843,6 @@ def check_text_encoding(c):
             # These lanes are disjoint: the exact C1 sequences cannot
             # round-trip through the Windows-1252 predicate.
             n += known
-            if n > 0:
-                mojibake[label] = n
             multi = count_live(t, "({0}) AND ({1})".format(
                 double_encoded_predicate(col),
                 double_encoded_expr(REPAIR_TEMPLATE.format(quoted))))
@@ -3719,6 +4852,14 @@ def check_text_encoding(c):
                 unrepairable.setdefault(label, []).append(
                     "{0} row(s) still double-encoded after one repair — "
                     "encoded more than twice".format(multi))
+            partial = (count_live(t, partial_charset_repair(quoted))
+                       if marker_scan and not exact and n > multi else 0)
+            if partial:
+                unrepairable.setdefault(label, []).append(
+                    "{0} row(s) retain mixed encoding after one repair"
+                    .format(partial))
+            if n > multi + partial:
+                mojibake[label] = n - multi - partial
             if not marker_scan:
                 continue
             if exact:
@@ -3727,10 +4868,9 @@ def check_text_encoding(c):
                 try:
                     known_bad = checked_charset_count(
                         query, qualified,
-                        "{0} AND CONVERT({1} USING utf8mb4) COLLATE "
-                        "utf8mb4_general_ci REGEXP {2}".format(
+                        "{0} AND {1}".format(
                             exact_charset_match(quoted),
-                            exact_charset_expr(quoted), MOJIBAKE_MARKER_RE))
+                            charset_marker(exact_charset_expr(quoted))))
                 except Exception as exc:
                     c.query_errors[label] = str(exc)
                     continue
@@ -3741,7 +4881,7 @@ def check_text_encoding(c):
             source = quoted
             bad = count_live(t, "{0} IS NOT NULL AND {0} REGEXP {1} AND "
                                 "NOT ({2}){3}".format(
-                                    source, MOJIBAKE_MARKER_RE,
+                                    source, TEXT_ENCODING_MARKER_RE,
                                     double_encoded_expr(source),
                                     " AND NOT {0}".format(
                                         exact_charset_match(quoted))
@@ -3755,20 +4895,16 @@ def check_text_encoding(c):
             "charset-exact-unmeasured", ADVISORY,
             "full drugs.special candidate validation runs on the target",
             "Exact-pattern and ISO-style C1 counts were measured here. "
-            "This source cannot run the guarded target decoder; remaining "
-            "candidate checks run before copying and can still stop as B8."))
+            "The target verifies repair candidates before copying. It "
+            "requires sign-off for values that need to be kept as-is."))
     if unrepairable:
-        # B8: no --accept clears this one on either side. The ETL dies on
-        # it before the charset-repair question is even asked, so the
-        # assessment must not offer a flag here either.
         findings.append(finding(
             "B8-charset-unrepairable", BLOCKER,
             "text in {0} column(s) that the latin1->utf8mb4 repair "
             "cannot fix".format(len(unrepairable)),
-            "The ETL stops outright on this (B8) at P4 — after the "
-            "pre-import snapshot and the full staging restore — and no "
-            "--accept flag overrides it. Repair the text in the source "
-            "and re-export.",
+            "With --accept keep-unrepairable-text, the import keeps "
+            "these values as stored in OSCAR 19 for clinical review.",
+            accept=KEEP_UNREPAIRABLE_TEXT,
             data=dict((k, "; ".join(v)) for k, v in unrepairable.items())))
     if mojibake:
         # a BLOCKER, not an advisory: the ETL refuses outright without
@@ -3779,22 +4915,391 @@ def check_text_encoding(c):
             "charset-mojibake", BLOCKER,
             "double-encoded text detected in {0} column(s)"
             .format(len(mojibake)),
-            "The ETL's per-row charset repair handles this but refuses "
-            "to run unacknowledged; text the repair cannot round-trip "
-            "blocks there outright (B8).", accept="charset-repair",
+            "The import applies the lossless repair per value with "
+            "--accept charset-repair.", accept="charset-repair",
             data=mojibake))
     if not marker_scan:
         findings.append(finding(
             "charset-b8-unmeasured", ADVISORY,
-            "one half of the B8 charset stop could not be measured on "
+            "some unrepairable text could not be measured on "
             "this server",
             "This server's regex engine does not understand the "
             "\\x{NN} escapes the mojibake byte signature needs (MySQL < "
             "8 / MariaDB < 10.0.5), so mixed-encoding text — mojibake "
-            "bytes beside raw latin1 bytes — was NOT counted. The ETL "
-            "does count it, at P4, and stops there with no --accept. "
-            "The thrice-encoded half of B8 WAS measured. Treat a `go` "
-            "as silent about this one class."))
+            "bytes beside raw latin1 bytes — will be counted on the "
+            "target. Values encoded more than twice were checked here."))
+
+
+#: integer types by range, for adaptive_type_refusal. MySQL's display
+#: width (`int(11)`) is not part of the range and is ignored.
+ADAPTIVE_INT_RANK = {"tinyint": 1, "smallint": 2, "mediumint": 3,
+                     "int": 4, "integer": 4, "bigint": 5}
+#: character types, measured by what they declare
+ADAPTIVE_TEXT_TYPES = ("char", "varchar", "tinytext", "text", "mediumtext",
+                       "longtext")
+#: byte-string types, the same way
+ADAPTIVE_BINARY_TYPES = ("binary", "varbinary", "tinyblob", "blob",
+                         "mediumblob", "longblob")
+#: the byte capacity of the string types declared without a length
+ADAPTIVE_LOB_BYTES = {"tinytext": 255, "text": 65535,
+                      "mediumtext": 16777215, "longtext": 4294967295,
+                      "tinyblob": 255, "blob": 65535,
+                      "mediumblob": 16777215, "longblob": 4294967295}
+#: the most bytes one character takes in utf8mb4, CARLOS's character set
+ADAPTIVE_MAX_CHAR_BYTES = 4
+#: source character sets whose bytes ARE utf8mb4's, with the most bytes
+#: one of their characters takes; any other is counted at
+#: ADAPTIVE_MAX_CHAR_BYTES for each byte it stores
+ADAPTIVE_UTF8_CHARSETS = {"utf8mb4": 4, "utf8mb3": 3, "utf8": 3}
+#: the types whose zero date the copy stores as NULL in a nullable CARLOS
+#: column (o19etl.sanitize_expr)
+ADAPTIVE_ZERO_DATE_TYPES = ("date", "datetime", "timestamp")
+
+
+def printable(text):
+    """`text` with every control or format character written as an escape
+    (`\\n`, `\\x1b`, `\\u2028`) and everything else as it is, so a name or
+    declaration read from the source can neither start a report line of
+    its own nor reach a terminal as a control sequence. A deliberate copy
+    of o19etl.printable, held to the same answers by
+    tests/test_sql_escape_contract.py."""
+    out = []
+    for ch in str(text):
+        if ch.isprintable():
+            out.append(ch)
+        elif ch in "\n\r\t":
+            out.append({"\n": "\\n", "\r": "\\r", "\t": "\\t"}[ch])
+        elif ord(ch) < 0x100:
+            out.append("\\x{0:02x}".format(ord(ch)))
+        elif ord(ch) < 0x10000:
+            out.append("\\u{0:04x}".format(ord(ch)))
+        else:
+            out.append("\\U{0:08x}".format(ord(ch)))
+    return "".join(out)
+
+
+def _value_members(text):
+    """The members of an ENUM or SET declaration's `('a','b')`, each
+    exactly as stored -- case, inner spaces and all -- whether written the
+    way information_schema's COLUMN_TYPE quotes it (`''` for a quote,
+    `\\\\` for a backslash) or in DDL (`enum('a', "b")`). None when the
+    list is not one this can read.
+
+    The members are values: two declarations hold the same ones only when
+    every member matches character for character, so nothing here may
+    fold case or squeeze a space (`'Not Set'` is not `'NotSet'`)."""
+    text = text.strip()
+    if len(text) < 2 or text[0] != "(" or text[-1] != ")":
+        return None
+    members, i, end = [], 1, len(text) - 1
+    while True:
+        while i < end and text[i].isspace():
+            i += 1
+        if i >= end or text[i] not in "'\"":
+            return None
+        quote, i, member = text[i], i + 1, []
+        while True:
+            if i >= end:
+                return None
+            ch = text[i]
+            if ch == "\\":
+                # COLUMN_TYPE writes a backslash as `\\`; DDL may escape a
+                # quote. Any other escape is not read: no guessing at data.
+                if i + 1 >= end or text[i + 1] not in "\\'\"":
+                    return None
+                member.append(text[i + 1])
+                i += 2
+            elif ch == quote:
+                if i + 1 < end and text[i + 1] == quote:
+                    member.append(quote)
+                    i += 2
+                else:
+                    i += 1
+                    break
+            else:
+                member.append(ch)
+                i += 1
+        members.append("".join(member))
+        while i < end and text[i].isspace():
+            i += 1
+        if i == end:
+            break
+        if text[i] != ",":
+            return None
+        i += 1
+    return members
+
+
+def _value_list(text):
+    """The `('a','b')` of an ENUM or SET declaration in one spelling: its
+    members (_value_members) quoted the way information_schema's
+    COLUMN_TYPE quotes them, with nothing between them. None when the
+    list is not one this can read."""
+    members = _value_members(text)
+    if members is None:
+        return None
+    return "(" + ",".join("'" + m.replace("\\", "\\\\").replace("'", "''") + "'"
+                          for m in members) + ")"
+
+
+def _type_parts(column_type):
+    """(base, the rest, unsigned) of an information_schema COLUMN_TYPE,
+    lower-cased: `int(10) unsigned` -> ('int', '(10)', True). ZEROFILL
+    is unsigned, as the server spells it (`int(11) unsigned zerofill`).
+
+    An ENUM or SET keeps its value list as data (_value_list): a list
+    that cannot be read stays exactly as written, so it matches only the
+    same text."""
+    raw = str(column_type or "").strip()
+    first = raw.split("(", 1)[0].split()
+    head = first[0].lower() if first else ""
+    if head in ("enum", "set"):
+        listed = _value_list(raw[len(head):])
+        return head, raw[len(head):] if listed is None else listed, False
+    text = " ".join(raw.split()).lower()
+    rest = text[len(head):]
+    words = rest.split()
+    unsigned = "unsigned" in words or "zerofill" in words
+    rest = rest.replace("zerofill", "").replace("unsigned", "")
+    return head, "".join(rest.split()), unsigned
+
+
+def _shown_type(column_type):
+    """A declaration as the refusal reasons, the run report and the
+    ledger's text show it: on one line with its words single-spaced, a
+    control character written as its escape (printable). An ENUM or SET
+    is shown by its kind and how many members it lists, never by them:
+    its members can be values (o19debug.declared_type keeps them out of
+    the trace for the same reason), and this text reaches the console,
+    report.txt and the preflight's printed report. The declarations
+    themselves are recorded in adaptation-ledger.json, which is
+    root-only."""
+    base, _rest, _unsigned = _type_parts(column_type)
+    if base in ("enum", "set"):
+        members = _value_members(str(column_type or "").strip()[len(base):])
+        if members is None:
+            return base + " (a member list this cannot read)"
+        return "{0} ({1} member{2})".format(
+            base, len(members), "" if len(members) == 1 else "s")
+    return printable(" ".join(str(column_type).split()))
+
+
+def _declared_length(rest):
+    """N of a `(N)` declaration, or None."""
+    if len(rest) > 2 and rest[0] == "(" and rest[-1] == ")" \
+            and rest[1:-1].isdigit():
+        return int(rest[1:-1])
+    return None
+
+
+def _a(type_text):
+    """A declared type with its article, as the refusal reasons say it."""
+    return ("an " if type_text[:1].lower() in "aeiou" else "a ") + type_text
+
+
+def _text_capacity(base, length, charset):
+    """(most characters, most bytes once in utf8mb4) a value of a text
+    declaration can carry; either is None when the declaration does not
+    say. A TEXT stores bytes, so it can hold as many characters as bytes."""
+    per_char = ADAPTIVE_UTF8_CHARSETS.get(str(charset or "").lower())
+    if base in ("char", "varchar"):
+        if length is None:
+            return None, None
+        return length, length * (per_char or ADAPTIVE_MAX_CHAR_BYTES)
+    size = ADAPTIVE_LOB_BYTES[base]
+    return size, size * (1 if per_char else ADAPTIVE_MAX_CHAR_BYTES)
+
+
+def adaptive_type_refusal(source_type, carlos_type, source_charset=None):
+    """Why a source column declared `source_type` (its text stored in
+    `source_charset`) cannot fill a CARLOS column declared `carlos_type`
+    with every value arriving unchanged; None when it can: the same
+    declaration; an integer into one that holds its range; text or bytes
+    into a declaration that holds every value the source's can, in
+    utf8mb4 for text (CHAR and BINARY only from their own kind).
+
+    A deliberate copy of o19etl.adaptive_type_refusal, which this file
+    may not import and which says why at length;
+    tests/test_sql_escape_contract.py holds the two to the same answers."""
+    s_base, s_rest, s_unsigned = _type_parts(source_type)
+    t_base, t_rest, t_unsigned = _type_parts(carlos_type)
+    if not s_base:
+        return "the dump does not report its type"
+    if not t_base:
+        return "the manifest records no type for CARLOS's column"
+    source = _shown_type(source_type)
+    carlos = _shown_type(carlos_type)
+    wider = "{0} can hold values CARLOS's {1} cannot".format(_a(source), carlos)
+    if s_base in ADAPTIVE_INT_RANK and t_base in ADAPTIVE_INT_RANK:
+        s_rank, t_rank = ADAPTIVE_INT_RANK[s_base], ADAPTIVE_INT_RANK[t_base]
+        if s_unsigned and not t_unsigned:
+            # an unsigned value needs the next type up to stay positive
+            fits = t_rank > s_rank
+        else:
+            # a negative value has nowhere to go in an unsigned column
+            fits = t_rank >= s_rank and not (t_unsigned and not s_unsigned)
+        return None if fits else wider
+    s_len, t_len = _declared_length(s_rest), _declared_length(t_rest)
+    if s_base in ADAPTIVE_TEXT_TYPES and t_base in ADAPTIVE_TEXT_TYPES:
+        if t_base == "char" and s_base != "char":
+            return ("CARLOS's {0} drops the trailing spaces {1} keeps"
+                    .format(carlos, _a(source)))
+        chars, octets = _text_capacity(s_base, s_len, source_charset)
+        if t_base in ("char", "varchar"):
+            fits = None not in (chars, t_len) and chars <= t_len
+        else:
+            fits = octets is not None and octets <= ADAPTIVE_LOB_BYTES[t_base]
+            if not fits and s_base not in ("char", "varchar"):
+                # what decided it is the character set, so say which
+                return ("{0} in {1} can hold values CARLOS's {2} cannot "
+                        "once in utf8mb4".format(
+                            _a(source), source_charset or "an unreported "
+                            "character set", carlos))
+        return None if fits else wider
+    if s_base in ADAPTIVE_BINARY_TYPES and t_base in ADAPTIVE_BINARY_TYPES:
+        if t_base == "binary":
+            if (s_base, s_len) == ("binary", t_len):
+                return None
+            if s_base == "binary" and None not in (s_len, t_len) \
+                    and s_len > t_len:
+                return wider
+            return ("CARLOS's {0} would pad {1} value to its own length"
+                    .format(carlos, _a(source)))
+        size = (s_len if s_base in ("binary", "varbinary")
+                else ADAPTIVE_LOB_BYTES[s_base])
+        limit = t_len if t_base == "varbinary" else ADAPTIVE_LOB_BYTES[t_base]
+        fits = None not in (size, limit) and size <= limit
+        return None if fits else wider
+    if (s_base, s_rest, s_unsigned) == (t_base, t_rest, t_unsigned):
+        return None
+    if s_base in ("enum", "set") and s_base == t_base:
+        # shown by kind and count, never by member (_shown_type), so this
+        # says what the rule asks of the members, not which one differs
+        return ("{0} is copied only into one that lists the same members "
+                "in the same order, each spelled the same, and CARLOS's "
+                "{1} does not".format(_a(source), carlos))
+    return "{0} value would be converted to fit CARLOS's {1}".format(
+        _a(source), carlos)
+
+
+def adaptive_type_ok(source_type, carlos_type, source_charset=None):
+    """Whether a source column can fill a CARLOS column with every value
+    arriving unchanged: adaptive_type_refusal has no reason against it."""
+    return adaptive_type_refusal(source_type, carlos_type,
+                                 source_charset) is None
+
+
+def adaptive_value_refusal(source_type, carlos_type, source_nullable, rule):
+    """Why the copy itself would change a value the source column can
+    hold, once its type fits; None when it changes none: a NULL into a
+    column CARLOS cannot keep one in (NOT NULL, or a Java primitive), or a
+    zero date into a nullable DATE, DATETIME or TIMESTAMP, which the copy
+    stores as NULL. `rule` is the manifest's ruling on CARLOS's column
+    (`nullable`, `primitive`); what it does not say is read the way that
+    refuses, and so is a source nullability the server does not report.
+
+    A deliberate copy of o19etl.adaptive_value_refusal, which says why at
+    length; tests/test_sql_escape_contract.py holds the two to the same
+    answers."""
+    rule = rule if isinstance(rule, dict) else {}
+    carlos_nullable = rule.get("nullable")
+    primitive = rule.get("primitive") is True
+    source = _shown_type(source_type)
+    carlos = _shown_type(carlos_type)
+    if source_nullable is not False and (carlos_nullable is not True
+                                         or primitive):
+        held = ("a nullable {0} can hold NULL".format(source)
+                if source_nullable else
+                "the dump does not say whether its {0} can hold NULL"
+                .format(source))
+        if primitive:
+            why = ("CARLOS reads its {0} as a Java primitive, which cannot"
+                   .format(carlos))
+        elif carlos_nullable is False:
+            why = "CARLOS's {0} NOT NULL cannot".format(carlos)
+        else:
+            why = ("the manifest does not say whether CARLOS's {0} can"
+                   .format(carlos))
+        return "{0}, and {1}".format(held, why)
+    if (_type_parts(carlos_type)[0] in ADAPTIVE_ZERO_DATE_TYPES
+            and carlos_nullable is not False):
+        if carlos_nullable:
+            return ("{0} can hold a zero date, which the copy stores as "
+                    "NULL in CARLOS's nullable {1}".format(_a(source),
+                                                          carlos))
+        return ("{0} can hold a zero date, which the copy stores as NULL "
+                "if CARLOS's {1} is nullable, and the manifest does not say"
+                .format(_a(source), carlos))
+    return None
+
+
+def adaptive_decisions(entry, src_cols):
+    """The adaptive rule's decision on every `adaptive` column of one
+    manifest entry that the source carries (column, source_column,
+    source_type, source_charset, source_nullable, carlos_type,
+    carlos_nullable, carlos_primitive, origin, refusal), matched
+    case-insensitively. `src_cols` is the names alone (no type is known,
+    so every one is refused), {name: COLUMN_TYPE}, or {name: {column_type,
+    charset, nullable}} as live_column_inventory reads them.
+
+    A deliberate copy of o19etl.adaptive_decisions: this one decides what
+    the operator signs off on, that one what the copy writes. Pinned in
+    tests/test_sql_escape_contract.py."""
+    rules = entry.get("adaptive") or {}
+    if not rules:
+        return []
+    # a column the map already reads -- copied, renamed from or dropped --
+    # is never ALSO an adaptive one, whatever the manifest says
+    mapped = set(c.lower() for c in entry.get("cols", []))
+    mapped.update(entry.get("renames", {}).get(c, c).lower()
+                  for c in entry.get("cols", []))
+    mapped.update(c.lower() for c in entry.get("dropped", {}))
+    plain_copy = entry.get("class", "copy") == "copy"
+    lower = dict((c.lower(), c) for c in src_cols)
+    out = []
+    for col, rule in sorted(rules.items()):
+        real = lower.get(col.lower())
+        if real is None or col.lower() in mapped:
+            continue
+        info = src_cols[real] if isinstance(src_cols, dict) else None
+        if isinstance(info, dict):
+            source_type = info.get("column_type") or ""
+            charset = info.get("charset") or None
+            nullable = info.get("nullable")
+        else:
+            source_type, charset, nullable = info or "", None, None
+        if nullable not in (True, False):
+            nullable = None
+        rule = rule if isinstance(rule, dict) else {}
+        carlos_type = rule.get("type") or ""
+        carlos_nullable = rule.get("nullable")
+        if not plain_copy:
+            refusal = "the table is not plainly copied"
+        else:
+            refusal = adaptive_type_refusal(source_type, carlos_type,
+                                            charset)
+            if refusal is None:
+                refusal = adaptive_value_refusal(source_type, carlos_type,
+                                                 nullable, rule)
+        out.append({
+            "column": col, "source_column": real,
+            "source_type": source_type, "source_charset": charset,
+            "source_nullable": nullable, "carlos_type": carlos_type,
+            "carlos_nullable": (carlos_nullable
+                                if carlos_nullable in (True, False)
+                                else None),
+            "carlos_primitive": rule.get("primitive") is True,
+            "origin": rule.get("origin") or "", "refusal": refusal})
+    return out
+
+
+def adaptive_columns(entry, src_cols):
+    """(source spelling, CARLOS column) for every `adaptive` column the
+    copy fills from this source (adaptive_decisions, without a refusal).
+    A deliberate copy of o19etl.adaptive_columns."""
+    return [(d["source_column"], d["column"])
+            for d in adaptive_decisions(entry, src_cols)
+            if d["refusal"] is None]
 
 
 def unknown_columns(entry, col_names):
@@ -3812,10 +5317,16 @@ def unknown_columns(entry, col_names):
     the ETL side PRODUCED, so a column the preflight called unknown and
     the ETL called known has no target column to iterate and P7 reports a
     clean import over an orphaned column. Pinned in
-    tests/test_sql_escape_contract.py."""
+    tests/test_sql_escape_contract.py.
+
+    `col_names` is the names alone, or the columns with their
+    declarations (adaptive_decisions): with them, an `adaptive` column
+    the copy fills (adaptive_columns) is known, as it is to the ETL;
+    without them none is."""
     known = set(entry.get("renames", {}).get(c, c).lower()
                 for c in entry.get("cols", []))
     known.update(c.lower() for c in entry.get("dropped", {}))
+    known.update(s.lower() for s, _c in adaptive_columns(entry, col_names))
     return sorted(c for c in col_names if c.lower() not in known)
 
 
@@ -3824,27 +5335,14 @@ def check_unknown_columns(c, schema_map):
 
     Needs the schema manifest, so the standalone assessment says so
     rather than reporting a clean column inventory it never took."""
-    query = c.query
     findings = c.findings
-    live_to_manifest = c.live_to_manifest
-    schema_expr = c.schema_expr
     # --- column-level unknowns (import mode only) -------------------------
     if schema_map is not None:
-        col_map = {}
-        for row in query(
-                "SELECT TABLE_NAME, COLUMN_NAME FROM "
-                "information_schema.COLUMNS WHERE TABLE_SCHEMA = {0}"
-                .format(schema_expr)):
-            if len(row) == 2:
-                # keyed by the manifest spelling, through the same
-                # live->manifest mapping the table inventory uses
-                col_map.setdefault(live_to_manifest.get(row[0], row[0]),
-                                   set()).add(row[1])
         unknown_cols = {}
         for t, entry in schema_map.TABLES.items():
-            if entry.get("class") not in ("copy", "merge") or t not in col_map:
+            if entry.get("class") not in ("copy", "merge"):
                 continue
-            extra = unknown_columns(entry, col_map[t])
+            extra = unknown_columns(entry, c.columns.get(c.tables.get(t), ()))
             if extra:
                 unknown_cols[t] = extra
         if unknown_cols:
@@ -3857,6 +5355,7 @@ def check_unknown_columns(c, schema_map):
                 "every row) and captured to an o19_archive shadow table "
                 "as well -- never silently dropped.",
                 accept="unknown-as-archive", data=unknown_cols))
+        check_adaptive_columns(c, schema_map)
     else:
         # An ADVISORY, not an INFO, and worded as a gap rather than as a
         # schedule. "column-level unknown detection runs in import mode"
@@ -3868,21 +5367,214 @@ def check_unknown_columns(c, schema_map):
             "column-checks-deferred", ADVISORY,
             "column-level checks could not run without a CARLOS schema "
             "to compare against",
-            "Two things are unmeasured here and both refuse at P4 — "
-            "after the pre-import snapshot and the full staging restore "
-            "— with no --accept. (1) The vendor-column inventory (B2 "
-            "unknown columns) needs the schema manifest carlos-ctl "
-            "supplies. (2) o19etl's overlength and numeric-coercion "
-            "pre-checks compare every value against the TARGET column's "
-            "capacity and type, which exist only on the CARLOS host: the "
-            "manifest carries no widths. The realistic instance is "
-            "charset-driven — TEXT/BLOB capacity is BYTES, so a latin1 "
-            "`text` holding 65535 CHARACTERS at the clinic becomes a "
-            "utf8mb4 `text` holding 65535 BYTES in CARLOS, and an "
-            "identically-declared column has genuinely narrowed for any "
-            "accented content (casemgmt_note.note, eform_data, document "
-            "descriptions). Nothing here can predict either; --dry-run "
-            "cannot either, since it returns after P2."))
+            "The vendor-column inventory needs the installed CARLOS manifest. "
+            "Run import-o19 --dry-run on the CARLOS host to check those columns "
+            "and detect overlength values using the target's actual widths and "
+            "encodings. Numeric-coercion checks run before the copy. A value "
+            "that would be truncated has no --accept override."))
+
+
+def adaptation_columns(entry, live):
+    """(copied, ruling) for one manifest entry over one table's live
+    columns (as adaptive_decisions takes them):
+
+    * copied: the CARLOS columns the copy fills from the source's
+      same-named column (adaptive_decisions, without a refusal);
+    * ruling: {source column: reason} for each source column that shares
+      a name with a CARLOS column the map leaves unfilled and is NOT
+      copied into it -- the manifest holds it (`held`), or the adaptive
+      rule refuses it (adaptive_type_refusal says why). Each stays an
+      unknown column, archived as before; the reason is what a manifest
+      ruling would have to answer.
+
+    Names and declared types only: nothing here reads a row."""
+    lower = dict((n.lower(), n) for n in live)
+    decisions = adaptive_decisions(entry, live)
+    ruling = {}
+    for col, reason in sorted(entry.get("held", {}).items()):
+        real = lower.get(col.lower())
+        if real is not None:
+            ruling[real] = reason
+    for d in decisions:
+        if d["refusal"] is not None:
+            ruling[d["source_column"]] = d["refusal"]
+    return [d["column"] for d in decisions if d["refusal"] is None], ruling
+
+
+def check_adaptive_columns(c, schema_map):
+    """Report the columns the adaptive rule copies and those it rules out
+    (import mode only: it reads the schema manifest's `adaptive` and
+    `held` lists, generated by generate_manifests.py).
+
+    Neither finding changes the verdict. A ruled-out column is already
+    counted by B2-unknown-columns and preserved by its sign-off; this
+    says why CARLOS's same-named column was not used for it."""
+    adapted, ruling = {}, {}
+    for t, entry in sorted(schema_map.TABLES.items()):
+        if entry.get("class") not in ("copy", "merge"):
+            continue
+        live = c.columns.get(c.tables.get(t), ())
+        copied, ruled = adaptation_columns(entry, live)
+        if copied:
+            adapted[t] = copied
+        for col, reason in ruled.items():
+            ruling["{0}.{1}".format(t, col)] = reason
+    if adapted:
+        c.findings.append(finding(
+            "adaptive-columns", INFO,
+            "{0} column(s) in {1} table(s) the OSCAR 19 map does not carry "
+            "will fill CARLOS's same-named columns".format(
+                sum(len(v) for v in adapted.values()), len(adapted)),
+            "CARLOS has each under the same name and the source's type "
+            "holds every value unchanged, so the import copies it there "
+            "instead of archiving it. The adaptation ledger names the "
+            "dated OSCAR script each one came with.",
+            data=adapted))
+    if ruling:
+        c.findings.append(finding(
+            "columns-need-ruling", ADVISORY,
+            "{0} source column(s) share a name with a CARLOS column the "
+            "import does not fill from them".format(len(ruling)),
+            "Each keeps the treatment of a column the manifest does not "
+            "know (B2-unknown-columns): preserved as "
+            "import_archived_<column>, never dropped. The reason given is "
+            "why it was not copied; mapping one into CARLOS's column needs "
+            "a manifest ruling.",
+            data=ruling))
+
+
+#: how many script names one fingerprint list shows before it says how
+#: many more there are: the lists name exceptions, and a long one is a
+#: sign the source is not on either line rather than something to read
+FINGERPRINT_LIST_LIMIT = 12
+
+
+def patch_states(present, province):
+    """(script, origin, state) for each dated schema script of this
+    province (SCHEMA_PATCHES), in date order. `present` is the source's
+    tables and `table.column`s, lower-cased. The state is 'present' when
+    every object the script left is there, 'absent' when none is, and
+    'partial' between."""
+    out = []
+    for name, origin, prov, markers in SCHEMA_PATCHES:
+        if prov and prov != province:
+            continue
+        hits = sum(1 for m in markers if m in present)
+        if hits == len(markers):
+            state = "present"
+        elif hits == 0:
+            state = "absent"
+        else:
+            state = "partial"
+        out.append((name, origin, state))
+    return out
+
+
+def patch_level(states):
+    """The index splitting `states` best into present-before and
+    absent-after: the number of scripts at the start of the list that a
+    source at one patch level has. Partial scripts do not vote; a tie
+    goes to the later split."""
+    score = sum(1 for _n, _o, s in states if s == "absent")
+    best, best_at = score, 0
+    for i, (_n, _o, state) in enumerate(states):
+        if state == "present":
+            score += 1
+        elif state == "absent":
+            score -= 1
+        if score >= best:
+            best, best_at = score, i + 1
+    return best_at
+
+
+def _capped(names):
+    """A fingerprint list, cut at FINGERPRINT_LIST_LIMIT with a count."""
+    names = list(names)
+    if len(names) <= FINGERPRINT_LIST_LIMIT:
+        return names
+    return names[:FINGERPRINT_LIST_LIMIT] + [
+        "... {0} more".format(len(names) - FINGERPRINT_LIST_LIMIT)]
+
+
+def source_fingerprint(live_names, columns, province):
+    """Which line and patch level the source's schema looks like, from
+    its table and column names alone: never a row.
+
+    OSCAR's dated scripts (`update-YYYY-MM-DD.sql`) each leave tables or
+    columns behind; SCHEMA_PATCHES lists them (generated, see the block's
+    comment). The OSCAR 19 commit's own scripts set the patch level; the
+    scripts only later lines carry (upstream `stable`, Open-O) are
+    counted apart, because finding them says the source left the OSCAR
+    line at some point. Returns the finding's data, or None when the
+    source shows no columns to read."""
+    if not columns:
+        return None
+    present = set(t.lower() for t in live_names)
+    for table, cols in columns.items():
+        for col in cols:
+            present.add("{0}.{1}".format(table.lower(), col.lower()))
+    states = patch_states(present, province)
+    oscar = [s for s in states if s[1] == "oscar"]
+    later = [s for s in states if s[1] != "oscar"]
+    cut = patch_level(oscar)
+
+    def tally(rows):
+        out = {"present": 0, "absent": 0, "partial": 0}
+        for _n, _o, state in rows:
+            out[state] += 1
+        return out
+
+    return {
+        "oscar_scripts": tally(oscar),
+        "patch_level": oscar[cut - 1][0] if cut else "none",
+        # the cut is where present gives way to absent; when no script
+        # up to it is wholly there, it is an estimate, and says so
+        "patch_level_estimated": bool(cut) and not any(
+            s == "present" for _n, _o, s in oscar[:cut]),
+        "absent_before_level": _capped(
+            n for n, _o, s in oscar[:cut] if s == "absent"),
+        "present_after_level": _capped(
+            n for n, _o, s in oscar[cut:] if s == "present"),
+        "partial": _capped(n for n, _o, s in states if s == "partial"),
+        "later_line_scripts": tally(later),
+        "later_line_present": _capped(
+            n for n, _o, s in later if s == "present"),
+        "scripts_without_markers": SCHEMA_PATCH_UNMARKED,
+    }
+
+
+def check_source_fingerprint(c, province):
+    """Report the source's line and patch level (source_fingerprint).
+
+    Informational only: no verdict and no import decision reads it. It
+    tells the operator what is being migrated -- an OSCAR 19 at its own
+    patch level, an older OSCAR, or one that took later-line scripts --
+    which is what to say when asking for a manifest ruling."""
+    data = source_fingerprint(c.live_names, c.columns, province)
+    if data is None:
+        return
+    level = data["patch_level"]
+    later = data["later_line_scripts"]["present"]
+    if level == "none":
+        title = "source schema shows none of OSCAR's dated scripts"
+    elif data["patch_level_estimated"]:
+        title = ("source schema's patch level is estimated at {0}: no "
+                 "dated script up to it is wholly present".format(level))
+    else:
+        title = ("source schema matches OSCAR's dated scripts through "
+                 "{0}".format(level))
+    if later:
+        title += ("; {0} script(s) only later lines (stable, Open-O) "
+                  "carry are present too".format(later))
+    c.findings.append(finding(
+        "source-fingerprint", INFO, title,
+        "Read from table and column names, never from a row. A dated "
+        "script counts as present when every table or column it left is "
+        "there. The patch level is where the OSCAR 19 commit's scripts "
+        "stop being present, an estimate when none up to it is wholly "
+        "present; the lists name the exceptions. Nothing the import "
+        "decides reads this.",
+        data=data))
 
 
 def record_inventory(c):
@@ -4070,6 +5762,7 @@ def run_checks(query, properties=None, province="on", accepted=(),
     # first: everything below reads `tables`, and `tables` is only as
     # complete as this account's privileges make it
     check_account_reach(c)
+    c.columns = live_column_inventory(c)
     check_carried_credentials(c)
     check_oauth_grants(c)
     locked_notes = check_locked_notes(c)
@@ -4086,12 +5779,14 @@ def run_checks(query, properties=None, province="on", accepted=(),
     check_expired_logins(c)
     check_login_names(c)
     check_prevention_types(c)
+    check_appointment_statuses(c)
     check_rich_text_letter(c)
     check_removed_module_properties(c)
     check_indicator_templates(c)
     check_properties(c, properties, locked_notes)
     check_text_encoding(c)
     check_unknown_columns(c, schema_map)
+    check_source_fingerprint(c, province)
     record_inventory(c)
     report_query_diagnostics(c)
 
@@ -4152,10 +5847,8 @@ def render_text(report):
                      "not a clearance of them:")
         for f in unmeasured:
             lines.append("  - " + f["title"])
-        lines.append("  Each is a refusal the import makes at P4, after "
-                     "the pre-import snapshot and the")
-        lines.append("  full staging restore, and no --accept clears "
-                     "one. See the findings above.")
+        lines.append("  The target completes these checks before copying. "
+                     "See the findings above for how to proceed.")
     lines.append("")
     lines.append("Next step on a 'go': bundle the three inputs on this "
                  "server and ship them to the CARLOS host:")
@@ -4174,9 +5867,13 @@ def render_text(report):
     view_flags = ""
     if views:
         view_flags = " " + " ".join(ignore_table_flags(views[0]["data"]))
+    lines.append("  # Copy /usr/share/carlos-emr/o19-manifest/export-medication-floats.py "
+                 "from the matching CARLOS package into this private directory.")
     lines.append("  mysqldump --single-transaction --quick --skip-triggers "
-                 "{0}<db> | gzip > o19.sql.gz".format(
-                     view_flags.strip() + " " if view_flags else ""))
+                 "{0}<db> |".format(view_flags.strip() + " " if view_flags else ""))
+    lines.append("    python3 export-medication-floats.py --complete-dump "
+                 "--db <db> | gzip > o19.sql.gz.tmp")
+    lines.append("  mv o19.sql.gz.tmp o19.sql.gz")
     lines.append("    (MySQL 5.6+: add --set-gtid-purged=OFF; the import "
                  "refuses a dump that sets GTID_PURGED)")
     if views:

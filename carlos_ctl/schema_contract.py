@@ -24,6 +24,9 @@ CHARSET_MAX_BYTES = {
     **dict.fromkeys("gb18030 utf16 utf16le utf32 utf8mb4".split(), 4),
 }
 
+TEXT_BYTE_CAPACITY = {"tinytext": 255, "text": 65535, "mediumtext": 16777215, "longtext": 4294967295}
+BLOB_BYTE_CAPACITY = {k.replace("text", "blob"): v for k, v in TEXT_BYTE_CAPACITY.items()}
+
 FIELDS = {
     "defaults": ("SCHEMATA", ["SCHEMA_NAME", "DEFAULT_CHARACTER_SET_NAME", "DEFAULT_COLLATION_NAME"], "1=1"),
     "tables": ("TABLES", ["TABLE_NAME", "ENGINE", "ROW_FORMAT", "TABLE_COLLATION"], "TABLE_TYPE = 'BASE TABLE'"),
@@ -74,12 +77,42 @@ def migration_digest(root, province, exclude=()):
     for location in ("common", province):
         if not (root / location).is_dir():
             raise ValueError("missing packaged migration location: " + location)
-        for path in sorted((root / location).glob("V*.sql")):
+        # Debian installs the Java migration source next to its SQL peers.
+        # Keep the exporter's SQL-then-Java order and the historical SQL-only digest.
+        paths = sorted((root / location).glob("V*.sql")) + sorted((root / location).glob("V*__*.java"))
+        for path in paths:
             if path.name in exclude:
                 continue
             digest.update((location + "/" + path.name + "\0").encode())
             digest.update(path.read_bytes())
     return digest.hexdigest()
+
+
+def contract_sha256(document):
+    """Hash a physical contract using the representation recorded in the import ledger."""
+    return hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()
+
+
+def pre_copy_transition(schema_root, previous_sha, current, actual):
+    """Reconstruct a reviewed predecessor only when the complete physical schema matches its ledger."""
+    path = Path(schema_root) / "contracts" / "o19-pre-copy-transitions.json"
+    try:
+        transitions = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    if not isinstance(transitions, list):
+        raise ValueError("invalid packaged pre-copy transitions")
+    current_sha = contract_sha256(current)
+    for entry in transitions:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid packaged pre-copy transition")
+        if (entry.get("province") == current.get("province")
+                and entry.get("from_contract_sha256") == previous_sha
+                and entry.get("to_contract_sha256") == current_sha):
+            previous = dict(current, migration_sha256=entry.get("from_migrations_sha256"), schema=actual)
+            if contract_sha256(previous) == previous_sha:
+                return previous
+    return None
 
 
 def pre_billing_contract(schema_root, province):
@@ -143,19 +176,15 @@ def widening_columns(expected, actual):
     No values are scanned. Every other metadata attribute must match;
     this is used only to recover an import that has never copied rows.
     """
-    text = {"tinytext": 255, "text": 65535,
-            "mediumtext": 16777215, "longtext": 4294967295}
-    binary = {k.replace("text", "blob"): v for k, v in text.items()}
-
     def capacity(decl):
         """Return the storage family, size and whether that size counts bytes."""
         sized = re.fullmatch(r"(var)?(char|binary)\((\d+)\)", decl.lower())
         if sized:
             return sized.group(2), int(sized.group(3)), False
-        if decl.lower() in text:
-            return "char", text[decl.lower()], True
-        if decl.lower() in binary:
-            return "binary", binary[decl.lower()], True
+        if decl.lower() in TEXT_BYTE_CAPACITY:
+            return "char", TEXT_BYTE_CAPACITY[decl.lower()], True
+        if decl.lower() in BLOB_BYTE_CAPACITY:
+            return "binary", BLOB_BYTE_CAPACITY[decl.lower()], True
         return None
 
     adjusted = dict(actual, columns=[list(row) for row in actual["columns"]])
@@ -170,7 +199,13 @@ def widening_columns(expected, actual):
             continue
         if (not before[2] and not after[2]
                 and row[2].split("(", 1)[0] != want[2].split("(", 1)[0]):
-            continue  # fixed/variable padding semantics are not a widening
+            # Beta 11 preserves trailing spaces from OSCAR VARCHARs in
+            # these two billing fields. Recovery checks the target is still
+            # pristine before applying this exact published transition.
+            if (row[0], row[1], row[2], want[2]) not in {
+                    ("billing_on_cheader1", "hin", "char(10)", "varchar(255)"),
+                    ("billing_on_header", "specialty", "char(2)", "varchar(255)")}:
+                continue
         required = before[1]
         if after[2] and not before[2] and before[0] == "char":
             width = CHARSET_MAX_BYTES.get((row[6] or "").lower())

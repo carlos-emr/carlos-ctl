@@ -119,13 +119,14 @@ it. Everything runs with `sudo`.
 | `db [args]` | SQL shell on the EMR database as root (interactive with no args; `-e` and redirects pass through, e.g. `sudo carlos-ctl db < f.sql`) |
 | `db-info` | Show the Flyway schema migration state |
 | `db-validate` | Verify the schema matches the deployed WAR |
-| `db-migrate` | Apply pending migrations — **back up first** |
+| `db-migrate` | Apply pending migrations — **back up first**. `--local-area-code NNN` completes seven-digit phone numbers; a warning (not a failure) follows if values remain unconverted. A failed migration is cleared with `db-repair`, then `db-migrate` again |
 | `db-baseline` | Adopt an existing pre-Flyway (OSCAR 19 / OpenO) database: reconcile the live schema up to the genesis, prepare the adopted data for the forward migrations, then stamp (`--dry-run`, `--stamp-only`) — see [OSCAR 19 adoption](https://github.com/carlos-emr/carlos/blob/develop/docs/oscar19-legacy-adoption.md) |
 | `db-repair` | Fix `flyway_schema_history` after a failed migration |
 | `db-apply-settings` | Restart MariaDB if it is not running the settings in the CARLOS drop-in |
 | `db-dump` | Consistent dump to stdout |
 | `db-users` | (Re)create the databases and least-privilege accounts: `carlos` (application), `drugref`, `backup` (read-only) and `carlos_report`, the read-only account Query by Example runs as. `carlos_report` gets SELECT only on the tables the deployed WAR's grant list (`WEB-INF/classes/db/reporting/carlos_report_grants.sql`) calls reportable; the list is applied again after every `db-migrate`. The list grants every login the account has, so a `carlos_report` login for any host other than localhost and 127.0.0.1 is dropped before it runs |
 | `demo-data` | Load the fictitious demonstration dataset (~3000 `FAKE-` patients, 60 fake specialists) into an **empty**, freshly migrated database — what answering yes to the installer's demonstration-data question runs; refuses on any database holding patients, and the only removal is `destroy-data` |
+| `phone-convert` | Convert every stored phone and fax number to E.164 — **back up first**, **stop CARLOS first** (root). `--dry-run` prints counts only and needs no stop; `--local-area-code NNN` completes seven-digit numbers. The summary counts by kind and fix, seven-digit numbers, `phoneprefix`, skipped table/field and reason, emptied values, added rows and a warning when values were not stored; never a number. Originals stay in `phone_number_original` |
 
 ### Certificates
 
@@ -185,27 +186,153 @@ export/download and authenticated asynchronous browser qualification checks.
 The [export command contract](cds-export-command.md) records the shared process
 transport, exact delegation scope, lifecycle, compatibility and completion rules.
 
+## Phone and fax numbers
+
+`phone-convert` rewrites stored phone and fax numbers as E.164 (for example
+`+16045550123`, an extension as `;ext=22`); `db-migrate` and `demo-data` do the
+same, and `db-baseline --dry-run` reports the counts and names
+`carlos-ctl db-migrate --local-area-code NNN` when seven-digit numbers exist.
+`import-o19 --local-area-code NNN` converts during the import (step `phones`,
+between P6 and P7): refused with `--dev-target` and `--mariadb-arg`, kept
+across `--resume` (a conflicting code is refused), shown in the dry run as
+"Phone numbers (dry run)", and checked against the archive in P7. Converting
+needs the service stopped; a failed migration is cleared with
+`carlos-ctl db-repair` and then `carlos-ctl db-migrate`. All of it is off
+beside a CARLOS whose manifest lacks the `PHONE_CONVERSION` marker.
+
 ## OSCAR 19 historical billing files
 
-The beta7 package pair (carlos-ctl 1.3.2) imports repeated Ontario billing
-filenames through an audited mapping. Every submission, ID, timestamp and
-original filename is preserved. Every member of a colliding group receives
-a unique name; an old shared file is not assigned to a submission by guesswork.
-The OHIP and HTML columns share one file namespace, including a basename
-used just once in each table.
-Original names remain reserved for future billing. The import report and
-root-only `billing-files-details.txt` identify the reconciliation work.
-Files included in the restored document tree are preserved. Check missing
-source files and custom `HOME_DIR` locations separately, especially when
-using `--skip-documents`.
+The dry run and live import look for nonempty files in the backed-up billing
+directory. OSCAR can regenerate an older billing file under a shared name,
+so the default live import keeps only unambiguous generations backed by a
+file. The full source generation tables are preserved in `o19_archive`
+and its CSV export. The backup's billing files are restored with the
+documents tree for review.
 
-CARLOS gates ambiguous historical downloads and regeneration until the exact
-file is reconciled. The mapping survives cleanup in `o19_archive`, its CSV
-export, and the live `billing_filename_import` table. See the application's
-[migration and recovery runbook](https://github.com/carlos-emr/carlos/blob/main/docs/o19-import-deb.md#historical-ontario-billing-filenames-beta7).
-Schema manifest format 2 and ETL contract 4 require the matched package pair.
-A beta6 import that already copied data uses the tested restore-and-restart
-procedure; a changed package contract cannot be resumed across a partial copy.
+If the clinic confirms that all eligible files with repeated exact names
+belong to the highest generation IDs, pass
+`--accept latest-billing-generation` before the billing copy starts.
+The dry run shows how that choice affects the live rows.
+
+The root-only `billing-files-details.txt` lists each generation's disposition.
+An external `HOME_DIR` outside the archive and `--skip-documents` leave
+the generation rows in the archive. A file claimed by both billing tables
+or filenames that conflict under the target's unique index are also listed
+there for review.
+
+Imports that already started copying billing generations finish under their
+recorded policy. See the application runbook for those mappings. [Legacy billing filename reconciliation](https://github.com/carlos-emr/carlos/blob/main/docs/o19-import-deb.md#historical-ontario-billing-filenames-beta7)
+
+## OSCAR 19 text encoding
+
+`--accept keep-unrepairable-text` carries the full source value when the
+import cannot verify a complete repair. Dry runs show the affected columns
+and the validation report gives the retained counts.
+`--accept charset-repair` authorizes the verified per-value repairs.
+
+## OSCAR databases from other lines
+
+The import maps one OSCAR 19 commit. A clinic on an older OSCAR, or one
+that took scripts of a later line (upstream `stable`, Open-O), reaches it
+with tables and columns that commit lacks. Three things help with that,
+all read from names and declared types, never from a row:
+
+- **Source fingerprint.** The preflight's `source-fingerprint` finding
+  (informational, both modes) names the last of OSCAR's dated schema
+  scripts (`update-YYYY-MM-DD.sql`) the source has, the exceptions on
+  either side of it, and any scripts only later lines carry. The scripts
+  and the tables or columns each one left are generated into
+  `o19_preflight.py` by carlos's `generate_manifests.py`.
+- **Adaptive columns.** A source column the map does not carry is copied
+  into CARLOS's column of the same name when the manifest marks that
+  column adaptive (a plainly copied table; not a key, generated, login
+  or foreign-key column; inherited from OSCAR's lineage rather than
+  added by a CARLOS migration) and the source's declaration holds every
+  value it can carry unchanged: the same type (for an ENUM or SET, the
+  same members in the same order, each spelled exactly, since case and
+  inner spaces are part of a value); an integer into one that holds its
+  range (ZEROFILL counts as unsigned); text into text that holds as many
+  characters (a CHAR only from a CHAR, which drops trailing spaces) or,
+  for the TEXT types, as many bytes once in utf8mb4, a character set
+  other than utf8/utf8mb4 counted at four bytes for each byte it stores;
+  bytes into bytes that hold as many (a BINARY only from the same
+  BINARY, which pads). The copy must also change no value the source
+  can hold: a nullable source is not copied into a column CARLOS
+  declares NOT NULL or reads as a Java primitive (the copy would store
+  the type's zero for its NULL), and a DATE, DATETIME or TIMESTAMP is
+  not copied into a nullable CARLOS column (the copy would store a zero
+  date as NULL). The manifest records CARLOS's side of both. The rule
+  reads the declarations alone, so a copied column can never meet the
+  width check's refusal, which no `--accept` clears; a column that might
+  keeps the `unknown-as-archive` treatment it had before, every value as
+  the clinic had it. A column the rule copies needs no sign-off. One it
+  leaves to the archive path is an unknown column like any other: it is
+  counted by `B2-unknown-columns` and preserved once
+  `--accept unknown-as-archive` is given, and `columns-need-ruling`
+  lists it with the reason CARLOS's same-named column was not used.
+- **Adaptation ledger.** `adaptation-ledger.txt` and
+  `adaptation-ledger.json`, written at P2 (dry run included), give one
+  line for every staged table and, for each table the import copies or
+  merges, for every column of it that is not a routine copy, with the
+  decision and why. A table kept whole (reference, archive, drop or
+  unknown) is its one line: every column goes where it goes. The ledger
+  also names the manifest's tables the dump lacks. `adaptation-ledger.txt`
+  lists them in two groups: those whose CARLOS rows stand, under
+  `CARLOS's own (empty or seeded) tables stand:`, and those P4 empties of
+  the rows the CARLOS host wrote there itself, under `emptied instead:`.
+  `adaptation-ledger.json` lists every one in `manifest_tables_absent`
+  and the ones P4 empties in `manifest_tables_absent_cleared`, and
+  `counts` carries both numbers. The ledger is optional and the writes
+  after it are not: P2 writes it only when the workspace's volume keeps
+  16 MiB free once it is, for the content-transfer report and the run's
+  state, and otherwise logs why and writes none. Both files are written
+  under a `.partial` name and published once both are complete;
+  `--cleanup` retires any a stopped P2 left with the rest of the run.
+
+All of it is logged where the rest of the import is. P2 prints the
+ledger's one-line summary and writes a `P2 adaptation ledger` block to
+`report.txt`, after the `P2 preflight` block that records its verdict:
+the source fingerprint, then the adapted columns and those awaiting a
+ruling, by name. P4 writes an `adaptive columns planned`
+block before its prechecks and copies: each column the copy is to fill,
+with both declarations and the script CARLOS has it from, and each it is
+to archive instead, with why. The rule decides from the manifest, so a
+rehearsal plans what a packaged import plans. The copy writes into the
+target as the target declares it, so P4 puts the target's own
+declaration of each column the copy fills to the same tests, and
+requires a text column to be in utf8mb4, as CARLOS declares it. A
+target that declares one so that a value would change (a narrower
+type, a NOT NULL that would fill a NULL, a nullable date that would
+empty a zero date, text in another character set: a development build
+or a hand-altered database can), or that computes it (a generated
+column, which no copy can write), is refused among P4's pre-checks,
+before the first write, with both declarations and why. One that
+differs without changing a value, a wider type say, is named in an
+`adaptive columns this target declares otherwise than the manifest`
+block. A name from the dump is shown with its control characters
+escaped. A declared ENUM or SET is shown by its kind and member count,
+never its members, which can be values: on the console, in
+`report.txt`, in the preflight report and in `adaptation-ledger.txt`.
+`adaptation-ledger.json` records each adaptive or refused column's
+declarations as the server reports them, members included. In
+`import-debug.jsonl` the records of the operations that read or write a
+table's column values (its copy's inserts and value checks, and the
+copied-value checks after it) carry `adaptive_columns` when the copy
+fills any: each one's source column, both declarations, character set
+and script, an ENUM or SET by its kind alone. A width check's record
+carries only its own column's, if that column is adaptive, and an
+operation given its own small context (schema metadata, row counts, a
+range's bounds) carries none. A failed read of the ledger's column
+definitions, the client failing to start included, is a `failed`
+record like any other P2 operation, and P2 goes on without a ledger.
+So does a workspace with no room left for the ledger's block in
+`report.txt`: P2 has recorded its verdict first, and removes the
+ledger's files to give their space back.
+With `--debug`, P2 adds an `adaptation_planned` record holding the
+ledger's decisions.
+
+The ETL contract is 8 from 1.4.0: an import whose copy started
+under an earlier contract finishes with the package that started it.
 
 ## OSCAR 19 temporal checks
 
@@ -237,17 +364,33 @@ fields, and rejects conflicting patients or modules. The document phase
 handles the three known stock Rich Text
 Letter assets according to package ownership, normalizes the exact legacy
 `${oscar_image_path}/` marker, and ignores comments and script bodies when
-enumerating static eForm assets. It checks that every referenced clinic
-document and eForm asset came from the source tar, so a nonempty target
-placeholder does not hide missing source material. Final verification repeats
-the source and service-account readability checks. Verified private snapshots
-are reused between assessment and the real import to reduce disk use.
+enumerating static eForm assets. It checks clinic documents and eForm assets
+against the source archive. Final verification repeats the source and
+service-account readability checks. Verified private snapshots are reused
+between assessment and the real import to reduce disk use.
 
 A beta7 import that has already copied rows cannot resume under beta8.
 Restore its pre-import database, document tree and import state, then run a
 fresh assessment and import with the matched packages. The
 [application runbook](https://github.com/carlos-emr/carlos/blob/main/docs/o19-import-deb.md#beta8-package-pair-and-a-beta7-import-already-in-progress)
 has the complete recovery sequence.
+
+### Attachments absent from an OSCAR 19 backup
+
+Run `import-o19 --dry-run` with the complete backup set to check the staged
+document references against the archive. `preflight-documents-details.txt`
+lists the affected records in the root-only import workspace.
+
+After reviewing the list, add `--accept missing-source-documents` to the
+real import to attach one PDF notice to each chart document whose original
+file is absent from the OSCAR 19 backup. The notice reads **Source document
+unavailable** and identifies the source backup as the gap. The private
+`documents-details.txt` maps each notice to its original filename, and the
+final verification report gives the count. Empty files, unsafe paths,
+missing HRM reports and missing eForm assets require source correction.
+
+For a run that stopped at document reconciliation, repeat the original
+command with the same inputs and add `--resume --accept missing-source-documents`.
 
 ## CDS import
 
@@ -289,7 +432,7 @@ delegation. `sudo` does not grant clinical attribution by itself.
 | `--synthetic`, `--course ID`, `--timeshift DAYS` | Approved synthetic/anonymized workflow; course/nonzero shift require synthetic mode, which cannot merge real charts |
 | `--status-submission KEY` | Read-only recovery after acceptance output loss; same verified OS operator and selected provider; unknown outcome remains uncertain, never resubmits |
 | `--status RUN_ID`, `--resume RUN_ID`, `--cancel RUN_ID`, `--report RUN_ID` | Mutually exclusive existing-run operations, always with `--provider ID`; source/import options cannot be replaced |
-| `--abandon --run RUN_ID --confirm RUN_ID --reason TEXT` | Close a stopped, already cancelled import that cannot complete; see below. Always with `--provider ID`; always exits `4` |
+| `--abandon --run RUN_ID --confirm RUN_ID --reason TEXT` | Close a stopped, cancelled import with `--provider ID`. Verify `ABANDONED` using `--status` as described below. |
 
 The foreground import command streams the engine's safe progress and waits for
 its outcome. It does not capture batch output in memory. The engine retains
@@ -319,7 +462,10 @@ outcome and must not be treated as proof of rollback.
 A stopped import that has written charts keeps them held, and the EMR closed
 for ordinary clinical work, until it completes. When it cannot complete (the
 same defect stops every resume, or an upgrade changed the ruleset it is bound
-to), its own operator closes it with an audited abandon after cancelling it:
+to), an authorized operator can cancel the run and record an audited abandonment.
+The operator's live root delegation must cover the run's provider, facility and
+program. This also permits recovery of a run started by someone else or in the
+browser.
 
 ```bash
 sudo carlos-ctl cds-import --cancel RUN_ID --provider 999998
@@ -327,19 +473,26 @@ sudo carlos-ctl cds-import --abandon --run RUN_ID --confirm RUN_ID \
   --reason "defect stops every resume; vendor ticket 1234" --provider 999998
 ```
 
-The engine refuses, and changes nothing, unless the run is stopped after
-writing, cancelled and free of a pending resume or review, and the operator
-and provider are the run's own. No clinical data is deleted or changed: each
-held chart's committed rows are checked against their sealed receipts, the
-charts are released incomplete and marked `ABANDONED`, the run becomes
-`ABANDONED` for good, and the maintenance window reopens once no other import
-holds a chart. The reason (one line, at most 1000 characters) goes to the
-run's protected record and is never printed; like any argument it is briefly
-visible to other administrators on the host, so never name a patient in it.
-The command always exits `4`, and every released chart needs clinical
-reconciliation. It needs a CARLOS release whose engine advertises the abandon
-operation (`CDS_HANDSHAKE` otherwise); see the CARLOS CDS import operator
-guide for the full procedure.
+The engine requires a stopped, cancelled run with committed work and no pending
+resume or review. It checks the committed rows against
+their sealed receipts before releasing the held charts as incomplete. Use an
+operational reason of at most 1000 characters on one line. The reason goes into
+the protected run record, and other local users may see it in the command's process
+arguments. Keep patient identifiers and confidential details out of the reason.
+
+A recorded abandonment returns `4`. A refusal or incomplete outcome can also return
+`4`. Invalid arguments return `1`, a handshake or runtime failure returns `2`, and
+denied authority returns `3`. Check the run with the following command and confirm
+`ABANDONED` before treating the chart holds as released.
+
+```bash
+sudo carlos-ctl cds-import --status RUN_ID --provider 999998
+```
+
+Each released chart needs clinical reconciliation. Check `maintenanceReleaseState`
+separately. `RELEASED` confirms the maintenance window reopened. Another import
+holding a chart can defer release, and a failed release can require reconciliation.
+The CARLOS CDS import operator guide covers the recovery procedure.
 
 Only `/etc/carlos-emr/carlos.properties` is selected by this host adapter; no
 credential is placed in argv. The root wrapper records the verified invoking
