@@ -8,11 +8,12 @@ import hashlib
 from io import StringIO
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest import mock
 
-from carlos_ctl import o19etl, o19import, schema_contract
+from carlos_ctl import o19etl, o19import, o19manifest, schema_contract
 
 
 def metadata(kind="varchar(30)"):
@@ -42,6 +43,9 @@ class TestWideningTransition(unittest.TestCase):
                              "to_contract_sha256": schema_contract.contract_sha256(new)}
                     path.write_text(json.dumps([entry]))
                     self.assertEqual(schema_contract.pre_copy_transition(root, old_sha, new, old["schema"]), old)
+                    path.write_text(json.dumps([entry, dict(entry, from_migrations_sha256="e" * 64)]))
+                    with self.assertRaisesRegex(ValueError, "duplicate"):
+                        schema_contract.pre_copy_transition(root, old_sha, new, old["schema"])
                     for stored, ledger, candidate, physical in [
                             (entry, "different ledger", new, old["schema"]),
                             (entry, old_sha, new, metadata("text")),
@@ -100,6 +104,164 @@ class TestWideningTransition(unittest.TestCase):
             self.assertEqual(schema_contract.widening_columns(after, before), [table + "." + col])
             after["columns"][0][7] = "utf8mb4_bin"
             self.assertEqual(schema_contract.widening_columns(after, before), [])
+
+
+class TestBeta10PreCopyRecovery(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.root / "contracts").mkdir()
+        self.transitions = self.root / "contracts/o19-pre-copy-transitions.json"
+        self.source_set = self.root / "source-set.json"
+        self.profile_path = self.root / o19manifest.BETA10_MANIFEST_FILE
+        self.tables = {name: {"class": kind} for name, kind in (
+            ("secObjPrivilege", "merge"), ("secObjectName", "merge"), ("site", "copy"),
+            ("security", "copy"), ("log", "copy"), ("old_clinical_table", "copy"))}
+        on_counts = {"secObjPrivilege": 516, "secObjectName": 133, "security": 1}
+        bc_tables = dict(self.tables, teleplan_adj_codes={"class": "copy"})
+        bc_counts = dict(on_counts, secObjPrivilege=518, secObjectName=134)
+        policy = {"O19_PROFILE": "on", "SUPPORTED_PROVINCES": ["on", "bc"], "TABLES": self.tables,
+                  "STARTUP_CREATED_ROWS": [["site", "name = 'Main Clinic'"]],
+                  "PRISTINE_TOLERATED_TABLES": ["log"], "SEED_USER_NAME": "seed",
+                  "SEED_ROW_COUNTS": on_counts,
+                  "PROFILES": {"bc": {"O19_PROFILE": "bc", "TABLES": bc_tables,
+                                      "SEED_ROW_COUNTS": bc_counts, "PRISTINE_TOLERATED_TABLES": ["log"]}}}
+        self.profile_bytes = json.dumps(policy).encode()
+        self.profile_path.write_bytes(self.profile_bytes)
+        self.enterContext(mock.patch.dict("os.environ", {o19manifest.MANIFEST_DIR_ENV: str(self.root)}))
+        self.enterContext(mock.patch.object(o19manifest, "BETA10_MANIFEST_SIZE", len(self.profile_bytes)))
+        self.enterContext(mock.patch.object(o19manifest, "BETA10_MANIFEST_SHA256",
+                                            hashlib.sha256(self.profile_bytes).hexdigest()))
+        self.predecessors = self.enterContext(mock.patch.object(o19manifest, "BETA10_PREDECESSORS", {}))
+        self.enterContext(mock.patch.object(o19import.HOST, "pre_copy_transition",
+                                           side_effect=lambda *args: schema_contract.pre_copy_transition(self.root, *args)))
+        self.backup = self.enterContext(mock.patch.object(o19import.HOST, "pre_import_backup", return_value=(True, "")))
+        self.migrate = self.enterContext(mock.patch.object(o19import.HOST, "import_schema_upgrade", return_value=0))
+        self.enterContext(mock.patch.object(o19import.HOST, "backup_configured", return_value=True))
+        self.users = [["seed"]]
+
+    def target(self, province):
+        previous = {"format": schema_contract.FORMAT, "province": province,
+                    "migration_sha256": "a" * 64, "schema": metadata()}
+        current = dict(previous, migration_sha256="b" * 64, schema=metadata("varchar(80)"))
+        self.previous_sha = schema_contract.contract_sha256(previous)
+        self.current_sha = schema_contract.contract_sha256(current)
+        self.predecessors[self.previous_sha] = (province, previous["migration_sha256"])
+        self.entry = {"province": province, "from_contract_sha256": self.previous_sha,
+                      "from_migrations_sha256": previous["migration_sha256"], "to_contract_sha256": self.current_sha}
+        self.transitions.write_text(json.dumps([self.entry]))
+        self.source_set.write_text(json.dumps({"target_contract_sha256": self.previous_sha, "sources": ["retained"]}))
+        self.rows = {"secObjPrivilege": 517, "secObjectName": 137, "security": 1, "log": 3, "site": 1,
+                     "old_clinical_table": 0}
+        if province == "bc":
+            self.rows.update(secObjPrivilege=519, secObjectName=138, teleplan_adj_codes=0)
+        ctx = {"state_dir": str(self.root), "resume": True, "contract_refresh": True, "dev_target": False,
+               "state": {"inputs": {"target_contract_sha256": self.previous_sha}, "phases": {"stage": {"status": "done"}}},
+               "province": province, "target_db": "carlos", "query": self.query,
+               "schema_contract": current, "previous_contract_sha256": self.previous_sha,
+               "target_contract_sha256": self.current_sha}
+        return ctx, previous["schema"]
+
+    def query(self, sql):
+        if sql.startswith("SELECT TABLE_NAME"):
+            return [[table] for table in self.rows]
+        if sql.startswith("SELECT user_name "):
+            return self.users
+        table = re.search(r"`carlos`\.`([^\x60]+)`", sql)[1]
+        return [[self.rows[table]]]
+
+    def test_uses_full_province_policy_and_checks_current_seeds_before_rebinding(self):
+        for province, destination_is_pristine in (("on", True), ("bc", True), ("bc", False)):
+            with self.subTest(province=province, destination_is_pristine=destination_is_pristine):
+                self.backup.reset_mock()
+                self.migrate.reset_mock()
+                ctx, actual = self.target(province)
+                target_tables = dict(self.tables)
+                target_tables.pop("old_clinical_table")
+                target_counts = {"secObjPrivilege": 550, "secObjectName": 140, "security": 1}
+                if province == "bc":
+                    target_tables["teleplan_adj_codes"] = {"class": "copy"}
+                    target_counts["teleplan_adj_codes"] = 70
+                with mock.patch.multiple(o19import.o19map_schema, TABLES=target_tables,
+                                         SEED_ROW_COUNTS=target_counts, O19_PROFILE=province,
+                                         SUPPORTED_PROVINCES=("on", "bc"), SEED_USER_NAME="seed",
+                                         STARTUP_CREATED_ROWS=[["site", "name = 'Main Clinic'"]],
+                                         PRISTINE_TOLERATED_TABLES=["log"]), \
+                        mock.patch.object(o19import, "run_p0_capacity"), \
+                        mock.patch.object(o19import.HOST, "flyway_validate", return_value=0) as validate, \
+                        mock.patch.object(schema_contract, "capture", return_value=actual) as capture:
+                    def migrate():
+                        self.backup.assert_called_once_with()
+                        self.assertEqual(json.loads(self.source_set.read_text())["target_contract_sha256"], self.previous_sha)
+                        self.assertIs(o19import.o19map_schema.TABLES, target_tables)
+                        capture.return_value = ctx["schema_contract"]["schema"]
+                        self.rows.update(target_counts)
+                        if not destination_is_pristine:
+                            self.rows["teleplan_adj_codes"] = 69
+                        return 0
+                    self.migrate.side_effect = migrate
+                    if destination_is_pristine:
+                        o19import.run_p0(ctx)
+                    else:
+                        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                            o19import.run_p0(ctx)
+                    validate.assert_called_once_with()
+                self.migrate.assert_called_once_with()
+                expected = self.current_sha if destination_is_pristine else self.previous_sha
+                self.assertEqual(ctx["state"]["inputs"]["target_contract_sha256"], expected)
+                self.assertEqual(json.loads(self.source_set.read_text()),
+                                 {"target_contract_sha256": expected, "sources": ["retained"]})
+
+    def test_refuses_extra_clinical_rows_missing_stock_or_foreign_login_before_backup(self):
+        for rows, users in (({"old_clinical_table": 1}, [["seed"]]),
+                            ({"secObjPrivilege": 517}, [["seed"]]),
+                            ({"teleplan_adj_codes": 1}, [["seed"]]),
+                            ({}, [["different-login"]])):
+            with self.subTest(rows=rows, users=users):
+                ctx, actual = self.target("bc")
+                self.rows.update(rows)
+                self.users = users
+                with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                    o19import.prepare_pre_copy_upgrade(ctx, actual)
+        self.backup.assert_not_called()
+        self.migrate.assert_not_called()
+
+    def test_refuses_missing_wrong_or_duplicate_beta10_pair_even_when_schema_only_widens(self):
+        for outcome in ("missing", "wrong-migration", "wrong-destination", "duplicate",
+                        "wrong-province", "wrong-physical", "wrong-ledger", "altered-profile", "missing-profile"):
+            with self.subTest(outcome=outcome):
+                ctx, actual = self.target("on")
+                self.profile_path.write_bytes(self.profile_bytes)
+                if outcome == "missing":
+                    self.transitions.unlink()
+                elif outcome == "wrong-migration":
+                    self.transitions.write_text(json.dumps([dict(self.entry, from_migrations_sha256="c" * 64)]))
+                elif outcome == "wrong-destination":
+                    self.transitions.write_text(json.dumps([dict(self.entry, to_contract_sha256="c" * 64)]))
+                elif outcome == "duplicate":
+                    self.transitions.write_text(json.dumps([self.entry, self.entry]))
+                elif outcome == "wrong-province":
+                    ctx["province"] = "bc"
+                elif outcome == "wrong-physical":
+                    actual = metadata("varchar(31)")
+                elif outcome == "wrong-ledger":
+                    ctx["state"]["inputs"]["target_contract_sha256"] = "c" * 64
+                elif outcome == "altered-profile":
+                    self.profile_path.write_bytes(self.profile_bytes.replace(b"seed", b"fake"))
+                elif outcome == "missing-profile":
+                    self.profile_path.unlink()
+                with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                    o19import.prepare_pre_copy_upgrade(ctx, actual)
+        self.backup.assert_not_called()
+        self.migrate.assert_not_called()
+
+    def test_etl_phase_marker_prevents_upgrade_and_rebind_without_a_progress_file(self):
+        ctx, actual = self.target("on")
+        ctx["state"]["phases"]["etl"] = {"status": "in-progress"}
+        o19import.prepare_pre_copy_upgrade(ctx, actual)
+        o19import.commit_pre_copy_contract(ctx)
+        self.backup.assert_not_called()
+        self.migrate.assert_not_called()
+        self.assertEqual(ctx["state"]["inputs"]["target_contract_sha256"], self.previous_sha)
 
 
 class TestPreCopyRecovery(unittest.TestCase):

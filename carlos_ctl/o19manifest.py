@@ -25,9 +25,11 @@ the CARLOS host will import into; `render_preflight_block` is a copy of
 the generator's renderer and must stay byte-for-byte with it.
 """
 
+import hashlib
 import json
 import os
 import tempfile
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 from .util import SHARE
@@ -66,6 +68,19 @@ MANIFEST_FILES = {
     "o19map-schema": "o19map_schema.json",
     "o19map-props": "o19map_props.json",
     "o19-preflight": "o19_preflight.json",
+}
+
+# Exact bytes of debian/assets/o19-manifest/o19map_schema.json from the
+# published CARLOS 2026.08.0-beta10 tag (e82bfe3876f40800581c57d28b88adc8f1498d55).
+BETA10_MANIFEST_FILE = "o19map_schema.beta10.json"
+BETA10_MANIFEST_SHA256 = "dbdddc3d9b2228024ae6fa7bf8d7fbbf78691eed2bae8319d7bf44ab3e8eefd9"
+BETA10_MANIFEST_SIZE = 1221536
+BETA10_PREDECESSORS = {
+    # Recorded physical contract hash: (province, published migration hash).
+    "c91172a797fc9d165bdd62d752e4f7c7fae16d04d7513e06e90c1fa8998b62b2":
+        ("on", "ba49a0e2626cf0269fc5580d459b9e8c006fa07982ca445b24d3b587beb7333a"),
+    "a5438cc9634b67f12c7f532a78661e0c3d115254e50d3e902b1f20d6d9b74087":
+        ("bc", "0968ccc83d52bd44949c70eb6dad02b110ad8b655945834e590963f100a69147"),
 }
 
 MARKER_BEGIN = "# === BEGIN GENERATED DATA (generate_manifests.py) ==="
@@ -132,6 +147,22 @@ def manifest_dir() -> str:
 
 def manifest_path(kind: str) -> str:
     return os.path.join(manifest_dir(), MANIFEST_FILES[kind])
+
+
+def load_beta10_pristine_profile(province: str):
+    """Read the published predecessor's complete pristine rules without rebinding the ETL."""
+    path = os.path.join(manifest_dir(), BETA10_MANIFEST_FILE)
+    with open(path, "rb") as handle:
+        raw = handle.read(BETA10_MANIFEST_SIZE + 1)
+    if len(raw) != BETA10_MANIFEST_SIZE or hashlib.sha256(raw).hexdigest() != BETA10_MANIFEST_SHA256:
+        raise ManifestError("the packaged Beta 10 pristine manifest does not match the published bytes")
+    data = json.loads(raw)
+    if province != data["O19_PROFILE"]:
+        data.update(data["PROFILES"].get(province, {}))
+    if data["O19_PROFILE"] != province or province not in data["SUPPORTED_PROVINCES"]:
+        raise ManifestError("the packaged Beta 10 pristine manifest does not carry the required province")
+    return SimpleNamespace(**{name: data[name] for name in (
+        "TABLES", "SEED_ROW_COUNTS", "PRISTINE_TOLERATED_TABLES", "STARTUP_CREATED_ROWS", "SEED_USER_NAME")})
 
 
 def load(kind: str) -> Dict[str, Any]:

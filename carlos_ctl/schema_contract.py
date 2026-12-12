@@ -100,15 +100,20 @@ def pre_copy_transition(schema_root, previous_sha, current, actual):
     if not isinstance(transitions, list):
         raise ValueError("invalid packaged pre-copy transitions")
     current_sha = contract_sha256(current)
+    matching = []
     for entry in transitions:
         if not isinstance(entry, dict):
             raise ValueError("invalid packaged pre-copy transition")
         if (entry.get("province") == current.get("province")
                 and entry.get("from_contract_sha256") == previous_sha
                 and entry.get("to_contract_sha256") == current_sha):
-            previous = dict(current, migration_sha256=entry.get("from_migrations_sha256"), schema=actual)
-            if contract_sha256(previous) == previous_sha:
-                return previous
+            matching.append(entry)
+    if len(matching) > 1:
+        raise ValueError("duplicate packaged pre-copy transition for this province and contract pair")
+    if matching:
+        previous = dict(current, migration_sha256=matching[0].get("from_migrations_sha256"), schema=actual)
+        if contract_sha256(previous) == previous_sha:
+            return previous
     return None
 
 
