@@ -152,8 +152,16 @@ def manifest_path(kind: str) -> str:
 def load_beta10_pristine_profile(province: str):
     """Read the published predecessor's complete pristine rules without rebinding the ETL."""
     path = os.path.join(manifest_dir(), BETA10_MANIFEST_FILE)
-    with open(path, "rb") as handle:
-        raw = handle.read(BETA10_MANIFEST_SIZE + 1)
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(BETA10_MANIFEST_SIZE + 1)
+    except FileNotFoundError as exc:
+        raise ManifestError(
+            f"Beta 10 recovery manifest not found: {path}. Install the matching carlos-emr "
+            "upgrade package that supplies this manifest and its recovery transition "
+            "(check with `dpkg -l carlos-emr carlos-ctl`), then rerun the original "
+            "`carlos-ctl import-o19` command with `--resume`."
+        ) from exc
     if len(raw) != BETA10_MANIFEST_SIZE or hashlib.sha256(raw).hexdigest() != BETA10_MANIFEST_SHA256:
         raise ManifestError("the packaged Beta 10 pristine manifest does not match the published bytes")
     data = json.loads(raw)

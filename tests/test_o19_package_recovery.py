@@ -25,6 +25,18 @@ def metadata(kind="varchar(30)"):
 
 
 class TestWideningTransition(unittest.TestCase):
+    def test_recognizes_both_published_beta10_predecessors(self):
+        # From the published 2026.08.0-beta10 ON and BC schema contracts (e82bfe38).
+        expected = {
+            "c91172a797fc9d165bdd62d752e4f7c7fae16d04d7513e06e90c1fa8998b62b2":
+                ("on", "ba49a0e2626cf0269fc5580d459b9e8c006fa07982ca445b24d3b587beb7333a"),
+            "a5438cc9634b67f12c7f532a78661e0c3d115254e50d3e902b1f20d6d9b74087":
+                ("bc", "0968ccc83d52bd44949c70eb6dad02b110ad8b655945834e590963f100a69147"),
+        }
+        for contract_sha, (province, migration_sha) in expected.items():
+            with self.subTest(province=province):
+                self.assertEqual(o19manifest.BETA10_PREDECESSORS.get(contract_sha), (province, migration_sha))
+
     def test_packaged_transition_binds_ledger_physical_source_and_destination(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -227,7 +239,7 @@ class TestBeta10PreCopyRecovery(unittest.TestCase):
 
     def test_refuses_missing_wrong_or_duplicate_beta10_pair_even_when_schema_only_widens(self):
         for outcome in ("missing", "wrong-migration", "wrong-destination", "duplicate",
-                        "wrong-province", "wrong-physical", "wrong-ledger", "altered-profile", "missing-profile"):
+                        "wrong-province", "wrong-physical", "wrong-ledger", "altered-profile"):
             with self.subTest(outcome=outcome):
                 ctx, actual = self.target("on")
                 self.profile_path.write_bytes(self.profile_bytes)
@@ -247,12 +259,28 @@ class TestBeta10PreCopyRecovery(unittest.TestCase):
                     ctx["state"]["inputs"]["target_contract_sha256"] = "c" * 64
                 elif outcome == "altered-profile":
                     self.profile_path.write_bytes(self.profile_bytes.replace(b"seed", b"fake"))
-                elif outcome == "missing-profile":
-                    self.profile_path.unlink()
                 with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                     o19import.prepare_pre_copy_upgrade(ctx, actual)
         self.backup.assert_not_called()
         self.migrate.assert_not_called()
+
+    def test_missing_beta10_manifest_explains_the_package_remedy_before_backup(self):
+        ctx, actual = self.target("on")
+        source_set_before = self.source_set.read_bytes()
+        self.profile_path.unlink()
+        stderr = StringIO()
+
+        with redirect_stderr(stderr), self.assertRaises(SystemExit):
+            o19import.prepare_pre_copy_upgrade(ctx, actual)
+
+        self.assertIn(f"Beta 10 recovery manifest not found: {self.profile_path}", stderr.getvalue())
+        self.assertIn("matching carlos-emr upgrade package", stderr.getvalue())
+        self.assertIn("dpkg -l carlos-emr carlos-ctl", stderr.getvalue())
+        self.assertIn("rerun the original `carlos-ctl import-o19` command with `--resume`", stderr.getvalue())
+        self.backup.assert_not_called()
+        self.migrate.assert_not_called()
+        self.assertNotIn("package-recovery", ctx["state"]["phases"])
+        self.assertEqual(self.source_set.read_bytes(), source_set_before)
 
     def test_etl_phase_marker_prevents_upgrade_and_rebind_without_a_progress_file(self):
         ctx, actual = self.target("on")
