@@ -59,6 +59,39 @@ class TestO19Compatibility(unittest.TestCase):
                 finally:
                     query("DROP TABLE `{0}`.utc_value".format(self.dst))
 
+    def test_wrong_session_cannot_copy_validate_or_stream_after_initialization(self):
+        self.q(f"CREATE TABLE `{self.dst}`.guarded (id INT)")
+        base = self.base + ["--force", "--reconnect"]
+        write = o19import.make_etl_query(base, statement_timeout=10)
+        read = o19import.make_query(base[1:])
+        stream = o19import.make_row_stream(base[1:])
+        # Simulate a client disturbing the session after the correct init-command.
+        # SYSTEM is unacceptable even when the host currently runs at UTC.
+        for zone in ("+05:30", "SYSTEM"):
+            guard = f"SET SESSION time_zone='{zone}';\n" + o19import.UTC_SESSION_GUARD
+            with self.subTest(zone=zone), patch.object(o19import, "UTC_SESSION_GUARD", guard):
+                for client, sql in ((write, f"INSERT INTO `{self.dst}`.guarded VALUES (1054)"),
+                                    (read, "SELECT 1054"), (stream, "SELECT 1054")):
+                    with self.assertRaisesRegex(o19etl.QueryError, "verified UTC session") as raised:
+                        # next() must raise before an archive receives even one row.
+                        next(iter(client(sql)))
+                    self.assertFalse(o19etl.absent_object_error(raised.exception))
+                    self.assertNotIn("1054", str(raised.exception))
+                    self.assertNotIn("1054", raised.exception.stderr)
+                self.assertEqual(self.q(f"SELECT COUNT(*) FROM `{self.dst}`.guarded"), [["0"]])
+        # No global settings or sticky refusal on subsequent valid invocations.
+        write(f"INSERT INTO `{self.dst}`.guarded VALUES (1)")
+        self.assertEqual(read(f"SELECT id FROM `{self.dst}`.guarded"), [["1"]])
+
+    def test_clock_mismatch_is_refused_even_with_the_expected_session_name(self):
+        query = o19import.make_etl_query(self.base)
+        for expected, wrong in (("962409600", "962409601"),
+                                ("2000-01-01 00:00:00", "2000-01-01 00:00:01")):
+            guard = o19import.UTC_SESSION_GUARD.replace(expected, wrong)
+            with self.subTest(expected=expected), patch.object(o19import, "UTC_SESSION_GUARD", guard):
+                with self.assertRaisesRegex(o19etl.QueryError, "verified UTC session"):
+                    query("SELECT 1")
+
     def test_preservation_stream_pins_utc_and_keeps_statement_timeout(self):
         base = self.base[1:] + ["--init-command=SET time_zone='+05:30'"]
         stream = o19import.make_row_stream(base, statement_timeout=12)

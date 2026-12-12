@@ -16,13 +16,13 @@ from carlos_ctl import o19etl, o19import
 
 class TestTemporalBoundary(unittest.TestCase):
     def test_client_sessions_override_a_non_utc_default_even_with_a_timeout(self):
-        base = ["mariadb", "--init-command=SET time_zone='+05:30'"]
+        base = ["mariadb", "--force", "--reconnect", "--init-command=SET time_zone='+05:30'"]
         # Capture the actual argv for every client, including the streaming archive.
         with mock.patch.object(o19import.HOST, "client_base_argv", return_value=base), \
-                mock.patch.object(o19import, "run_sql_client") as buffered, \
+                mock.patch.object(o19import, "run") as buffered, \
                 mock.patch.object(o19import.subprocess, "Popen") as streamed:
-            buffered.return_value.returncode = 0
-            buffered.return_value.stdout = ""
+            buffered.side_effect = [mock.Mock(returncode=0, stdout=b"", stderr=b"")
+                                    for _ in range(2)]
             streamed.return_value.stdout = io.BytesIO()
             streamed.return_value.stderr = io.BytesIO()
             streamed.return_value.wait.return_value = 0
@@ -35,6 +35,29 @@ class TestTemporalBoundary(unittest.TestCase):
             init = [a for a in call.args[0] if a.startswith("--init-command=")][-1]
             self.assertIn("time_zone='+00:00'", init)
             self.assertIn("max_statement_time=10", init)
+            args = call.args[0]
+            self.assertGreater(args.index("--skip-force"), args.index("--force"))
+            self.assertGreater(args.index("--skip-reconnect"), args.index("--reconnect"))
+        # The guard and query travel over the same connection. A separate
+        # successful command could not attest the session doing the copy.
+        payloads = [call.kwargs["input"] for call in buffered.call_args_list]
+        payloads.append(streamed.return_value.stdin.write.call_args.args[0])
+        for data in payloads:
+            self.assertIn(b"@@session.time_zone <=> '+00:00'", data)
+            self.assertIn(b"SIGNAL SQLSTATE '45000'", data)
+            self.assertTrue(data.endswith(b"DELIMITER ;\nSELECT 1"))
+
+    def test_guard_diagnostics_exclude_payloads_and_preserve_unrelated_errors(self):
+        guard = f"ERROR 1644 (45000) at line 2: {o19import.UTC_FAILURE}\n"
+        duplicate = f"ERROR 1062 (23000): Duplicate entry '{o19import.UTC_FAILURE}' for key 'id'\n"
+        for error, expected in ((guard, "verified UTC session"), (duplicate, "duplicate unique key")):
+            result = mock.Mock(returncode=1, stdout=b"", stderr=error.encode())
+            with self.subTest(error=error), mock.patch.object(o19import, "run", return_value=result):
+                with self.assertRaisesRegex(o19etl.QueryError, expected) as raised:
+                    o19import.make_etl_query(["mariadb"])("INSERT INTO events VALUES (1054)")
+                self.assertFalse(o19etl.absent_object_error(raised.exception))
+                if error == guard:
+                    self.assertNotIn("1054", str(raised.exception))
 
     def test_nullable_day_and_archived_day_remain_distinguishable_after_copy(self):
         entry = o19etl.with_archived_columns(
