@@ -1,3 +1,11 @@
+carlos-ctl (1.4.1) resolute; urgency=medium
+
+  * Use the recognized Beta 10 predecessor's stock-data policy when
+    recovering a retained pre-copy import. Verify the current schema and
+    stock data before rebinding the import ledger.
+
+ -- Ben Heerema <ben@maplecreekmedical.ca>  Fri, 11 Dec 2026 22:15:54 -0500
+
 carlos-ctl (1.4.0) resolute; urgency=medium
 
   * Name the OSCAR line and patch level a source schema shows in a new
