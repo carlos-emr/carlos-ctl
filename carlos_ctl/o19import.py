@@ -534,7 +534,7 @@ def batch_rows(stdout: str) -> List[List[str]]:
 # P0 — check-pristine
 # --------------------------------------------------------------------------
 
-def pristine_violations(counts: Dict[str, int]) -> List[str]:
+def pristine_violations(counts: Dict[str, int], *, manifest=o19map_schema) -> List[str]:
     """Pure gate logic: live row counts vs the manifest's expectations.
 
     counts covers every copy/merge-class table that exists on the target.
@@ -546,12 +546,12 @@ def pristine_violations(counts: Dict[str, int]) -> List[str]:
     Returns human-readable violations.
     """
     violations = []
-    seeds = o19map_schema.SEED_ROW_COUNTS
-    tolerated = set(getattr(o19map_schema, "PRISTINE_TOLERATED_TABLES", ()))
+    seeds = manifest.SEED_ROW_COUNTS
+    tolerated = set(getattr(manifest, "PRISTINE_TOLERATED_TABLES", ()))
     for table in sorted(counts):
         expected = seeds.get(table, 0)
         actual = counts[table]
-        cls = o19map_schema.TABLES.get(table, {}).get("class")
+        cls = manifest.TABLES.get(table, {}).get("class")
         if table in tolerated:
             # the deploy's own audit rows: a sysadmin's verification
             # login writes one, and the copy deletes them before the
@@ -570,7 +570,7 @@ def pristine_violations(counts: Dict[str, int]) -> List[str]:
     return violations
 
 
-def startup_row_counts(query, db: str) -> Dict[str, int]:
+def startup_row_counts(query, db: str, *, manifest=o19map_schema) -> Dict[str, int]:
     """Rows the webapp created on its first start, per table (manifest
     STARTUP_CREATED_ROWS): a packaged host has booted before the import
     runs, so the sweep tolerates exactly these rows (the seed script
@@ -580,7 +580,7 @@ def startup_row_counts(query, db: str) -> Dict[str, int]:
     tables = {row[0] for row in query(
         "SELECT TABLE_NAME FROM information_schema.TABLES "
         "WHERE TABLE_SCHEMA = '{0}'".format(db))}
-    for table, where in o19map_schema.STARTUP_CREATED_ROWS:
+    for table, where in manifest.STARTUP_CREATED_ROWS:
         if table not in tables:
             continue
         n = int(query(o19roles.startup_row_count_sql(table, where, db))
@@ -605,7 +605,7 @@ def tolerate_startup_rows(counts: Dict[str, int],
     return adjusted
 
 
-def gather_copy_counts(query, db: str) -> Dict[str, int]:
+def gather_copy_counts(query, db: str, *, manifest=o19map_schema) -> Dict[str, int]:
     """Live row counts for every manifest `copy`/`merge` table PRESENT in
     `db`.
 
@@ -616,7 +616,7 @@ def gather_copy_counts(query, db: str) -> Dict[str, int]:
         "SELECT TABLE_NAME FROM information_schema.TABLES "
         "WHERE TABLE_SCHEMA = '{0}'".format(db))}
     counts = {}
-    for table, entry in o19map_schema.TABLES.items():
+    for table, entry in manifest.TABLES.items():
         if entry["class"] not in ("copy", "merge") or table not in tables:
             continue
         counts[table] = int(query(
@@ -1052,13 +1052,37 @@ def inherited_import_refusal(archive_present: bool,
     return None
 
 
+def pre_copy_available(state_dir, state):
+    """Both the phase and the progress ledger must still be before the copy."""
+    return "etl" not in state.get("phases", {}) and not etl_started(state_dir)
+
+
+def _beta10_pre_copy_manifest(ctx, actual, predecessor):
+    """Select the stock-data rules only for the reviewed Beta 10 transition."""
+    province, migrations_sha = predecessor
+    current = ctx["schema_contract"]
+    previous_sha = ctx["previous_contract_sha256"]
+    if (province != ctx.get("province") or province != current.get("province")
+            or schema_contract.contract_sha256(current) != ctx.get("target_contract_sha256")
+            or ctx["state"].get("inputs", {}).get("target_contract_sha256") != previous_sha):
+        raise ValueError("the Beta 10 recovery province or recorded contract pair does not match")
+    previous = HOST.pre_copy_transition(previous_sha, current, actual)
+    if (not previous or previous.get("province") != province
+            or previous.get("migration_sha256") != migrations_sha
+            or previous.get("schema") != actual
+            or schema_contract.contract_sha256(previous) != previous_sha):
+        raise ValueError("no exact packaged transition matches the recorded Beta 10 schema")
+    return o19manifest.load_beta10_pristine_profile(province)
+
+
 def prepare_pre_copy_upgrade(ctx, actual):
     """Recover the known widening transition while keeping staging intact.
 
     Every other physical difference remains unexplained drift. No target
     writes are permitted until both ledgers and the pristine sweep agree.
     """
-    if not ctx.get("resume") or ctx.get("dry_run") or etl_started(ctx["state_dir"]):
+    if (not ctx.get("resume") or ctx.get("dry_run")
+            or not pre_copy_available(ctx["state_dir"], ctx["state"])):
         return
     recovery = ctx["state"].get("phases", {}).get("package-recovery", {})
     prepared = recovery.get("status") == "in-progress" and recovery.get("migration_dispatched") is False
@@ -1067,27 +1091,38 @@ def prepare_pre_copy_upgrade(ctx, actual):
         refuse_pre_copy_recovery(ctx, "The schema changed after the recovery backup.", recovery["backup_requested_at"])
     expected = ctx["schema_contract"]["schema"]
     changed = schema_contract.widening_columns(expected, actual)
-    if not changed:
+    previous_sha = ctx.get("previous_contract_sha256")
+    predecessor = o19manifest.BETA10_PREDECESSORS.get(previous_sha)
+    manifest = o19map_schema
+    if predecessor:
+        # A published predecessor must use its exact reviewed pair, even
+        # if a future target resembles a generic widening transition.
         try:
-            legacy = (HOST.pre_copy_transition(ctx.get("previous_contract_sha256"), ctx["schema_contract"], actual)
+            manifest = _beta10_pre_copy_manifest(ctx, actual, predecessor)
+        except (OSError, ValueError, o19manifest.ManifestError) as exc:
+            die("cannot verify the packaged Beta 10 pre-copy recovery: " + str(exc))
+        changed = ["verified Beta 10 OSCAR import schema"]
+    elif not changed:
+        try:
+            legacy = (HOST.pre_copy_transition(previous_sha, ctx["schema_contract"], actual)
                       or HOST.pre_copy_schema_contract(ctx.get("province", "on")))
             legacy_sha = schema_contract.contract_sha256(legacy) if legacy else None
-            if (not legacy or legacy_sha != ctx.get("previous_contract_sha256")
+            if (not legacy or legacy_sha != previous_sha
                     or schema_contract.differences(legacy["schema"], actual)):
                 legacy = HOST.pre_billing_schema_contract(ctx.get("province", "on"))
         except (OSError, ValueError) as exc:
             die("cannot verify the packaged pre-copy recovery contract: " + str(exc))
         legacy_sha = schema_contract.contract_sha256(legacy) if legacy else None
-        if (not legacy or legacy_sha != ctx.get("previous_contract_sha256")
+        if (not legacy or legacy_sha != previous_sha
                 or schema_contract.differences(legacy["schema"], actual)):
             return
         changed = ["verified preceding OSCAR import schema"]
     query, target = ctx["query"], ctx["target_db"]
-    counts = gather_copy_counts(query, target)
-    startup = startup_row_counts(query, target)
-    problems = pristine_violations(tolerate_startup_rows(counts, startup))
+    counts = gather_copy_counts(query, target, manifest=manifest)
+    startup = startup_row_counts(query, target, manifest=manifest)
+    problems = pristine_violations(tolerate_startup_rows(counts, startup), manifest=manifest)
     users = query("SELECT user_name FROM `{0}`.security".format(target))
-    if users != [[o19map_schema.SEED_USER_NAME]]:
+    if users != [[manifest.SEED_USER_NAME]]:
         problems.append("the target no longer has only the seeded login")
     if problems:
         die("cannot upgrade this retained import: the target is not pristine; "
@@ -1130,7 +1165,7 @@ def refuse_pre_copy_recovery(ctx, reason, backup_requested_at=None):
 
 def commit_pre_copy_contract(ctx):
     """Bind a verified untouched target to its new package pair."""
-    if ctx.get("dry_run") or etl_started(ctx["state_dir"]):
+    if ctx.get("dry_run") or not pre_copy_available(ctx["state_dir"], ctx["state"]):
         return
     recorded = ctx["state"].setdefault("inputs", {})
     if not ctx.get("contract_refresh") and recorded.get("schema_map_version") in (
@@ -4628,7 +4663,7 @@ def _make_ctx(args, import_mode: bool,
     previous_contract = state.get("inputs", {}).get("target_contract_sha256")
     contract_refresh = bool(previous_contract and previous_contract != contract_sha)
     if real_run and contract_refresh and (not getattr(args, "resume", False)
-                                         or etl_started(state_dir)):
+                                         or not pre_copy_available(state_dir, state)):
         die("the application's target schema contract changed during this import; restore the original packages to finish, or restore the pre-import snapshot")
     # An assessment records nothing and persists no sign-off, so it also
     # takes no copy and binds nothing: it reads the operator's file as
