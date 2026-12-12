@@ -60,7 +60,7 @@ import re
 import sys
 import time
 
-from . import config, dbops
+from . import config, dbops, phones
 from .util import WEBAPP, die, log, need_root, sql_escape, warn
 
 # The migration set the DEPLOYED WAR carries, which is the only set whose
@@ -991,7 +991,17 @@ def cmd_db_baseline(argv) -> int:
                 "that has lost its auto-increment key needs a human".format(
                     table, column))
 
+    # The conversion class reads the database as it stands (and skips a column
+    # an OSCAR 19 schema lacks), so the counts come before anything changes.
+    phone_report = None
+    if phones.feature() is not None:
+        phone_report = phones.run_conversion("dry-run", "operator-command")
+
     if dry_run:
+        if phone_report is not None:
+            sys.stdout.flush()
+            phones.print_summary(phone_report, True)
+            sys.stdout.flush()
         _log("PLAN: {0} reconciliation statement(s) would run ({1} genesis "
             "column(s) are missing today), then 'flyway baseline'. Nothing was "
             "changed.".format(len(statements),
@@ -1049,7 +1059,13 @@ def cmd_db_baseline(argv) -> int:
 
     rc = dbops.run_flyway("baseline")
     if rc == 0:
-        _log("adopted. Now run: carlos-ctl db-migrate")
+        seven = phone_report.get("sevenDigit") if phone_report else 0
+        if seven:
+            _log("adopted. Now run: carlos-ctl db-migrate --local-area-code NNN "
+                 "({0} seven-digit phone numbers; this clinic's phoneprefix is "
+                 "{1})".format(seven, phones.deployed_prefix()))
+        else:
+            _log("adopted. Now run: carlos-ctl db-migrate")
         # Repeated here on purpose: the per-table line was printed before
         # 10,000 reconciliation statements and a Flyway stamp scrolled past it.
         # These are the ids that moved, and the only thing a human might still

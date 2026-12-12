@@ -17,8 +17,8 @@ only, so `carlos-ctl status` on a host without carlos-emr never trips it.
 
 from . import o19manifest
 
-_DATA = o19manifest.load("o19map-schema")
-globals().update({k: v for k, v in _DATA.items() if k != "PROFILES"})
+_DATA = o19manifest.load("o19map-schema", include_format=True)
+globals().update({k: v for k, v in _DATA.items() if k not in ("PROFILES", "format")})
 
 #: every province beyond the default, selected by bind()
 PROFILES = _DATA["PROFILES"]
@@ -40,6 +40,11 @@ _PROFILE_NAMES = [
     'PRISTINE_TOLERATED_TABLES',
 ]
 _DEFAULT_PROFILE = dict((n, globals()[n]) for n in _PROFILE_NAMES)
+
+
+def clinical_defaults_supported():
+    """Whether the destination uses membership-independent chart access."""
+    return _DATA["format"] == 5
 
 
 def bind(province):

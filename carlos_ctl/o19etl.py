@@ -35,7 +35,7 @@ import os
 import re
 import time
 from contextlib import nullcontext
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from . import o19billing, o19debug, o19digest, o19map_schema, o19_preflight, schema_contract
 from .util import sql_escape, warn
@@ -4088,6 +4088,81 @@ def unknown_manifest_classes(tables: Dict[str, dict]) -> List[str]:
                        if len(bad) > 10 else [])
 
 
+ACCESS_CHANGES_ACCEPT = "access-changes"
+
+
+def clinical_default_findings(ctx, plain, schema, src_info):
+    """Inspect source decisions before P4 mutates the destination."""
+    from . import o19props
+
+    mandatory = []
+    changes = []
+    source = dict(o19props.load_clinic_properties(ctx["properties"])) if ctx.get("properties") else {}
+    table_names = {name.lower(): name for name in src_info}
+    enabled = {"true", "on", "yes"}
+    disabled = {"false", "off", "no"}
+    facility_filter = source.get("FILTER_ON_FACILITY", "").strip().lower()
+    if facility_filter in enabled or (facility_filter and facility_filter not in disabled):
+        changes.append("source facility filter is enabled or its value is unrecognized")
+    programs = source.get("program", "").strip().lower()
+    if programs not in disabled:
+        for table in ("program_access", "program_client_restriction", "program_provider"):
+            if table not in table_names:
+                continue
+            where = " WHERE provider_no <> '999998'" if table == "program_provider" else ""
+            count = int(plain("SELECT COUNT(*) FROM `{0}`.{1}{2}"
+                              .format(schema, ident(table_names[table]), where))[0][0])
+            if count:
+                changes.append("{0} contains {1} potentially effective program rows".format(table, count))
+
+    if "consenttype" in table_names:
+        count = int(plain("SELECT COUNT(*) FROM `{0}`.{1} "
+                          "WHERE LOWER(TRIM(type)) = 'provider_consent_filter'"
+                          .format(schema, ident(table_names["consenttype"])))[0][0])
+        if count:
+            changes.append("source has a provider-specific consent type that CARLOS retires")
+
+    # Do not infer a clinical login's facility when there is a choice,
+    # including when a vendor dump omitted the link table altogether.
+    if "facility" in table_names:
+        facility = ident(table_names["facility"])
+        active = int(plain(f"SELECT COUNT(*) FROM `{schema}`.{facility} WHERE disabled = 0")[0][0])
+        if active > 1 and "provider_facility" not in table_names:
+            mandatory.append("the source has multiple enabled facilities but no provider_facility table")
+        elif {"provider", "provider_facility"} <= table_names.keys():
+            provider = ident(table_names["provider"])
+            links = ident(table_names["provider_facility"])
+            invalid = int(plain(
+                f"SELECT COUNT(*) FROM `{schema}`.{links} l JOIN `{schema}`.{provider} p "
+                "ON p.provider_no = l.provider_no "
+                f"LEFT JOIN `{schema}`.{facility} f ON f.id = l.facility_id AND f.disabled = 0 "
+                "WHERE p.status = '1' AND f.id IS NULL")[0][0])
+            missing = 0
+            if active > 1 and "security" in table_names:
+                security = ident(table_names["security"])
+                missing = int(plain(
+                    f"SELECT COUNT(*) FROM `{schema}`.{provider} p WHERE p.status = '1' "
+                    f"AND p.provider_no <> '999998' AND EXISTS (SELECT 1 FROM `{schema}`.{security} s "
+                    "WHERE s.provider_no = p.provider_no) AND NOT EXISTS "
+                    f"(SELECT 1 FROM `{schema}`.{links} l WHERE l.provider_no = p.provider_no)")[0][0])
+            if missing or invalid:
+                mandatory.append("facility links need review before import "
+                                 "({0} unassigned logins at a multi-facility clinic, "
+                                 "{1} invalid or disabled links)".format(missing, invalid))
+
+    deploy_path = ctx.get("deploy_properties", o19props.PROPERTIES)
+    try:
+        deployed = dict(o19props.load_clinic_properties(deploy_path))
+        for key in ("program", "FILTER_ON_FACILITY"):
+            if deployed.get(key, "off").strip().lower() not in disabled:
+                mandatory.append("set {0} to off in {1} before import"
+                                 .format(key, deploy_path))
+    except (OSError, ValueError):
+        mandatory.append("could not verify deployed clinical access settings in " + deploy_path)
+
+    return mandatory, changes
+
+
 def etl_precheck_problems(ctx, plain, query, src_schema: str,
                           arch_schema: str,
                           src_info: Dict[str, Dict[str, dict]],
@@ -5443,6 +5518,18 @@ def run_etl(ctx, make_password_hash: Callable[[], Tuple[str, str, str]]):
     problems = etl_precheck_problems(
         ctx, plain, query, src, arch, src_info, dst_info, effective,
         repairs, admin_user)
+    if o19map_schema.clinical_defaults_supported():
+        access_problems, access_changes = clinical_default_findings(ctx, plain, src, src_info)
+        problems.extend(access_problems)
+        if access_changes:
+            report("Access changes with Programs and facility filtering off, and provider consent retired:\n  "
+                   + "\n  ".join(access_changes))
+            if ACCESS_CHANGES_ACCEPT not in ctx["accepted"]:
+                problems.append("review the reported access changes and repeat with --accept "
+                                + ACCESS_CHANGES_ACCEPT)
+            else:
+                report("Operator acknowledged the reported access changes.")
+        report("Target patient program index: 0 (CARLOS). The copy preserves historical program references.")
     if problems:
         die("ETL pre-checks failed ({0}):\n  ".format(
             precheck_scope(state_dir)) + "\n  ".join(problems))
@@ -5684,10 +5771,12 @@ def admin_row_count_sql(table: str, dst_schema: str, admin_user: str,
             user=_sql_str(admin_user), pn=_sql_str(admin_provider_no)))
 
 
-# Tables the roles post-step legitimately appends to beyond the copy
-# (CARLOS-only roles, the OSCAR program, synthesised memberships and
-# facility links): target rows with no staging twin on these keys are the
-# tolerated delta — and only as many as the roles ledger recorded.
+# Tables a post-step legitimately appends to beyond the copy: the roles
+# step (CARLOS-only roles, the OSCAR program, synthesised memberships and
+# facility links) and the phone conversion. Target rows with no staging
+# twin on these keys are the tolerated delta — and only as many as that
+# step's ledger recorded. A table here with no recorded count is held to
+# the plain row count, exactly as before.
 APPENDED_ROW_KEYS = {
     "secRole": ["role_name"],
     "program": ["name"],
@@ -5695,6 +5784,12 @@ APPENDED_ROW_KEYS = {
     "provider_facility": ["provider_no", "facility_id"],
     # the Rich Text Letter v1 seed adds one row with a fresh fid
     "eform": ["fid"],
+    # the phone conversion's phone_preference and phoneComment rows. By
+    # id, not (demographic_no, key_val): the table keeps older rows of a
+    # key, so a natural key can find a "twin" for a row the step added,
+    # while a fresh AUTO_INCREMENT id never has one in an id-intact copy.
+    # The ledger (o19import.run_phones) and row_parity both count this way.
+    "demographicExt": ["id"],
 }
 
 #: staging tables the roles post-step reads or appends to; refused by the
@@ -5708,21 +5803,37 @@ APPENDED_ROW_KEYS = {
 ROLES_STEP_TABLES = tuple(o19map_schema.REQUIRED_TABLES)
 
 
-def appended_row_count_sql(table: str, src_schema: str,
-                           dst_schema: str, dst_cols=None) -> Optional[str]:
-    """Counts target rows in `table` with no staging twin on the keys the
-    roles post-step legitimately appends by, or None for a table it does
-    not append to.
-
-    Parity tolerates this delta, but only up to what the roles ledger
-    recorded -- an unbounded tolerance would absorb a duplicate."""
+def appended_twinless_predicate(table: str, src_schema: str,
+                                dst_cols=None) -> Optional[str]:
+    """TRUE for a target row `d` of `table` with no staging twin on the
+    keys the table's post-step appends by, or None for a table no
+    post-step appends to."""
     keys = APPENDED_ROW_KEYS.get(table)
     if not keys:
         return None
     join = " AND ".join("d.`{0}` <=> {1}".format(k, target_key_expr("s.`{0}`".format(k), (dst_cols or {}).get(k, {}))) for k in keys)
-    return ("SELECT COUNT(*) FROM `{0}`.`{1}` d WHERE NOT EXISTS (SELECT 1 "
-            "FROM `{2}`.`{1}` s WHERE {3})".format(
-                dst_schema, table, src_schema, join))
+    return "NOT EXISTS (SELECT 1 FROM `{0}`.`{1}` s WHERE {2})".format(
+        src_schema, table, join)
+
+
+def appended_row_count_sql(table: str, src_schema: str,
+                           dst_schema: str, dst_cols=None,
+                           unless: Optional[str] = None) -> Optional[str]:
+    """Counts target rows in `table` with no staging twin on the keys a
+    post-step legitimately appends by, or None for a table no post-step
+    appends to.
+
+    Parity tolerates this delta, but only up to what the step's ledger
+    recorded -- an unbounded tolerance would absorb a duplicate.
+
+    `unless` (a predicate on `d`) leaves out the twinless rows it holds
+    for: with it the count is of the rows the step may NOT have added."""
+    twinless = appended_twinless_predicate(table, src_schema, dst_cols)
+    if twinless is None:
+        return None
+    where = twinless + (" AND NOT ({0})".format(unless) if unless else "")
+    return "SELECT COUNT(*) FROM `{0}`.`{1}` d WHERE {2}".format(
+        dst_schema, table, where)
 
 
 def schema_tables(plain_query, schema: str) -> set:
@@ -5948,6 +6059,31 @@ def written_expr(entry: dict, col: str, dst_cols: Dict[str, dict],
     return sanitize_expr(e, dst_cols[col])
 
 
+#: `post_copy` for one table: (condition, {column: replacement}), where a
+#: replacement is an expression or its own (condition, expression) pair
+PostCopy = Tuple[str, Dict[str, Union[str, Tuple[str, str]]]]
+
+
+def post_copy_expr(post_copy: Optional[PostCopy], col: str,
+                   original: str) -> str:
+    """The value a check expects in `col` once a documented post-copy step
+    has run: `original` (what the copy or merge wrote), unless the step's
+    condition names this row, in which case its replacement.
+
+    A replacement given as a pair carries its own condition, which decides
+    that column alone (the phone conversion: one archive row per column
+    value). A bare expression keeps the table's condition (the document
+    placeholders: one condition for every column of the row)."""
+    if not post_copy or col not in post_copy[1]:
+        return original
+    condition, replacements = post_copy
+    replacement = replacements[col]
+    if isinstance(replacement, tuple):
+        condition, replacement = replacement
+    return "CASE WHEN {0} THEN {1} ELSE {2} END".format(
+        condition, replacement, original)
+
+
 def copy_value_mismatch_sql(table: str, entry: dict, src_schema: str,
                             dst_schema: str, dst_cols: Dict[str, dict],
                             key: Sequence[str],
@@ -5956,9 +6092,10 @@ def copy_value_mismatch_sql(table: str, entry: dict, src_schema: str,
                             select: Optional[str] = None,
                             include_missing: bool = False,
                             window: Optional[Tuple[int, int]] = None,
-                            post_copy: Optional[Tuple[str, Dict[str, str]]] = None) -> str:
+                            post_copy: Optional[PostCopy] = None) -> str:
     """Staging rows whose target twin does NOT hold the value the copy's
-    own expression produced.
+    own expression produced (or, for a column `post_copy` names, the
+    value its documented post-copy step recorded -- `post_copy_expr`).
 
     Built from `source_expr` + `sanitize_expr` -- the very expressions
     `copy_statement` selects -- so the check cannot drift from the copy
@@ -5982,12 +6119,8 @@ def copy_value_mismatch_sql(table: str, entry: dict, src_schema: str,
     row is the target row with the same key.
     """
     def expr(col: str) -> str:
-        original = written_expr(entry, col, dst_cols, repaired, archive_schema)
-        if post_copy and col in post_copy[1]:
-            condition, replacements = post_copy
-            return "CASE WHEN {0} THEN {1} ELSE {2} END".format(
-                condition, replacements[col], original)
-        return original
+        return post_copy_expr(post_copy, col, written_expr(
+            entry, col, dst_cols, repaired, archive_schema))
 
     # the JOIN uses the server's own equality, because that is what
     # decided which target row IS this staging row's twin; the value
@@ -6094,13 +6227,48 @@ POST_ETL_REWRITTEN = {
 }
 
 
+def value_check_entry(table: str, entry: dict,
+                      src_info: Dict[str, Dict[str, dict]],
+                      dst_info: Dict[str, Dict[str, dict]],
+                      src_tables: set,
+                      protect_charset_residuals: bool = True) -> Optional[dict]:
+    """The manifest entry reduced to what the value checks compare: the
+    entry P4 wrote with, over the columns the target has, or None when
+    there is no column to compare.
+
+    One definition for the copy check, the merge check and the phone
+    conversion's archived-original check, so all three model the same
+    write."""
+    entry, _notes = effective_entry(table, entry, src_info[table],
+                                    src_tables, protect_charset_residuals)
+    # the same fold P4 applies before it writes (etl_archived_columns).
+    # Without it the `import_archived_` columns are invisible here:
+    # the copy check would silently not verify requirement B's column
+    # half at all, and the merge check would read the archived
+    # BACKFILL -- which writes those columns onto seed rows AFTER the
+    # pre-merge snapshot, by design -- as the seed having been
+    # corrupted, on every clinic that has one.
+    entry = with_archived_columns(
+        entry, archived_column_plan(entry, src_info[table]))
+    if entry.get("fk_remap"):
+        # the copy dropped remaps whose parent this dump lacks, so no
+        # id map exists for them; the check has to drop them too
+        entry = dict(entry, fk_remap={
+            c: parent for c, parent in entry["fk_remap"].items()
+            if parent in src_tables})
+    cols = [c for c in entry.get("cols") or () if c in dst_info[table]]
+    if not cols:
+        return None
+    return dict(entry, cols=cols)
+
+
 def copy_content_parity(plain_query, src_schema: str, dst_schema: str,
                         src_info: Dict[str, Dict[str, dict]],
                         dst_info: Dict[str, Dict[str, dict]],
                         repairs: Optional[Dict[str, Sequence[str]]] = None,
                         archive_schema: Optional[str] = None,
                         details: Optional[List[str]] = None,
-                        post_copy: Optional[Dict[str, Tuple[str, Dict[str, str]]]] = None,
+                        post_copy: Optional[Dict[str, PostCopy]] = None,
                         protect_charset_residuals: bool = True,
                         read_errors: Optional[List[str]] = None,
                         *, diagnostics=None, phase="P7",
@@ -6139,27 +6307,11 @@ def copy_content_parity(plain_query, src_schema: str, dst_schema: str,
             unreadable.append("{0}: values could not be checked (missing staged or target column definitions)"
                               .format(table))
             continue
-        entry, _notes = effective_entry(table, entry, src_info[table],
-                                        src_tables, protect_charset_residuals)
-        # the same fold P4 applies before it writes (etl_archived_columns).
-        # Without it the `import_archived_` columns are invisible here:
-        # the copy check would silently not verify requirement B's column
-        # half at all, and the merge check would read the archived
-        # BACKFILL -- which writes those columns onto seed rows AFTER the
-        # pre-merge snapshot, by design -- as the seed having been
-        # corrupted, on every clinic that has one.
-        entry = with_archived_columns(
-            entry, archived_column_plan(entry, src_info[table]))
-        if entry.get("fk_remap"):
-            # the copy dropped remaps whose parent this dump lacks, so no
-            # id map exists for them; the check has to drop them too
-            entry = dict(entry, fk_remap={
-                c: parent for c, parent in entry["fk_remap"].items()
-                if parent in src_tables})
-        cols = [c for c in entry.get("cols") or () if c in dst_info[table]]
-        if not cols:
+        entry = value_check_entry(table, entry, src_info, dst_info, src_tables,
+                                  protect_charset_residuals)
+        if entry is None:
             continue
-        entry = dict(entry, cols=cols)
+        cols = entry["cols"]
         if table in POST_ETL_REWRITTEN:
             unchecked(table, POST_ETL_REWRITTEN[table])
             continue
@@ -6266,7 +6418,8 @@ def merge_seed_change_sql(table: str, dst_schema: str, archive_schema: str,
                           cols: Sequence[str],
                           select: Optional[str] = None,
                           exclude: Optional[str] = None,
-                          clinic_won: Optional[Tuple[str, Sequence[str]]] = None
+                          clinic_won: Optional[Tuple[str, Sequence[str]]] = None,
+                          post_copy: Optional[PostCopy] = None
                           ) -> str:
     """Pre-merge target rows that are gone, or no longer hold what they
     held.
@@ -6288,12 +6441,19 @@ def merge_seed_change_sql(table: str, dst_schema: str, archive_schema: str,
     row won -- those columns hold the clinic's values by design, and
     `clinic_wins_mismatch_sql` checks them instead. Every other column of
     that row, and every column of every other seed row, must still be
-    CARLOS's."""
+    CARLOS's.
+
+    `post_copy` names the snapshot values a documented later step changed
+    on purpose (`post_copy_expr`); its conditions read the live row `d`."""
     won_pred, won_cols = clinic_won or (None, ())
+
+    def held(c: str) -> str:
+        return post_copy_expr(post_copy, c, "p.{0}".format(ident(c)))
+
     same = " AND ".join(
-        value_comparison(c, "p.{0}".format(ident(c)), dst_cols[c])
+        value_comparison(c, held(c), dst_cols[c])
         for c in cols if c not in won_cols) or "TRUE"
-    won_same = [value_comparison(c, "p.{0}".format(ident(c)), dst_cols[c])
+    won_same = [value_comparison(c, held(c), dst_cols[c])
                 for c in cols if c in won_cols]
     if won_pred and won_same:
         same = "{0} AND ({1} OR ({2}))".format(
@@ -6319,9 +6479,11 @@ def merge_appended_mismatch_sql(table: str, entry: dict, src_schema: str,
                                 dst_cols: Dict[str, dict],
                                 key: Sequence[str],
                                 repaired: Optional[set] = None,
-                                select: Optional[str] = None) -> str:
+                                select: Optional[str] = None,
+                                post_copy: Optional[PostCopy] = None) -> str:
     """Appended clinic rows whose live row does NOT hold the value the
-    merge's own INSERT produced.
+    merge's own INSERT produced (or the value a documented later step
+    recorded for a column `post_copy` names: `post_copy_expr`).
 
     Appended, not merged-away: the `NOT EXISTS` against the pre-merge
     snapshot drops every row CARLOS's seed won, whose target values are
@@ -6344,8 +6506,8 @@ def merge_appended_mismatch_sql(table: str, entry: dict, src_schema: str,
     surrogate = entry.get("surrogate_pk")
     cols = [c for c in entry["cols"] if c != surrogate]
     same = " AND ".join(
-        value_comparison(c, written_expr(entry, c, dst_cols, repaired,
-                                         archive_schema), dst_cols[c])
+        value_comparison(c, post_copy_expr(post_copy, c, written_expr(
+            entry, c, dst_cols, repaired, archive_schema)), dst_cols[c])
         for c in cols)
     if surrogate:
         pair = ("JOIN `{0}`.{1} m ON m.old_id <=> s.{2} JOIN `{3}`.{4} d "
@@ -6424,14 +6586,16 @@ def clinic_wins_mismatch_sql(table: str, entry: dict, src_schema: str,
                              dst_schema: str, archive_schema: str,
                              dst_cols: Dict[str, dict],
                              repaired: Optional[set] = None,
-                             select: Optional[str] = None) -> str:
+                             select: Optional[str] = None,
+                             post_copy: Optional[PostCopy] = None) -> str:
     """Seed rows a clinic-customised row won whose live `clinic_wins`
     columns do NOT hold the value `clinic_wins_statement` wrote -- the
-    same source rows (one per key), the same written expressions."""
+    same source rows (one per key), the same written expressions -- or
+    the value a documented later step recorded (`post_copy_expr`)."""
     cols = clinic_wins_columns(entry, dst_cols)
     same = " AND ".join(
-        value_comparison(c, written_expr(entry, c, dst_cols, repaired,
-                                         archive_schema), dst_cols[c])
+        value_comparison(c, post_copy_expr(post_copy, c, written_expr(
+            entry, c, dst_cols, repaired, archive_schema)), dst_cols[c])
         for c in cols) or "TRUE"
     return ("SELECT {0} FROM {1} s JOIN `{2}`.{3} d ON {4} WHERE {5} AND "
             "NOT ({6})".format(
@@ -6487,6 +6651,7 @@ def merge_content_parity(plain_query, src_schema: str, dst_schema: str,
                          pruned_property_prefixes: Sequence[str] = (),
                          pruned_property_keys: Sequence[str] = (),
                          protect_charset_residuals: bool = True,
+                         post_copy: Optional[Dict[str, PostCopy]] = None,
                          ) -> Tuple[List[str], List[str]]:
     """(ok_lines, mismatch_lines) for the merge class, which `row_parity`
     can only count.
@@ -6506,6 +6671,11 @@ def merge_content_parity(plain_query, src_schema: str, dst_schema: str,
     A table this cannot pair is reported UNCHECKED rather than passed:
     "we could not look" and "we looked and it was fine" are different
     answers, and only one of them is a verification.
+
+    `post_copy` is the copy check's: a documented step that changed live
+    values after the merge (the phone conversion, on `property`) tells the
+    seed, clinic-wins and appended claims what each changed column must
+    now hold, so the table is checked rather than excused by name.
     """
     ok, bad = [], []
     repairs = repairs or {}
@@ -6529,25 +6699,10 @@ def merge_content_parity(plain_query, src_schema: str, dst_schema: str,
             continue
         if table not in dst_info or table not in src_info:
             continue        # absent at this patch level: row_parity's
-        entry, _notes = effective_entry(table, entry, src_info[table],
-                                        src_tables, protect_charset_residuals)
-        # the same fold P4 applies before it writes (etl_archived_columns).
-        # Without it the `import_archived_` columns are invisible here:
-        # the copy check would silently not verify requirement B's column
-        # half at all, and the merge check would read the archived
-        # BACKFILL -- which writes those columns onto seed rows AFTER the
-        # pre-merge snapshot, by design -- as the seed having been
-        # corrupted, on every clinic that has one.
-        entry = with_archived_columns(
-            entry, archived_column_plan(entry, src_info[table]))
-        if entry.get("fk_remap"):
-            entry = dict(entry, fk_remap={
-                c: parent for c, parent in entry["fk_remap"].items()
-                if parent in src_tables})
-        cols = [c for c in entry.get("cols") or () if c in dst_info[table]]
-        if not cols:
+        entry = value_check_entry(table, entry, src_info, dst_info, src_tables,
+                                  protect_charset_residuals)
+        if entry is None:
             continue
-        entry = dict(entry, cols=cols)
         if table in POST_ETL_REWRITTEN:
             unchecked(table, POST_ETL_REWRITTEN[table])
             continue
@@ -6572,7 +6727,8 @@ def merge_content_parity(plain_query, src_schema: str, dst_schema: str,
                             arch_columns, ok, bad, unchecked, count,
                             details, seed_exclusion(
                                 table, pruned_property_prefixes,
-                                pruned_property_keys))
+                                pruned_property_keys),
+                            post_copy=(post_copy or {}).get(table))
     return ok, bad
 
 
@@ -6585,10 +6741,14 @@ def _merge_table_parity(plain_query, table: str, entry: dict,
                         ok: List[str], bad: List[str],
                         unchecked, count,
                         details: Optional[List[str]] = None,
-                        exclude: Optional[str] = None) -> None:
+                        exclude: Optional[str] = None,
+                        post_copy: Optional[PostCopy] = None) -> None:
     """The three merge claims for one table. Separate from the loop so
     each claim reads as one paragraph rather than one more nesting
-    level."""
+    level. `post_copy` (one table's) reaches every claim that compares a
+    live value, through `post_copy_expr`."""
+    changed = (" apart from the documented post-copy changes"
+               if post_copy else "")
     archived = entry.get("archived_cols") or {}
     # only columns BOTH sides have: the snapshot is taken after the
     # `import_archived_` columns are added, but an import from an older
@@ -6606,7 +6766,7 @@ def _merge_table_parity(plain_query, table: str, entry: dict,
     else:
         n = count(table, merge_seed_change_sql(
             table, dst_schema, archive_schema, dst_cols, key, seed_cols,
-            exclude=exclude, clinic_won=clinic_won))
+            exclude=exclude, clinic_won=clinic_won, post_copy=post_copy))
         if n:
             bad.append("{0}: {1} pre-merge CARLOS row(s) were removed or "
                        "changed by the import; the merge must leave the "
@@ -6618,17 +6778,18 @@ def _merge_table_parity(plain_query, table: str, entry: dict,
                     merge_seed_change_sql(
                         table, dst_schema, archive_schema, dst_cols, key,
                         seed_cols, select=key_projection(key, "p"),
-                        exclude=exclude, clinic_won=clinic_won), key))
+                        exclude=exclude, clinic_won=clinic_won,
+                        post_copy=post_copy), key))
         elif n == 0:
             ok.append("{0} (merge): the CARLOS seed rows are unchanged"
                       .format(table) + (" apart from the clinic-customised "
                                         "values that won" if won_cols
-                                        else ""))
+                                        else "") + changed)
 
     if won_cols:
         n = count(table, clinic_wins_mismatch_sql(
             table, entry, src_schema, dst_schema, archive_schema, dst_cols,
-            repaired))
+            repaired, post_copy=post_copy))
         if n:
             bad.append("{0}: {1} seed row(s) a clinic-customised row won do "
                        "not hold the clinic's values".format(table, n))
@@ -6638,10 +6799,13 @@ def _merge_table_parity(plain_query, table: str, entry: dict,
                     clinic_wins_mismatch_sql(
                         table, entry, src_schema, dst_schema,
                         archive_schema, dst_cols, repaired,
-                        select=key_projection(key, "d")), key))
+                        select=key_projection(key, "d"),
+                        post_copy=post_copy), key))
         elif n == 0:
             ok.append("{0} (merge): every seed row a clinic-customised row "
-                      "won holds the clinic's values".format(table))
+                      "won holds the clinic's values".format(table)
+                      + (", or their documented post-copy change"
+                         if post_copy else ""))
 
     surrogate = entry.get("surrogate_pk")
     if surrogate and not arch_columns.get(idmap_table(table)):
@@ -6651,7 +6815,7 @@ def _merge_table_parity(plain_query, table: str, entry: dict,
     else:
         n = count(table, merge_appended_mismatch_sql(
             table, entry, src_schema, dst_schema, archive_schema,
-            dst_cols, key, repaired))
+            dst_cols, key, repaired, post_copy=post_copy))
         if n:
             bad.append("{0}: {1} appended row(s) do not hold the value "
                        "the merge wrote".format(table, n))
@@ -6661,10 +6825,13 @@ def _merge_table_parity(plain_query, table: str, entry: dict,
                     merge_appended_mismatch_sql(
                         table, entry, src_schema, dst_schema,
                         archive_schema, dst_cols, key, repaired,
-                        select=key_projection(key, "d")), key))
+                        select=key_projection(key, "d"),
+                        post_copy=post_copy), key))
         elif n == 0:
             ok.append("{0} (merge): every appended row holds the value "
-                      "the merge wrote".format(table))
+                      "the merge wrote".format(table)
+                      + (", or its documented post-copy change"
+                         if post_copy else ""))
 
     if not archived:
         return
@@ -7201,6 +7368,7 @@ def row_parity(plain_query, src_schema: str, dst_schema: str,
                pruned_property_prefixes: Optional[Sequence[str]] = None,
                pruned_property_keys: Optional[Sequence[str]] = None,
                billing_generations=(),
+               appended_where: Optional[Dict[str, Tuple[str, str]]] = None,
                ) -> Tuple[List[str], List[str]]:
     """(ok_lines, mismatch_lines) comparing staging vs target counts for
     every copy-class table, and merge tables in reverse.
@@ -7216,9 +7384,16 @@ def row_parity(plain_query, src_schema: str, dst_schema: str,
     secUserRole), and the rows the roles post-step recorded appending
     (`appended`, from its ledger) — which must equal the target rows that
     have no staging twin. Every other table — the seed-delete tables
-    included — must match to the row."""
+    included — must match to the row.
+
+    `appended_where` is `{table: (step, predicate on d)}` for a table
+    whose `appended` count another step recorded (the phone conversion's
+    `demographicExt` rows): the ledger is named after that step, and every
+    twinless row must also satisfy the predicate -- the step adds rows of
+    named keys only, so a twinless row of any other key is not its."""
     ok, bad = [], []
     appended = appended or {}
+    appended_where = appended_where or {}
     src_tables = schema_tables(plain_query, src_schema)
     # The copy reduced every entry to the columns this dump actually
     # carries (effective_entry); parity has to compare the same shape or
@@ -7300,15 +7475,25 @@ def row_parity(plain_query, src_schema: str, dst_schema: str,
                 note = " (+{0} break-glass admin row(s))".format(admin_rows)
         if table in appended:
             recorded = int(appended[table])
+            step, allowed = appended_where.get(table, ("roles", None))
             sql = appended_row_count_sql(table, src_schema, dst_schema, (dst_info or {}).get(table))
             twinless = int(plain_query(sql)[0][0]) if sql else 0
             expected += recorded
             note += " (+{0} synthesised row(s))".format(recorded)
             if twinless != recorded:
                 bad.append("{0}: {1} target row(s) without a staging twin, "
-                           "but the roles ledger recorded {2}".format(
-                               table, twinless, recorded))
+                           "but the {3} ledger recorded {2}".format(
+                               table, twinless, recorded, step))
                 continue
+            if allowed and sql:
+                strays = int(plain_query(appended_row_count_sql(
+                    table, src_schema, dst_schema,
+                    (dst_info or {}).get(table), unless=allowed))[0][0])
+                if strays:
+                    bad.append("{0}: {1} target row(s) without a staging "
+                               "twin are not rows the {2} adds".format(
+                                   table, strays, step))
+                    continue
             limit = APPENDED_ROW_MAX.get(table)
             if limit is not None and twinless > limit:
                 # the ledger measures the same anti-join, so it agrees with

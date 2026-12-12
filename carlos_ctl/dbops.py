@@ -24,6 +24,7 @@ import glob
 import os
 import subprocess
 import sys
+from typing import Optional
 
 from . import config, reporting, util
 from .util import (
@@ -526,13 +527,10 @@ def _find_java() -> str:
     die("no Java 25 runtime found; install openjdk-25-jre-headless")
 
 
-def run_flyway(command: str) -> int:
-    """The engine, driver and migration files all come from the deployed WAR:
-    nothing else guarantees the history this writes is the history the
-    application's boot gate validates against."""
+def java_env() -> dict:
+    """The environment of a Java launch from the deployed webapp: the
+    database connection as FLYWAY_URL / FLYWAY_USER / FLYWAY_PASSWORD."""
     s = config.load()
-    if not os.path.isdir(os.path.join(WEBAPP, "WEB-INF", "lib")):
-        die(f"{WEBAPP} is not an exploded CARLOS webapp")
     user = (prop_get(PROPERTIES, "db_username") or "").strip()
     if not user:
         die(f"db_username missing from {PROPERTIES} — run 'carlos-ctl db-users'")
@@ -547,6 +545,19 @@ def run_flyway(command: str) -> int:
         FLYWAY_USER=user,
         FLYWAY_PASSWORD=password,
     )
+    return env
+
+
+def run_flyway(command: str, extra_env: Optional[dict] = None) -> int:
+    """The engine, driver and migration files all come from the deployed WAR:
+    nothing else guarantees the history this writes is the history the
+    application's boot gate validates against."""
+    s = config.load()
+    if not os.path.isdir(os.path.join(WEBAPP, "WEB-INF", "lib")):
+        die(f"{WEBAPP} is not an exploded CARLOS webapp")
+    env = java_env()
+    if extra_env:
+        env.update(extra_env)
     cp = run([
         _find_java(),
         "-cp",
@@ -563,10 +574,54 @@ def run_flyway(command: str) -> int:
 
 
 def cmd_db_migrate(argv) -> int:
+    from . import phones  # late: phones imports this module
+    area_code = None
+    args = list(argv)
+    while args:
+        arg = args.pop(0)
+        if arg in ("-h", "--help", "help"):
+            from . import cli  # late: cli imports this module
+            print(cli._verb_usage("db-migrate"))
+            return 0
+        elif arg == "--local-area-code":
+            if not args:
+                die("--local-area-code needs a three digit area code")
+            area_code = args.pop(0)
+        elif arg.startswith("--local-area-code="):
+            area_code = arg.split("=", 1)[1]
+        else:
+            die(f"unknown option: {arg}")
     need_root("db-migrate")
+    converting = phones.feature() is not None
+    if area_code is not None:
+        if not converting:
+            die("the installed CARLOS has no phone conversion; "
+                "--local-area-code does not apply")
+        if not phones.valid_area_code(area_code):
+            die("--local-area-code: not an area code (three digits, first 2-9, "
+                "and not a service code such as 911)")
     warn("apply migrations only AFTER a backup you have verified. DDL is not "
          "transactional in MariaDB; a failed migration can leave a partial schema.")
-    return run_flyway("migrate")
+    if not converting:
+        return run_flyway("migrate")
+    # The phone conversion migration reads these from the JVM's environment.
+    extra_env = {}
+    if area_code is not None:
+        extra_env["CARLOS_PHONE_LOCAL_AREA_CODE"] = area_code
+    rc = run_flyway("migrate", extra_env=extra_env)
+    if rc != 0:
+        return rc
+    # The migration never refuses a value; say what it left. A check that
+    # cannot run must not turn a migration that succeeded into a failure.
+    try:
+        report = phones.run_conversion("check", "operator-command")
+        if report.get("notStored"):
+            phones.warn_not_stored(report)
+    except SystemExit:
+        phones.warn("the migration succeeded, but the check for phone and fax "
+                    "values not in the stored form could not run; run "
+                    "`carlos-ctl phone-convert --dry-run`")
+    return rc
 
 
 def make_flyway_cmd(action: str):
@@ -1109,7 +1164,23 @@ def cmd_demo_data(argv) -> int:
             "only after fixing the cause (without the marker a re-run will "
             "refuse on the populated database).")
 
+    # The document files are copied before the conversion: a conversion that
+    # fails must not strand the demo half set up (a re-run takes the
+    # already-loaded path above, which seeds files but converts nothing).
     _demo_seed_document_files()
+
+    from . import phones  # late: phones imports this module
+    if phones.feature() is not None:
+        # The dump predates the stored form; convert it now that the marker
+        # table says the load is complete.
+        try:
+            phones.run_conversion("convert", "demo-data")
+        except SystemExit:
+            warn("the demonstration data and its document files are loaded, "
+                 "but its phone numbers were not converted. Nothing else "
+                 "remains: run `carlos-ctl phone-convert` (re-running "
+                 "demo-data would not convert them).")
+            raise
 
     log("demonstration dataset loaded: ~3000 FAKE- patients, demo providers, "
         "60 fake referral specialists, and synthetic Administration fixtures.")

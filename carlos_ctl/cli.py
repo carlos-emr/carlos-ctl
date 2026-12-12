@@ -15,7 +15,7 @@ import os
 import sys
 from typing import List, Optional
 
-from . import config, dbadopt, dbops, provision, util, validate, waf
+from . import config, dbadopt, dbops, phones, provision, util, validate, waf
 from .util import LIB, die, need_root, require_carlos_emr
 
 _USAGE = """carlos-ctl — administration for a CARLOS EMR host
@@ -35,7 +35,9 @@ _USAGE = """carlos-ctl — administration for a CARLOS EMR host
                                   pass through, e.g. carlos-ctl db < f.sql)
   carlos-ctl db-info              show the schema migration state
   carlos-ctl db-validate          verify the schema matches the deployed WAR
-  carlos-ctl db-migrate           apply pending migrations (BACK UP FIRST)
+  carlos-ctl db-migrate           apply pending migrations (BACK UP FIRST;
+                                  --local-area-code NNN completes seven-digit
+                                  phone numbers)
   carlos-ctl db-baseline          adopt an existing pre-Flyway (OSCAR 19 /
                                   OpenO) database: reconcile the live schema
                                   up to the genesis the stamp asserts, prepare
@@ -56,6 +58,12 @@ _USAGE = """carlos-ctl — administration for a CARLOS EMR host
                                   into an EMPTY, freshly migrated database
                                   (refuses on any database with patients;
                                   NEVER for production systems)
+  carlos-ctl phone-convert        convert every stored phone and fax number to
+                                  E.164 (BACK UP FIRST; stop CARLOS first;
+                                  --dry-run to see the counts, changing
+                                  nothing, and does not need CARLOS stopped;
+                                  --local-area-code NNN completes
+                                  seven-digit numbers)
 
   carlos-ctl cds-import           bulk OntarioMD CDS XML/ZIP/directory import
                                   with dry run, opt-in merge and durable
@@ -96,6 +104,8 @@ clinical use):
                                   --dump/--documents/--properties),
                                   --admin-user NAME; see --help for the
                                   --accept sign-off flags and --dry-run
+                                  (--local-area-code NNN completes seven-digit
+                                  phone numbers)
   carlos-ctl o19-preflight (experimental)
                                   stage a dump and run the go/no-go
                                   feasibility check only;
@@ -293,6 +303,7 @@ _VERBS = {
     "db-repair": dbops.make_flyway_cmd("repair"),
     "db-apply-settings": dbops.cmd_db_apply_settings,
     "demo-data": dbops.cmd_demo_data,
+    "phone-convert": phones.cmd_phone_convert,
     "cds-import": _cmd_cds_import,
     "cds-export": _cmd_cds_export,
     "cert": _cmd_cert,
@@ -320,7 +331,7 @@ _VERBS = {
 # destroy-data, backup, db, ...) answer for their arguments themselves.
 _NO_ARGUMENT_VERBS = frozenset({
     "bootstrap-admin", "cert-renew", "check", "db-apply-settings",
-    "db-dump", "db-info", "db-migrate", "db-repair",
+    "db-dump", "db-info", "db-repair",
     "db-validate", "init-config", "restart", "rotate", "start", "status",
     "stop",
 })

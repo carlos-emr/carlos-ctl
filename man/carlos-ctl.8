@@ -109,6 +109,23 @@ WAR is applied again, so a reportable table the migration created becomes
 readable to
 .BR carlos_report ;
 a grant list that does not apply is reported but does not fail the migration.
+.IP
+.BR db-migrate " [" \-\-local\-area\-code
+.IR NNN "]"
+When the installed
+.B carlos\-emr
+converts phone and fax numbers, the migration stores them as E.164 and the
+option gives the clinic's own three\-digit area code, which completes a
+seven\-digit number. The check after the migration warns, and does not fail
+the command, when values remain unconverted; run
+.B phone\-convert
+to finish them. If a migration fails, clear it with
+.B carlos\-ctl db\-repair
+and then run
+.B carlos\-ctl db\-migrate
+again. All of this is off beside a
+.B carlos\-emr
+without phone conversion.
 .TP
 .BR db-baseline " [" \-\-dry\-run "] [" \-\-stamp\-only "]"
 Adopt an existing pre\-Flyway (OSCAR 19 / OpenO) database, then stamp the
@@ -197,6 +214,39 @@ development credentials and must
 .B never
 hold real patient data; the only supported removal is
 .BR "destroy-data" .
+.TP
+.BR phone\-convert " [" \-\-dry\-run "] [" \-\-local\-area\-code
+.IR NNN "]"
+Convert every stored phone and fax number to E.164 (for example
+.BR +16045550123 ),
+keeping an extension as
+.BR ;ext=22 .
+Run as root.
+.B Take a verified backup first,
+and stop CARLOS (\fBcarlos\-ctl stop\fR): a real run is refused while the
+service runs and warns to back up. The originals are kept in the
+.B phone_number_original
+table.
+.B \-\-dry\-run
+changes nothing, does not need CARLOS stopped, and prints the counts only.
+.B \-\-local\-area\-code
+.I NNN
+gives the clinic's three\-digit area code (first digit 2\(en9, not a service
+code such as 911), which completes a seven\-digit number. The summary shows
+counts by kind and by fix, the seven\-digit numbers still without an area
+code, the
+.B phoneprefix
+setting, any table and field skipped and why, values emptied, rows added, and
+a warning when values were not stored. It never prints a number.
+.B db\-baseline \-\-dry\-run
+reports the same counts for an adopted database and, when seven\-digit numbers
+exist, names
+.B carlos\-ctl db\-migrate \-\-local\-area\-code
+.IR NNN ;
+.B demo\-data
+converts after its load. Everything about phone conversion is off beside a
+.B carlos\-emr
+without it; the verb then says so and changes nothing.
 .SS Certificates
 .TP
 .B cert status
@@ -633,6 +683,23 @@ explicit administrative role grants. If an older import has copied any rows,
 finish it with its original CLI or restore the pre\-import backup and start
 again. An import stopped before copying can retain its staging and backup.
 .TP
+.BR "import-o19 \-\-local\-area\-code" " " \fINNN\fR
+Completes seven\-digit phone and fax numbers while the import converts them
+(step
+.BR phones ,
+between P6 and P7). It is refused with
+.B \-\-dev\-target
+(whose numbers stay in legacy form) and with
+.BR \-\-mariadb\-arg ,
+is kept across
+.BR \-\-resume ,
+and a different code on resume is refused. The dry run adds a
+.B Phone numbers (dry run)
+section of counts, and P7 verification checks the conversion against the
+archive. Off beside a
+.B carlos\-emr
+without phone conversion.
+.TP
 .B import-o19 (experimental)
 Import an OSCAR 19 clinic backup into a STOCK initial deploy (a fresh
 Flyway schema holding only its seed rows; anything else is refused with no
@@ -949,6 +1016,12 @@ table after the clinic confirms which generation owns the surviving file),
 (open a bundle whose SHA-256 was never conveyed \(em the CLINIC's
 out-of-band value for the bundle FILE, not the content digests inside
 it),
+.TP
+.B access-changes
+Acknowledge the reported visibility changes when Programs and facility
+filtering are off and the provider-specific consent filter is retired.
+Invalid facility mappings and integrity failures still require resolution.
+.TP
 .B carry-credentials
 (the dump carries live OAuth consumer secrets or signing keys, copied
 verbatim; rotate or verify them before go-live),

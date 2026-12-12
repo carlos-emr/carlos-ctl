@@ -1,3 +1,26 @@
+carlos-ctl (1.5.1) resolute; urgency=medium
+
+  * Support the format-5 OSCAR 19 manifest alongside phone conversion.
+    Import patients into program 0 (CARLOS), retain historical references,
+    and check clinical access settings before copying patient records.
+  * Preserve imported memberships and report changes to chart visibility
+    for operator acknowledgement.
+
+ -- CARLOS EMR Maintainers <michael@maplecreekmedical.ca>  Sat, 12 Dec 2026 10:47:39 -0500
+
+carlos-ctl (1.5.0) resolute; urgency=medium
+
+  * Add phone-convert, which stores every phone and fax number as E.164
+    (--dry-run to see the counts, --local-area-code NNN to complete
+    seven-digit numbers).
+  * Add --local-area-code to db-migrate and import-o19; warn after
+    db-migrate when values remain unconverted; convert after demo-data;
+    report phone counts in db-baseline --dry-run.
+  * Everything about phone conversion is off beside a CARLOS without the
+    PHONE_CONVERSION marker.
+
+ -- CARLOS EMR Maintainers <michael@maplecreekmedical.ca>  Thu, 10 Dec 2026 12:00:00 -0500
+
 carlos-ctl (1.4.0) resolute; urgency=medium
 
   * Name the OSCAR line and patch level a source schema shows in a new

@@ -2,6 +2,7 @@
 import json
 import os
 import runpy
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -22,8 +23,31 @@ class TestContractBinding(unittest.TestCase):
             document = json.loads(Path(carlos_path("database", "mysql", "schema-contract", province + ".json")).read_text())
             self.assertEqual(document["format"], schema_contract.FORMAT)
             self.assertEqual(set(document["schema"]), set(schema_contract.FIELDS))
-            self.assertEqual(exporter["migration_digest"](province),
-                             schema_contract.migration_digest(Path(carlos_path("database", "mysql", "migration")), province))
+            with tempfile.TemporaryDirectory() as temp:
+                # debian/rules installs both source trees into schema/migration.
+                installed = Path(temp) / "migration"
+                shutil.copytree(carlos_path("database", "mysql", "migration"), installed)
+                java = Path(carlos_path("src", "main", "java", "db", "migration"))
+                if java.is_dir():
+                    shutil.copytree(java, installed, dirs_exist_ok=True)
+                self.assertEqual(exporter["migration_digest"](province),
+                                 schema_contract.migration_digest(installed, province))
+
+    def test_packaged_java_source_participates_in_the_migration_digest(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for location in ("common", "on"):
+                (root / location).mkdir()
+            sql = root / "common/V1__baseline.sql"
+            sql.write_bytes(b"SELECT 1;")
+            legacy = schema_contract.migration_digest(root, "on")
+            source = root / "common/V1_0_59_72__Convert_phone_numbers.java"
+            source.write_bytes(b"class First {}")
+            converted = schema_contract.migration_digest(root, "on")
+            self.assertNotEqual(legacy, converted)
+            source.write_bytes(b"class Second {}")
+            self.assertNotEqual(converted, schema_contract.migration_digest(root, "on"))
+            self.assertEqual(legacy, schema_contract.migration_digest(root, "on", exclude=(source.name,)))
 
     def test_contract_rejects_a_different_migration_set(self):
         with tempfile.TemporaryDirectory() as root:

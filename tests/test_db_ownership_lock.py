@@ -310,6 +310,10 @@ class TestTheVerb(_LockDir):
             lambda _self: self.lock))
         stack.enter_context(mock.patch.object(o19host, "STATE_DIR",
                                               self.state_dir))
+        # the phone step is not under test here, and must not depend on
+        # whether the installed manifest carries the marker
+        stack.enter_context(mock.patch.object(
+            o19import.phones, "feature", return_value=None))
         for name, value in patches.items():
             stack.enter_context(mock.patch.object(o19import, name, value))
         stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
