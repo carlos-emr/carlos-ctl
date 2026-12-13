@@ -14,6 +14,7 @@ import json
 import os
 import re
 import subprocess
+from contextlib import nullcontext
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import dbops, o19manifest
@@ -151,6 +152,13 @@ def not_stored_lines(report: Dict) -> List[str]:
     return lines
 
 
+def require_stopped() -> None:
+    """The application must be stopped before a bulk phone rewrite."""
+    refusal = Host().app_running_refusal()
+    if refusal:
+        die(f"{refusal} Stop CARLOS before converting (carlos-ctl stop).")
+
+
 def cmd_phone_convert(argv) -> int:
     """Convert every stored phone and fax number to E.164 (or preview it)."""
     dry_run = False
@@ -179,20 +187,19 @@ def cmd_phone_convert(argv) -> int:
     if area_code is not None and not valid_area_code(area_code):
         die("--local-area-code: not an area code (three digits, first 2-9, "
             "and not a service code such as 911)")
-    if not dry_run:
-        refusal = Host().app_running_refusal()
-        if refusal:
-            die(f"{refusal}; stop CARLOS before converting (carlos-ctl stop)")
-    if dbops.run_flyway("validate") != 0:
-        die("the schema is not fully migrated (flyway validate failed above); "
-            "run `carlos-ctl db-migrate` first")
+    with nullcontext() if dry_run else dbops.database_write("phone-convert"):
+        if not dry_run:
+            require_stopped()
+        if dbops.run_flyway("validate") != 0:
+            die("the schema is not fully migrated (flyway validate failed above); "
+                "run `carlos-ctl db-migrate` first")
 
-    mode = "dry-run" if dry_run else "convert"
-    if not dry_run:
-        warn("this rewrites every phone and fax number in the database. Take a "
-             "database backup first (carlos-ctl backup full); the originals are "
-             "also kept in the phone_number_original table.")
-    report = run_conversion(mode, "operator-command", area_code=area_code)
+        mode = "dry-run" if dry_run else "convert"
+        if not dry_run:
+            warn("this rewrites every phone and fax number in the database. Take a "
+                 "database backup first (carlos-ctl backup full); the originals are "
+                 "also kept in the phone_number_original table.")
+        report = run_conversion(mode, "operator-command", area_code=area_code)
     print_summary(report, dry_run)
     return 0
 

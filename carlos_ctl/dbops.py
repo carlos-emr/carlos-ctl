@@ -24,6 +24,7 @@ import glob
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from typing import Optional
 
 from . import config, reporting, util
@@ -581,6 +582,26 @@ def run_flyway(command: str, extra_env: Optional[dict] = None) -> int:
     return cp.returncode
 
 
+@contextmanager
+def database_write(verb: str):
+    """Exclude an active import and check the ledger of an interrupted one.
+
+    The package scripts already hold this lock. Only close a descriptor
+    we opened here. Older packages can predate the import guard.
+    """
+    from . import provision
+    held = util.hold_db_ownership_lock(verb)
+    try:
+        if os.path.exists(provision.O19_GUARD):
+            reason = provision._o19_import_running()
+            if reason:
+                die(f"{verb} refused. {reason}")
+        yield
+    finally:
+        if held is not None:
+            os.close(held)
+
+
 def cmd_db_migrate(argv) -> int:
     from . import phones  # late: phones imports this module
     area_code = None
@@ -610,8 +631,15 @@ def cmd_db_migrate(argv) -> int:
                 "and not a service code such as 911)")
     warn("apply migrations only AFTER a backup you have verified. DDL is not "
          "transactional in MariaDB; a failed migration can leave a partial schema.")
-    if not converting:
-        return run_flyway("migrate")
+    with database_write("db-migrate"):
+        if not converting:
+            return run_flyway("migrate")
+        phones.require_stopped()
+        return _migrate_with_phones(area_code)
+
+
+def _migrate_with_phones(area_code: Optional[str]) -> int:
+    from . import phones
     # The phone conversion migration reads these from the JVM's environment.
     extra_env = {}
     if area_code is not None:
@@ -625,7 +653,7 @@ def cmd_db_migrate(argv) -> int:
         report = phones.run_conversion("check", "operator-command")
         if report.get("notStored"):
             phones.warn_not_stored(report)
-    except SystemExit:
+    except (SystemExit, OSError):
         phones.warn("the migration succeeded, but the check for phone and fax "
                     "values not in the stored form could not run; run "
                     "`carlos-ctl phone-convert --dry-run`")
@@ -1010,6 +1038,12 @@ def cmd_demo_data(argv) -> int:
         die("demo-data takes no arguments")
     need_root("demo-data")
     require_db_root()
+    with database_write("demo-data"):
+        return _load_demo_data()
+
+
+def _load_demo_data() -> int:
+    from . import phones
     s = config.load()
 
     artifact = os.path.join(DEMO_DIR, f"demo-additive-{s.schema_province}.sql.gz")
@@ -1039,13 +1073,30 @@ def cmd_demo_data(argv) -> int:
         "SELECT COUNT(*) FROM information_schema.tables "
         f"WHERE table_schema='{s.db_name}' AND table_name='{DEMO_MARKER_TABLE}'",
         "the demo-data marker")
+    conversion = phones.feature()
     if marker:
         log("the demonstration dataset is already loaded; leaving it alone")
         # The document files are seeded separately from the SQL and skip what is
         # already there, so a load whose file copy failed (or a store re-provisioned
         # since) is repaired by simply re-running demo-data.
         _demo_seed_document_files()
+        if conversion is not None:
+            # The SQL marker precedes the Java transaction. Never rewrite a
+            # previously loaded database automatically on a package upgrade.
+            from .o19etl import ident
+            archive = ident(conversion.get("archive_table") or "phone_number_original")
+            # A later manual conversion or migration can also finish the job.
+            sql = (f"SELECT 1 FROM {archive} WHERE kind='run' AND (route='demo-data' OR "
+                   "(route IN ('operator-command', 'migration') AND created_at > "
+                   f"(SELECT MAX(loaded_at) FROM `{DEMO_MARKER_TABLE}`))) LIMIT 1")
+            result = db_root(["-N", "-B", s.db_name, "-e", sql], capture_output=True)
+            if result.returncode or not result.stdout.strip():
+                warn("Could not confirm a completed demo phone conversion. Check with "
+                     "`carlos-ctl phone-convert --dry-run` before converting.")
         return 0
+
+    if conversion is not None:
+        phones.require_stopped()
 
     # Guard B: the schema must be FULLY migrated. Table existence is not
     # enough — a migration that failed part-way leaves flyway_schema_history
@@ -1177,8 +1228,7 @@ def cmd_demo_data(argv) -> int:
     # already-loaded path above, which seeds files but converts nothing).
     _demo_seed_document_files()
 
-    from . import phones  # late: phones imports this module
-    if phones.feature() is not None:
+    if conversion is not None:
         # The dump predates the stored form; convert it now that the marker
         # table says the load is complete.
         try:

@@ -112,6 +112,7 @@ a grant list that does not apply is reported but does not fail the migration.
 .IP
 .BR db-migrate " [" \-\-local\-area\-code
 .IR NNN "]"
+Stop CARLOS first if phone conversion is enabled.
 When the installed
 .B carlos\-emr
 converts phone and fax numbers, the migration stores them as E.164 and the
@@ -195,6 +196,7 @@ path: a dump is the entire clinical record in one file and the operator must
 choose, and secure, where it lands.
 .TP
 .B demo-data
+Stop CARLOS before the first load if phone conversion is enabled.
 Load the fictitious demonstration dataset (~3000 patients whose names all
 carry a
 .B FAKE\-

@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from carlos_ctl import dbops, phones
+from carlos_ctl import dbops, phones, provision, util
 
 
 class _Cp:
@@ -224,7 +224,15 @@ class PhonesLaunchTest(unittest.TestCase):
         self.assertIn("malformed", err.getvalue())
 
 
-class PhoneConvertVerbTest(unittest.TestCase):
+class _DatabaseCommandTest(unittest.TestCase):
+    def setUp(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.object(util, "DB_OWNERSHIP_LOCK", os.path.join(root, "lock")))
+        self.enterContext(mock.patch.object(provision, "O19_GUARD", os.path.join(root, "guard")))
+        self.service = self.enterContext(mock.patch.object(phones.Host, "app_running_refusal", return_value=None))
+
+
+class PhoneConvertVerbTest(_DatabaseCommandTest):
 
     REPORT = {"changed": 1204, "sevenDigit": 31,
               "byKind": {"converted": 1100, "cleared": 40}, "byFix": {"A": 4, "B": 3}}
@@ -263,6 +271,14 @@ class PhoneConvertVerbTest(unittest.TestCase):
         self._invoke([], refusal="carlos-emr is active")
         self._refused("carlos-emr is active")
 
+    def test_conversion_takes_the_ownership_lock_before_validation(self):
+        with mock.patch.object(util, "hold_db_ownership_lock", side_effect=SystemExit(1)) as take:
+            self._invoke([])
+        take.assert_called_once_with("phone-convert")
+        self.assertEqual(self.code, 1)
+        self.flyway.assert_not_called()
+        self.rc.assert_not_called()
+
     def test_refuses_with_a_migration_pending(self):
         self._invoke([], validate=1)
         self._refused("run `carlos-ctl db-migrate` first")
@@ -276,7 +292,9 @@ class PhoneConvertVerbTest(unittest.TestCase):
         self._refused("unknown option: --force")
 
     def test_dry_run_changes_nothing(self):
-        self._invoke(["--dry-run"], refusal="carlos-emr is active", prefix="905-")
+        with mock.patch.object(util, "hold_db_ownership_lock") as take:
+            self._invoke(["--dry-run"], refusal="carlos-emr is active", prefix="905-")
+        take.assert_not_called()
         self.assertEqual(self.code, 0)
         self.rc.assert_called_once()
         self.assertEqual(self.rc.call_args.args, ("dry-run", "operator-command"))
@@ -384,7 +402,7 @@ class PhoneConvertVerbTest(unittest.TestCase):
         self.rc.assert_not_called()
 
 
-class DbMigrateTest(unittest.TestCase):
+class DbMigrateTest(_DatabaseCommandTest):
 
     def _invoke(self, argv, feature=True, flyway=0, check=None):
         self.out, self.err = io.StringIO(), io.StringIO()
@@ -412,6 +430,34 @@ class DbMigrateTest(unittest.TestCase):
         self.rc.assert_not_called()
         self.assertEqual(self.warnings, [])
         self.assertNotIn("phone", self.out.getvalue() + self.err.getvalue())
+        self.service.assert_not_called()
+
+    def test_db_migrate_checks_the_service_before_a_phone_migration(self):
+        self.service.return_value = "carlos-emr is active"
+        self._invoke([])
+        self.assertNotEqual(self.code, 0)
+        self.assertIn("carlos-emr is active", self.err.getvalue())
+        self.flyway.assert_not_called()
+
+    def test_db_migrate_refuses_an_active_or_interrupted_import(self):
+        with mock.patch.object(util, "hold_db_ownership_lock", side_effect=SystemExit(1)) as take:
+            self._invoke([])
+        take.assert_called_once_with("db-migrate")
+        self.flyway.assert_not_called()
+        with open(provision.O19_GUARD, "w"):
+            pass
+        with mock.patch.object(provision, "_o19_import_running", return_value="import in progress"):
+            self._invoke([])
+        self.assertIn("import in progress", self.err.getvalue())
+        self.flyway.assert_not_called()
+        self.rc.assert_not_called()
+
+    def test_migration_reuses_the_installers_lock_and_leaves_it_open(self):
+        held = util.hold_db_ownership_lock("installer")
+        self.addCleanup(os.close, held)
+        self._invoke([])
+        self.assertEqual(self.code, 0)
+        self.assertTrue(os.path.samefile(held, util.DB_OWNERSHIP_LOCK))
 
     def test_db_migrate_area_code_without_the_marker_refuses(self):
         self._invoke(["--local-area-code", "604"], feature=False)
@@ -454,10 +500,11 @@ class DbMigrateTest(unittest.TestCase):
         self.rc.assert_not_called()
 
     def test_db_migrate_keeps_its_result_when_the_check_itself_fails(self):
-        with mock.patch.object(phones, "run_conversion", side_effect=SystemExit(1)):
-            self._invoke_check_failure()
-        self.assertEqual(self.code, 0)
-        self.assertTrue(any("could not run" in w for w in self.warnings))
+        for error in (SystemExit(1), OSError("Java failed to start")):
+            with self.subTest(error=error), mock.patch.object(phones, "run_conversion", side_effect=error):
+                self._invoke_check_failure()
+                self.assertEqual(self.code, 0)
+                self.assertTrue(any("could not run" in w for w in self.warnings))
 
     def _invoke_check_failure(self):
         self.out, self.err = io.StringIO(), io.StringIO()
@@ -483,9 +530,9 @@ class DbMigrateTest(unittest.TestCase):
         self.assertIn("db-migrate", self.out.getvalue())
 
 
-class DemoDataPhonesTest(unittest.TestCase):
+class DemoDataPhonesTest(_DatabaseCommandTest):
 
-    def _invoke(self, loaded=False, feature=True, conversion_fails=False):
+    def _invoke(self, loaded=False, feature=True, conversion_fails=False, converted=True):
         self.events = []
         events = self.events
         state = tempfile.mkdtemp(prefix="demo-state-")
@@ -495,6 +542,8 @@ class DemoDataPhonesTest(unittest.TestCase):
             return 1 if "information_schema" in sql and loaded else 0
 
         def fake_db_root(args, **kw):
+            if "route='demo-data'" in args[-1]:
+                return _Cp(0, "1" if converted else "")
             if len(args) > 2 and "CREATE TABLE" in args[2]:
                 events.append("marker")
             return mock.Mock(returncode=0, stderr="")
@@ -545,7 +594,25 @@ class DemoDataPhonesTest(unittest.TestCase):
     def test_demo_data_already_loaded_runs_nothing(self):
         self._invoke(loaded=True)
         self.assertEqual(self.code, 0)
+        self.assertEqual(self.warnings, [])
+        self.service.assert_not_called()
         self.assertFalse([e for e in self.events if isinstance(e, tuple)])
+
+    def test_demo_data_reports_a_load_interrupted_before_conversion(self):
+        self._invoke(loaded=True, converted=False)
+        self.assertEqual(self.code, 0)
+        self.assertIn("phone-convert --dry-run", self.warnings[0])
+        self.assertFalse([e for e in self.events if isinstance(e, tuple)])
+
+    def test_demo_data_checks_the_lock_and_service_before_the_load(self):
+        with mock.patch.object(util, "hold_db_ownership_lock", side_effect=SystemExit(1)) as take:
+            self._invoke()
+        take.assert_called_once_with("demo-data")
+        self.assertEqual(self.events, [])
+        self.service.return_value = "carlos-emr is active"
+        self._invoke()
+        self.assertNotEqual(self.code, 0)
+        self.assertEqual(self.events, [])
 
     def test_demo_data_without_the_marker_is_unchanged(self):
         self._invoke(feature=False)

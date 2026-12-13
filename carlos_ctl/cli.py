@@ -35,9 +35,10 @@ _USAGE = """carlos-ctl — administration for a CARLOS EMR host
                                   pass through, e.g. carlos-ctl db < f.sql)
   carlos-ctl db-info              show the schema migration state
   carlos-ctl db-validate          verify the schema matches the deployed WAR
-  carlos-ctl db-migrate           apply pending migrations (BACK UP FIRST;
-                                  --local-area-code NNN completes seven-digit
-                                  phone numbers)
+  carlos-ctl db-migrate           apply pending migrations (BACK UP FIRST)
+                                  Stop CARLOS first when phone conversion is
+                                  enabled. --local-area-code NNN completes
+                                  seven-digit phone numbers.
   carlos-ctl db-baseline          adopt an existing pre-Flyway (OSCAR 19 /
                                   OpenO) database: reconcile the live schema
                                   up to the genesis the stamp asserts, prepare
@@ -56,8 +57,9 @@ _USAGE = """carlos-ctl — administration for a CARLOS EMR host
   carlos-ctl db-users             (re)create the databases and accounts
   carlos-ctl demo-data            load the fictitious demonstration dataset
                                   into an EMPTY, freshly migrated database
-                                  (refuses on any database with patients;
-                                  NEVER for production systems)
+                                  (NEVER for production systems)
+                                  Stop CARLOS first when phone conversion is
+                                  enabled. Refuses a database with patients.
   carlos-ctl phone-convert        convert every stored phone and fax number to
                                   E.164 (BACK UP FIRST; stop CARLOS first;
                                   --dry-run to see the counts, changing

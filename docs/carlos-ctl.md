@@ -207,6 +207,11 @@ the target that the preview could not count. P7 checks these additions
 against the committed run. If the import stops after conversion commits,
 `--resume` recovers that run's counts and continues with verification.
 
+On installations with phone conversion enabled, stop CARLOS before
+`db-migrate`, the first `demo-data` load, or `phone-convert`. These commands
+share the database lock with `import-o19`. The read-only
+`phone-convert --dry-run` remains available while CARLOS is running.
+
 ## OSCAR 19 historical billing files
 
 The dry run and live import look for nonempty files in the backed-up billing
