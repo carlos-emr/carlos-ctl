@@ -7,6 +7,7 @@ records and that no value ever reaches a report."""
 
 import contextlib
 import io
+import json
 import os
 import shutil
 import tempfile
@@ -35,7 +36,7 @@ REPORT = {"mode": "convert", "route": "import", "runId": 99, "changed": 5,
 RUN_ID_SQL = "WHERE kind='run' AND route='import'"
 
 
-class _Host:
+class _Host(o19host.Host):
     def __init__(self, report=None):
         self.calls = []
         self.report = report if report is not None else dict(REPORT)
@@ -55,23 +56,32 @@ class _Base(unittest.TestCase):
             fh.write("phoneprefix = 604-\n")
         self.queries = []
         self.host = _Host()
-        self.run_rows = []
-        # every launch writes one run row, as the real conversion does
+        self.staged = set(TABLES)
+        self.run_rows = {}
+        self.added = {"demographicExt.phoneComment": 2, "demographicExt.phone_preference": 10}
         launch = self.host.phone_conversion
 
         def launch_and_record(mode, route, **kw):
-            self.run_rows.append(7 + len(self.run_rows))
-            return launch(mode, route, **kw)
+            report = launch(mode, route, **kw)
+            if mode == "convert":
+                run_id = max(self.run_rows, default=6) + 1
+                self.run_rows[run_id] = dict(report, runId=run_id, addedRows=self.added)
+            return report
 
         self.host.phone_conversion = launch_and_record
 
     def query(self, sql, db=None):
         self.queries.append(sql)
+        if "information_schema.TABLES" in sql:
+            return [[name] for name in self.staged]
         if RUN_ID_SQL in sql:
-            # the first import run is the converting one
-            assert "MIN(id)" in sql, sql
-            return [[str(min(self.run_rows))]] if self.run_rows else [["NULL"]]
-        return [["12"]]
+            if "MAX(id)" in sql:
+                return [[str(max(self.run_rows, default=0))]]
+            self.assertIn("JSON_REMOVE(detail, '$.clinicSqlFindings')", sql)
+            previous = int(sql.split("AND id > ")[1].split()[0])
+            return [[str(i), json.dumps(self.run_rows[i])]
+                    for i in sorted(self.run_rows) if i > previous][:1]
+        return []
 
     def ctx(self, **extra):
         ctx = {"state_dir": self.root, "state": {"phases": {}},
@@ -129,39 +139,50 @@ class RunPhonesTest(_Base):
 
     def test_step_records_run_id_and_added_rows_from_the_database(self):
         ctx = self.ctx()
-        with self.patched(), mock.patch.object(
-                o19import.o19etl, "appended_row_count_sql",
-                return_value="SELECT COUNT(*) FROM ADDED") as sql:
+        with self.patched():
             o19import.run_phones(ctx)
         entry = ctx["state"]["phases"]["phones"]
         self.assertEqual(entry["status"], "done")
         # the report says runId 99 and 0 added rows; the database says 7 and 12
         self.assertEqual(entry["run_id"], 7)
         self.assertEqual(entry["appended"], {"demographicExt": 12})
-        self.assertEqual(entry["report"]["runId"], 99)
-        # counted as P7's row parity counts it (o19etl.APPENDED_ROW_KEYS)
-        sql.assert_called_once_with(
-            "demographicExt", o19import.STAGING_SCHEMA, "carlos")
+        self.assertEqual(entry["report"]["runId"], 7)
         self.assertTrue(any("`carlos`" in q and RUN_ID_SQL in q
                             for q in self.queries))
-        self.assertIn("SELECT COUNT(*) FROM ADDED", self.queries)
+
+    def test_absent_tables_keep_their_archive_and_new_rows_are_recorded(self):
+        self.staged -= {"pharmacyInfo", "demographicExt"}
+        ctx = self.ctx()
+        with self.patched():
+            o19import.run_phones(ctx)
+        self.assertEqual(self.host.calls[0][2]["stale_tables"], ["demographic", "provider", "clinic"])
+        self.assertEqual(ctx["state"]["phases"]["phones"]["appended"], {"demographicExt": 12})
+        self.assertFalse(any("`o19_import`.`demographicExt`" in q for q in self.queries))
 
     def test_step_dies_when_the_database_holds_no_run_row(self):
-        ctx = self.ctx(query=lambda sql, db=None: [["NULL"]])
+        ctx = self.ctx()
+        self.host.phone_conversion = mock.Mock(return_value=REPORT)
         with self.patched(), self.assertRaises(SystemExit):
             o19import.run_phones(ctx)
-        self.assertNotIn("phones", ctx["state"]["phases"])
+        self.assertFalse(o19import.phase_done(ctx["state"], "phones"))
 
-    def test_step_dies_when_the_added_row_count_cannot_be_built(self):
+    def test_missing_verification_key_stops_the_step_before_conversion(self):
         ctx = self.ctx()
-        with self.patched(), mock.patch.object(
-                o19import.o19etl, "appended_row_count_sql", return_value=None), \
+        with self.patched(), mock.patch.object(o19import.o19etl, "APPENDED_ROW_KEYS", {}), \
                 self.assertRaises(SystemExit):
             o19import.run_phones(ctx)
+        self.assertEqual(self.host.calls, [])
         self.assertNotIn("phones", ctx["state"]["phases"])
 
+    def test_step_refuses_invalid_committed_counts(self):
+        ctx = self.ctx()
+        self.added["demographicExt.phoneComment"] = -1
+        with self.patched(), self.assertRaises(SystemExit):
+            o19import.run_phones(ctx)
+        self.assertFalse(o19import.phase_done(ctx["state"], "phones"))
+
     def test_added_rows_are_counted_by_id_the_way_parity_counts_them(self):
-        # one definition for the ledger and P7: by id, because the table
+        # P7 independently verifies inserts by id, because the table
         # keeps older rows of a key, so a natural key can find a "twin" for
         # a row the step added
         self.assertEqual(o19import.o19etl.APPENDED_ROW_KEYS["demographicExt"], ["id"])
@@ -174,8 +195,7 @@ class RunPhonesTest(_Base):
             self.assertIn(table, o19import.o19etl.APPENDED_ROW_KEYS)
 
     def test_step_reports_counts_and_no_value(self):
-        with self.patched(), mock.patch.object(
-                o19import.o19etl, "appended_row_count_sql", return_value="S"):
+        with self.patched():
             o19import.run_phones(self.ctx())
         title, body = self.append.call_args[0][1:3]
         self.assertEqual(title, "Phone numbers")
@@ -189,24 +209,22 @@ class RunPhonesTest(_Base):
         self.assertEqual(self.host.calls, [])
         self.assertEqual(self.queries, [])
 
-    def test_resumed_import_repeats_an_unfinished_step_safely(self):
-        first = self.ctx()
-        with self.patched(), mock.patch.object(
-                o19import.o19etl, "appended_row_count_sql", return_value="S"):
-            o19import.run_phones(first)
-        # the process died after the launch but before the ledger entry
-        again = self.ctx()
-        self.host.report = dict(REPORT, changed=0, runId=99)
-        with self.patched(), mock.patch.object(
-                o19import.o19etl, "appended_row_count_sql", return_value="S"):
-            o19import.run_phones(again)
-        self.assertEqual(len(self.host.calls), 2)
-        a = first["state"]["phases"]["phones"]
-        b = again["state"]["phases"]["phones"]
-        # the repeat added an empty run row; the ledger still names the first
-        self.assertEqual(self.run_rows, [7, 8])
-        self.assertEqual(b["run_id"], 7)
-        self.assertEqual((a["run_id"], a["appended"]), (b["run_id"], b["appended"]))
+    def test_resume_recovers_the_committed_report_after_an_older_import(self):
+        ctx = self.ctx()
+        self.run_rows[12] = dict(REPORT, changed=42, runId=12)
+        with self.patched(), mock.patch.object(o19import, "mark_done", side_effect=InterruptedError), \
+                self.assertRaises(InterruptedError):
+            o19import.run_phones(ctx)
+        self.assertEqual(ctx["state"]["phases"]["phones"]["previous_run_id"], 12)
+        self.host.report = dict(REPORT, changed=0)
+        with self.patched():
+            o19import.run_phones(ctx)
+        entry = ctx["state"]["phases"]["phones"]
+        self.assertEqual(len(self.host.calls), 1)
+        self.assertEqual(entry["run_id"], 13)
+        self.assertEqual(entry["appended"], {"demographicExt": 12})
+        self.assertEqual(entry["report"]["changed"], 5)
+        self.assertEqual(entry["report"], self.run_rows[13])
 
     def test_dev_target_is_not_converted_and_says_so(self):
         ctx = self.ctx(dev_target=True)
@@ -220,29 +238,46 @@ class RunPhonesTest(_Base):
         self.assertNotIn("phone-convert", self.err.getvalue())
         self.append.assert_called_once()
 
-    def test_failed_launch_leaves_no_ledger_entry(self):
+    def test_resume_retries_after_rollback(self):
         ctx = self.ctx()
-        self.host.phone_conversion = mock.Mock(side_effect=SystemExit(1))
-        self.run_rows = []
-        with self.patched(), self.assertRaises(SystemExit):
+        with self.patched(), mock.patch.object(self.host, "phone_conversion", side_effect=SystemExit(1)), \
+                self.assertRaises(SystemExit):
             o19import.run_phones(ctx)
-        self.assertNotIn("phones", ctx["state"]["phases"])
+        self.assertEqual(ctx["state"]["phases"]["phones"]["status"], "in-progress")
+        with self.patched():
+            o19import.run_phones(ctx)
+        self.assertEqual(len(self.host.calls), 1)
+        self.assertEqual(ctx["state"]["phases"]["phones"]["run_id"], 7)
 
 
 class DryRunPhonesTest(_Base):
 
     def test_dry_run_reports_counts_from_the_staged_dump(self):
-        self.host.report = dict(REPORT, mode="dry-run", sevenDigit=31)
-        with self.patched():
+        self.host.report = dict(REPORT, mode="dry-run", changed=3, sevenDigit=1,
+                                byKind={"converted": 1, "completed": 1, "note-added": 1})
+        with self.patched(), mock.patch.object(o19import, "genpw", return_value="preview-pw"):
             o19import.run_phones_dry_run(self.ctx(dry_run=True))
         self.assertEqual(self.host.calls, [(
             "dry-run", "import",
-            {"schema": "o19_import", "area_code": "604"})])
+            {"schema": "o19_import", "area_code": "604",
+             "staging_login": (o19import.STAGING_USER, "preview-pw")})])
+        grants = [q for q in self.queries if "GRANT" in q]
+        self.assertEqual(len(grants), len(o19import.STAGING_ACCOUNT_HOSTS))
+        self.assertTrue(all(r"GRANT SELECT ON `o19\_import`.*" in q for q in grants))
+        self.assertIn("DROP USER", self.queries[-1])
         title, body = self.append.call_args[0][1:3]
+        self.assertNotIn("preview-pw", body + self.err.getvalue())
         self.assertEqual(title, "Phone numbers (dry run)")
-        for text in ("converted: 4", "by fix A: 1", "seven-digit phone numbers: 31",
+        for text in ("would change 3 values", "converted: 1", "by fix A: 1", "seven-digit phone numbers: 1",
                      "phoneprefix: 604-"):
             self.assertIn(text, body)
+
+    def test_dry_run_retires_the_reader_when_the_converter_fails(self):
+        self.host.phone_conversion = mock.Mock(side_effect=SystemExit(1))
+        with self.patched(), self.assertRaises(SystemExit):
+            o19import.run_phones_dry_run(self.ctx(dry_run=True))
+        self.assertIn("DROP USER", self.queries[-1])
+        self.append.assert_not_called()
 
     def test_dry_run_is_silent_without_the_marker(self):
         with self.patched(section=None):
@@ -265,12 +300,16 @@ class HelpersTest(unittest.TestCase):
 
     def test_stale_tables_are_the_contact_tables_the_import_replaced(self):
         self.assertEqual(
-            phones.stale_tables(SECTION, TABLES),
+            phones.stale_tables(SECTION, TABLES, set(TABLES)),
             ["demographic", "pharmacyInfo", "demographicExt", "provider", "clinic"])
 
     def test_stale_tables_skips_a_table_the_manifest_does_not_know(self):
         section = dict(SECTION, contact_columns={"mystery": ["phone"]})
-        self.assertNotIn("mystery", phones.stale_tables(section, TABLES))
+        self.assertNotIn("mystery", phones.stale_tables(section, TABLES, {"mystery"}))
+
+    def test_stale_tables_include_copied_notes_and_skip_reference_tables(self):
+        tables = dict(TABLES, Contact={"class": "copy"}, clinic={"class": "reference"})
+        self.assertEqual(phones.stale_tables(SECTION, tables, {"Contact", "clinic"}), ["Contact"])
 
     def test_bundle_prefix_reads_the_property_and_defaults(self):
         self.assertEqual(phones.bundle_prefix({"phoneprefix": " 604- "}), "604-")

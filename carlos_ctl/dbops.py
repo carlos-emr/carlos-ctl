@@ -527,19 +527,27 @@ def _find_java() -> str:
     die("no Java 25 runtime found; install openjdk-25-jre-headless")
 
 
-def java_env() -> dict:
+def java_env(*, staging: Optional[tuple[str, str, str]] = None) -> dict:
     """The environment of a Java launch from the deployed webapp: the
-    database connection as FLYWAY_URL / FLYWAY_USER / FLYWAY_PASSWORD."""
+    database connection as FLYWAY_URL / FLYWAY_USER / FLYWAY_PASSWORD.
+
+    The import preview supplies a separate (schema, user, password).
+    Connect directly to staging so the reader needs no application grants.
+    """
     s = config.load()
-    user = (prop_get(PROPERTIES, "db_username") or "").strip()
-    if not user:
-        die(f"db_username missing from {PROPERTIES} — run 'carlos-ctl db-users'")
-    password = prop_unescape(prop_get(PROPERTIES, "db_password") or "")
+    if staging is not None:
+        database, user, password = staging
+    else:
+        database = s.db_name
+        user = (prop_get(PROPERTIES, "db_username") or "").strip()
+        if not user:
+            die(f"db_username missing from {PROPERTIES} — run 'carlos-ctl db-users'")
+        password = prop_unescape(prop_get(PROPERTIES, "db_password") or "")
     env = dict(os.environ)
     # Credentials through the environment, never argv: /proc/<pid>/cmdline is
     # world-readable and this connects to a database holding PHI.
     env.update(
-        FLYWAY_URL=f"jdbc:mysql://{s.db_host}:{s.db_port}/{s.db_name}"
+        FLYWAY_URL=f"jdbc:mysql://{s.db_host}:{s.db_port}/{database}"
                    "?useSSL=false&allowPublicKeyRetrieval=true"
                    "&characterEncoding=UTF-8&connectionCollation=utf8mb4_general_ci",
         FLYWAY_USER=user,

@@ -235,6 +235,46 @@ class PhoneVerificationMariadbTest(unittest.TestCase):
 
     # -- the tests -----------------------------------------------------------
 
+    def test_recover_committed_counts_without_copying_the_clinic_inventory(self):
+        self.q(f"UPDATE `{self.dst}`.phone_number_original SET detail=JSON_SET(detail, "
+               f"'$.mode', 'convert', '$.route', 'import', '$.runId', {RUN_ID}, "
+               f"'$.changed', 3, '$.clinicSqlFindings', JSON_ARRAY('private')) WHERE id={RUN_ID}")
+        ctx = {"query": self.q, "target_db": self.dst,
+               "state": {"phases": {"phones": {"status": "in-progress", "previous_run_id": 0}}}}
+        with mock.patch.object(o19import.HOST, "phone_conversion") as launch:
+            report = o19import._committed_phone_report(ctx, SECTION, None)
+        launch.assert_not_called()
+        self.assertEqual(report["runId"], RUN_ID)
+        self.assertEqual(report["changed"], 3)
+        self.assertEqual(report["addedRows"]["demographicExt.phoneComment"], 1)
+        self.assertNotIn("clinicSqlFindings", report)
+
+    def test_new_notes_and_preferences_without_a_staged_demographic_ext(self):
+        # Only the two generated rows remain in the fresh destination.
+        self.q(f"DROP TABLE `{self.src}`.demographicExt; "
+               f"DELETE FROM `{self.dst}`.demographicExt WHERE id < 100; "
+               f"DELETE FROM `{self.dst}`.phone_number_original "
+               "WHERE table_name='demographicExt' AND row_key='10'")
+
+        def notes():
+            return phones.added_note_parity(self.q, SECTION, RUN_ID, self.src, self.dst)[1]
+
+        def originals():
+            return phones.archived_original_parity(
+                self.q, SECTION, RUN_ID, self.src, self.dst, self.arc, *self.info())[1]
+
+        self.assertEqual(self.rows({"demographicExt": 2})[1], [])
+        self.assertEqual(originals(), [])
+        self.assertEqual(notes(), [])
+        self.assertTrue(self.rows({"demographicExt": 1})[1])
+        self.q(f"UPDATE `{self.dst}`.demographicExt SET key_val='other' WHERE id=101")
+        self.assertTrue(self.rows({"demographicExt": 2})[1])
+        self.q(f"UPDATE `{self.dst}`.demographicExt SET value='changed' WHERE id=100")
+        self.assertTrue(notes())
+        self.q(f"UPDATE `{self.dst}`.phone_number_original SET value_before='old' "
+               "WHERE table_name='demographicExt' AND row_key='100'")
+        self.assertTrue(originals())
+
     def test_value_check_passes_with_every_change_archived(self):
         ok, bad = self.copy_check(self.expectation())
         self.assertEqual(bad, [])

@@ -106,6 +106,17 @@ class PhonesLaunchTest(unittest.TestCase):
         self.assertEqual(env["FLYWAY_PASSWORD"], "s3cret")
         self.assertNotIn("s3cret", " ".join(argv))
 
+    def test_import_preview_connects_to_staging_with_its_own_reader(self):
+        login = ("preview-user", "preview-password")
+        calls = self._run_conversion("dry-run", "import", schema="o19_import", staging_login=login)
+        argv, env = calls[0]
+        self.assertIn("/o19_import?", env["FLYWAY_URL"])
+        self.assertEqual((env["FLYWAY_USER"], env["FLYWAY_PASSWORD"]), login)
+        for value in login:
+            self.assertNotIn(value, " ".join(argv))
+        with self.assertRaises(SystemExit):
+            self._run_conversion("convert", "import", schema="o19_import", staging_login=login)
+
     def test_launch_adds_each_option_once(self):
         calls = self._run_conversion("convert", "import", area_code="604",
                                      schema="o19_import", stale_tables=("demographic", "provider"),

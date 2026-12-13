@@ -77,19 +77,16 @@ def bundle_prefix(properties: Optional[Dict]) -> str:
     return value or DEFAULT_PREFIX
 
 
-def stale_tables(section: Dict, tables: Dict) -> List[str]:
+def stale_tables(section: Dict, tables: Dict, staged: set) -> List[str]:
     """The contact tables an import replaces with the clinic's copy.
 
-    These are the tables of the marker's contact_columns, contact_keys and
-    whole_columns whose manifest class is not `merge`: a merge-class table
-    (property) keeps CARLOS's own rows, so archive rows of earlier runs for
-    it are still true. A table the manifest does not know is never copied
-    by an import and is left out. Order is first appearance, no repeats."""
+    P4 leaves the target's seed in place when a directory is absent from
+    staging. Those originals and the ones for merged rows still apply.
+    Use the canonical table names after P4's case normalization."""
     found: List[str] = []
-    for name in ("contact_columns", "contact_keys", "whole_columns"):
+    for name in ("contact_columns", "contact_keys", "whole_columns", "notes_columns", "notes_keys"):
         for table in section.get(name) or {}:
-            entry = tables.get(table)
-            if entry is None or entry.get("class") == "merge":
+            if table not in staged or tables.get(table, {}).get("class") != "copy":
                 continue
             if table not in found:
                 found.append(table)
@@ -98,6 +95,7 @@ def stale_tables(section: Dict, tables: Dict) -> List[str]:
 
 def run_conversion(mode: str, route: str, *, area_code: Optional[str] = None,
                    schema: Optional[str] = None,
+                   staging_login: Optional[Tuple[str, str]] = None,
                    stale_tables: Sequence[str] = ()) -> Dict:
     """Run the conversion class from the deployed webapp and return its report.
 
@@ -115,7 +113,13 @@ def run_conversion(mode: str, route: str, *, area_code: Optional[str] = None,
         argv += ["--schema", schema]
     if stale_tables:
         argv += ["--stale-archive-tables", ",".join(stale_tables)]
-    cp = run(argv, env=dbops.java_env(), stdout=subprocess.PIPE)
+    if staging_login is not None:
+        if mode != "dry-run" or route != "import" or not schema:
+            die("a staging login can only be used to preview an import")
+        env = dbops.java_env(staging=(schema, *staging_login))
+    else:
+        env = dbops.java_env()
+    cp = run(argv, env=env, stdout=subprocess.PIPE)
     if cp.returncode != 0:
         die(f"the phone number conversion ({mode}) failed with exit status "
             f"{cp.returncode}; every change was rolled back")
@@ -591,8 +595,18 @@ def archived_original_parity(query, section: Dict, run_id: int,
             if entry is None:
                 reason = "no column the import copies"
         if reason:
+            # An absent demographicExt starts empty. Only fresh notes
+            # can have an archive entry, paired by added_note_parity.
+            extra = ""
+            added = (section.get("added_row_keys") or {}).get(table, ())
+            notes = (section.get("notes_keys") or {}).get(table, ())
+            inserted = sorted(set(added).intersection(notes))
+            if (table not in src_tables and table in dst_info and inserted
+                    and entry and entry["class"] == "copy"):
+                extra = (" AND NOT (BINARY a.kind = 'note-added' AND "
+                         "a.value_before IS NULL AND {0})".format(_field_in(inserted)))
             n = count(table, "SELECT COUNT(*) FROM {0} a WHERE {1} AND "
-                             "a.kind <> 'run'".format(arch, _run_rows(run_id, table)))
+                             "a.kind <> 'run'".format(arch, _run_rows(run_id, table)) + extra)
             if n:
                 bad.append("{0}: {1} archived phone original(s) cannot be compared "
                            "with the staged dump ({2})".format(table, n, reason))
@@ -657,11 +671,12 @@ def added_note_parity(query, section: Dict, run_id: int, src_schema: str,
     if dst_info is None:
         dst_info = o19etl.introspect_columns(query, dst_schema)
     dst_keys = o19etl.primary_key_columns(query, dst_schema)
+    src_tables = o19etl.schema_tables(query, src_schema)
     arch_cols = dst_info.get(arch_table) or {}
     for table, note_key in pairs:
         key = list(dst_keys.get(table) or ())
-        twinless = o19etl.appended_twinless_predicate(table, src_schema,
-                                                      dst_info.get(table))
+        twinless = o19etl.appended_twinless_predicate(
+            table, src_schema if table in src_tables else None, dst_info.get(table))
         if twinless is None or len(key) != 1 or table not in dst_info \
                 or "row_key" not in arch_cols:
             bad.append("{0}: the {1} rows the phone conversion added cannot be "
@@ -707,12 +722,11 @@ def added_note_parity(query, section: Dict, run_id: int, src_schema: str,
                            "; {0} added row(s) have no matching archived note by row key and value".format(unpaired)
                            if unpaired else ""))
         else:
-            # On a resumed import the last launch can legitimately report zero.
-            # Read the first committed run's own counts, as for its value archive.
+            # Compare new notes to this run's own count even on resume.
             try:
-                detail = query("SELECT detail FROM {0} WHERE id={1} AND route='import' "
-                               "AND kind='run'".format(arch, int(run_id)))
-                reported = json.loads(detail[0][0])["addedRows"].get(table + "." + note_key, 0)
+                detail = query("SELECT JSON_EXTRACT(detail, '$.addedRows') FROM {0} "
+                               "WHERE id={1} AND route='import' AND kind='run'".format(arch, int(run_id)))
+                reported = json.loads(detail[0][0]).get(table + "." + note_key, 0)
                 if type(reported) is not int or rows != reported:
                     raise ValueError()
             except (ValueError, TypeError, KeyError, IndexError, AttributeError, o19etl.QueryError):

@@ -2814,17 +2814,59 @@ def _phone_inputs(ctx):
     return ctx.get("local_area_code"), phones.bundle_prefix(props)
 
 
-def run_phones(ctx) -> None:
-    """Convert the copied phone and fax numbers to E.164 (between props and
-    verify). Silent when the installed CARLOS has no phone conversion.
+def _committed_phone_report(ctx, section, area_code):
+    """Recover this import's first committed run, including its counts.
 
-    The conversion runs inside the deployed CARLOS against its own database,
-    so a --dev-target import (another database) is never converted and says
-    so. The run id is the FIRST import run: every launch writes a run row,
-    and a repeat after a crash adds an empty one. The ledger records the run id and the rows the step added as read
-    back from the database, never from the report, so a resumed import finds
-    them again; a repeated launch changes nothing (contract, route
-    `import`), which is what makes re-running an unfinished step safe."""
+    The Java transaction writes the marker and its report atomically. Save
+    the previous run ID before launching so a retry can distinguish a
+    committed conversion from an older import or a rolled-back attempt.
+    The archived inventory names clinic objects and stays in the database.
+    """
+    query = ctx["query"]
+    archive = section.get("archive_table") or "phone_number_original"
+    runs = ("FROM {0}.{1} WHERE kind='run' AND route='import'".format(
+        o19etl.ident(ctx["target_db"]), o19etl.ident(archive)))
+    phase = ctx["state"].get("phases", {}).get("phones")
+    if phase is None:
+        previous = int(query("SELECT COALESCE(MAX(id), 0) " + runs)[0][0])
+        mark_started(ctx["state_dir"], ctx["state"], "phones", previous_run_id=previous)
+    else:
+        previous = phase.get("previous_run_id")
+        if type(previous) is not int or previous < 0:
+            die("cannot identify the start of the interrupted phone conversion")
+
+    sql = ("SELECT id, JSON_REMOVE(detail, '$.clinicSqlFindings') "
+           f"{runs} AND id > {previous} ORDER BY id LIMIT 1")
+    rows = query(sql) if phase else []
+    if not rows:
+        staged = o19etl.schema_tables(query, STAGING_SCHEMA)
+        HOST.phone_conversion(
+            "convert", "import", area_code=area_code,
+            stale_tables=phones.stale_tables(section, o19map_schema.TABLES, staged))
+        rows = query(sql)
+    if not rows:
+        die("the phone number conversion left no run on record in {0}; "
+            "re-run with --resume".format(archive))
+    try:
+        run_id, detail = rows[0]
+        report = json.loads(detail)
+        if (not isinstance(report, dict) or report.get("mode") != "convert"
+                or report.get("route") != "import"
+                or type(report.get("runId")) is not int or report["runId"] != int(run_id)
+                or type(report.get("changed")) is not int or report["changed"] < 0
+                or not isinstance(report.get("addedRows"), dict)):
+            raise ValueError()
+    except (TypeError, ValueError):
+        die("the committed phone conversion report is missing or invalid")
+    return report
+
+
+def run_phones(ctx) -> None:
+    """Convert copied phone and fax numbers between props and verification.
+
+    The deployed CARLOS runs against its own database, so a --dev-target
+    import is never converted. Older deployments have no conversion marker.
+    """
     section = phones.feature()
     if section is None:
         return
@@ -2840,32 +2882,52 @@ def run_phones(ctx) -> None:
         report_append(ctx["state_dir"], "Phone numbers", message)
         return
     area_code, prefix = _phone_inputs(ctx)
-    stale = phones.stale_tables(section, o19map_schema.TABLES)
-    report = HOST.phone_conversion(
-        "convert", "import", area_code=area_code,
-        stale_tables=stale)
-    query, target = ctx["query"], ctx["target_db"]
-    archive = section.get("archive_table") or "phone_number_original"
-    rows = query("SELECT MIN(id) FROM `{0}`.`{1}` WHERE kind='run' "
-                 "AND route='import'".format(target, archive))
-    run_id = rows[0][0] if rows and rows[0] else None
-    if not (isinstance(run_id, str) and run_id.isdigit()):
-        die("the phone number conversion left no run on record in {0}; "
-            "re-run with --resume".format(archive))
+    added_keys = section.get("added_row_keys") or {}
+    for table in added_keys:
+        if not o19etl.APPENDED_ROW_KEYS.get(table):
+            die(f"no key is declared to verify rows added to {table} by the phone conversion")
+    report = _committed_phone_report(ctx, section, area_code)
+    # P7 independently counts the rows without a staging twin. Use the
+    # transaction's own insert counts even when the source table was absent.
     appended = {}
-    for table in sorted(section.get("added_row_keys") or {}):
-        # the same count P7's row parity makes (o19etl.APPENDED_ROW_KEYS):
-        # one definition of "a row this step added"
-        sql = o19etl.appended_row_count_sql(table, STAGING_SCHEMA, target)
-        if sql is None:
-            die("no natural key is declared to count the rows the phone "
-                "conversion added to {0}".format(table))
-        appended[table] = int(query(sql)[0][0])
+    for table, keys in added_keys.items():
+        counts = [report["addedRows"].get(f"{table}.{key}", 0) for key in keys]
+        if any(type(n) is not int or n < 0 for n in counts):
+            die(f"invalid phone conversion insert counts for {table}")
+        appended[table] = sum(counts)
     report_append(ctx["state_dir"], "Phone numbers",
                   "\n".join(phones.summary_lines(report, False, prefix)))
     phones.print_summary(report, False, prefix)
     mark_done(ctx["state_dir"], ctx["state"], "phones",
-              run_id=int(run_id), appended=appended, report=report)
+              run_id=report["runId"], appended=appended, report=report)
+
+
+@contextmanager
+def _phone_preview_login(query):
+    """Reuse P1's reserved staging identity with a fresh, read-only grant.
+
+    P1 already dropped its restore account. The workspace lock excludes
+    another restore, and both the next P1 and cleanup retire this identity
+    if the process is interrupted before the finally block.
+    """
+    password = genpw()
+    accounts = [f"'{STAGING_USER}'@'{host}'" for host in STAGING_ACCOUNT_HOSTS]
+    drop = "SET SESSION sql_log_bin=0; DROP USER IF EXISTS " + ", ".join(accounts)
+    # In a database-level GRANT an underscore is a wildcard.
+    schema = STAGING_SCHEMA.replace("_", r"\_")
+    query(drop)
+    try:
+        for account in accounts:
+            try:
+                query(f"SET SESSION sql_log_bin=0; CREATE USER {account} "
+                      f"IDENTIFIED BY '{HOST.sql_escape(password)}'")
+            except o19etl.QueryError:
+                # A failed CREATE can echo its input on the client's stderr.
+                die("could not create the temporary reader for the phone preview")
+            query(f"SET SESSION sql_log_bin=0; GRANT SELECT ON `{schema}`.* TO {account}")
+        yield STAGING_USER, password
+    finally:
+        query(drop)
 
 
 def run_phones_dry_run(ctx) -> None:
@@ -2878,9 +2940,10 @@ def run_phones_dry_run(ctx) -> None:
                       "not run: --dev-target has no deployed CARLOS to count with")
         return
     area_code, prefix = _phone_inputs(ctx)
-    report = HOST.phone_conversion(
-        "dry-run", "import", schema=STAGING_SCHEMA,
-        area_code=area_code)
+    with _phone_preview_login(ctx["query"]) as login:
+        report = HOST.phone_conversion(
+            "dry-run", "import", schema=STAGING_SCHEMA,
+            area_code=area_code, staging_login=login)
     report_append(ctx["state_dir"], title,
                   "\n".join(phones.summary_lines(report, True, prefix)))
 

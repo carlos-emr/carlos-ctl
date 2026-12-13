@@ -200,6 +200,13 @@ needs the service stopped; a failed migration is cleared with
 `carlos-ctl db-repair` and then `carlos-ctl db-migrate`. All of it is off
 beside a CARLOS whose manifest lacks the `PHONE_CONVERSION` marker.
 
+The import preview reads the staged dump through a temporary, read-only
+account. Counts reflect the tables in the dump. If the dump omits
+`demographicExt`, the live conversion can add notes and preferences to
+the target that the preview could not count. P7 checks these additions
+against the committed run. If the import stops after conversion commits,
+`--resume` recovers that run's counts and continues with verification.
+
 ## OSCAR 19 historical billing files
 
 The dry run and live import look for nonempty files in the backed-up billing

@@ -4109,9 +4109,10 @@ def clinical_default_findings(ctx, plain, schema, src_info):
         for table in ("program_access", "program_client_restriction", "program_provider"):
             if table not in table_names:
                 continue
-            where = " WHERE provider_no <> '999998'" if table == "program_provider" else ""
-            count = int(plain("SELECT COUNT(*) FROM `{0}`.{1}{2}"
-                              .format(schema, ident(table_names[table]), where))[0][0])
+            # The seed clinician belongs to the destination. A clinic can
+            # reuse that provider number for a real login and membership.
+            count = int(plain("SELECT COUNT(*) FROM `{0}`.{1}"
+                              .format(schema, ident(table_names[table])))[0][0])
             if count:
                 changes.append("{0} contains {1} potentially effective program rows".format(table, count))
 
@@ -4142,7 +4143,7 @@ def clinical_default_findings(ctx, plain, schema, src_info):
                 security = ident(table_names["security"])
                 missing = int(plain(
                     f"SELECT COUNT(*) FROM `{schema}`.{provider} p WHERE p.status = '1' "
-                    f"AND p.provider_no <> '999998' AND EXISTS (SELECT 1 FROM `{schema}`.{security} s "
+                    f"AND EXISTS (SELECT 1 FROM `{schema}`.{security} s "
                     "WHERE s.provider_no = p.provider_no) AND NOT EXISTS "
                     f"(SELECT 1 FROM `{schema}`.{links} l WHERE l.provider_no = p.provider_no)")[0][0])
             if missing or invalid:
@@ -4150,6 +4151,10 @@ def clinical_default_findings(ctx, plain, schema, src_info):
                                  "({0} unassigned logins at a multi-facility clinic, "
                                  "{1} invalid or disabled links)".format(missing, invalid))
 
+    # A development database has no packaged host. Still check the source
+    # above and any deployment file explicitly supplied by the caller.
+    if ctx.get("dev_target") and "deploy_properties" not in ctx:
+        return mandatory, changes
     deploy_path = ctx.get("deploy_properties", o19props.PROPERTIES)
     try:
         deployed = dict(o19props.load_clinic_properties(deploy_path))
@@ -5788,7 +5793,7 @@ APPENDED_ROW_KEYS = {
     # id, not (demographic_no, key_val): the table keeps older rows of a
     # key, so a natural key can find a "twin" for a row the step added,
     # while a fresh AUTO_INCREMENT id never has one in an id-intact copy.
-    # The ledger (o19import.run_phones) and row_parity both count this way.
+    # P7 checks this count against the committed conversion report.
     "demographicExt": ["id"],
 }
 
@@ -5803,20 +5808,23 @@ APPENDED_ROW_KEYS = {
 ROLES_STEP_TABLES = tuple(o19map_schema.REQUIRED_TABLES)
 
 
-def appended_twinless_predicate(table: str, src_schema: str,
+def appended_twinless_predicate(table: str, src_schema: Optional[str],
                                 dst_cols=None) -> Optional[str]:
     """TRUE for a target row `d` of `table` with no staging twin on the
     keys the table's post-step appends by, or None for a table no
-    post-step appends to."""
+    post-step appends to. An optional table absent from the dump
+    (`src_schema=None`) has no source rows to pair with."""
     keys = APPENDED_ROW_KEYS.get(table)
     if not keys:
         return None
+    if src_schema is None:
+        return "TRUE"
     join = " AND ".join("d.`{0}` <=> {1}".format(k, target_key_expr("s.`{0}`".format(k), (dst_cols or {}).get(k, {}))) for k in keys)
     return "NOT EXISTS (SELECT 1 FROM `{0}`.`{1}` s WHERE {2})".format(
         src_schema, table, join)
 
 
-def appended_row_count_sql(table: str, src_schema: str,
+def appended_row_count_sql(table: str, src_schema: Optional[str],
                            dst_schema: str, dst_cols=None,
                            unless: Optional[str] = None) -> Optional[str]:
     """Counts target rows in `table` with no staging twin on the keys a
@@ -7403,7 +7411,10 @@ def row_parity(plain_query, src_schema: str, dst_schema: str,
     # to discover a manifest/dump mismatch.
     src_info = introspect_columns(plain_query, src_schema)
     for table, entry in sorted(o19map_schema.TABLES.items()):
-        if table not in src_tables:
+        # Even without a staged demographicExt the conversion can insert
+        # notes and preferences. Every target row then needs an explanation.
+        staged = table in src_tables
+        if not staged and table not in appended_where:
             continue
         if entry["class"] in ("copy", "merge") and table in src_info:
             entry, _notes = effective_entry(table, entry, src_info[table],
@@ -7457,7 +7468,7 @@ def row_parity(plain_query, src_schema: str, dst_schema: str,
         if entry["class"] != "copy":
             continue
         src_n = int(plain_query("SELECT COUNT(*) FROM `{0}`.`{1}`".format(
-            src_schema, table))[0][0])
+            src_schema, table))[0][0]) if staged else 0
         dst_n = int(plain_query("SELECT COUNT(*) FROM `{0}`.`{1}`".format(
             dst_schema, table))[0][0])
         expected = src_n
@@ -7476,7 +7487,8 @@ def row_parity(plain_query, src_schema: str, dst_schema: str,
         if table in appended:
             recorded = int(appended[table])
             step, allowed = appended_where.get(table, ("roles", None))
-            sql = appended_row_count_sql(table, src_schema, dst_schema, (dst_info or {}).get(table))
+            source = src_schema if staged else None
+            sql = appended_row_count_sql(table, source, dst_schema, (dst_info or {}).get(table))
             twinless = int(plain_query(sql)[0][0]) if sql else 0
             expected += recorded
             note += " (+{0} synthesised row(s))".format(recorded)
@@ -7487,7 +7499,7 @@ def row_parity(plain_query, src_schema: str, dst_schema: str,
                 continue
             if allowed and sql:
                 strays = int(plain_query(appended_row_count_sql(
-                    table, src_schema, dst_schema,
+                    table, source, dst_schema,
                     (dst_info or {}).get(table), unless=allowed))[0][0])
                 if strays:
                     bad.append("{0}: {1} target row(s) without a staging "
