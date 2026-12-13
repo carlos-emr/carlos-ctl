@@ -995,7 +995,10 @@ def cmd_db_baseline(argv) -> int:
     # an OSCAR 19 schema lacks), so the counts come before anything changes.
     phone_report = None
     if phones.feature() is not None:
-        phone_report = phones.run_conversion("dry-run", "operator-command")
+        if dry_run and not dbops.application_login_configured():
+            warn("Phone preview unavailable until carlos-ctl db-users configures the application login.")
+        else:
+            phone_report = phones.run_conversion("dry-run", "operator-command")
 
     if dry_run:
         if phone_report is not None:

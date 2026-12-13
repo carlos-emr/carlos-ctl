@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from carlos_ctl import dbops, phones, provision, util
+from carlos_ctl import dbops, o19host, phones, provision, util
 
 
 class _Cp:
@@ -38,6 +38,7 @@ class PhonesLaunchTest(unittest.TestCase):
             fh.write("db_username = carlos\ndb_password = s3cret\n")
 
         def fake_run(argv, **k):
+            self.pass_fds = k["pass_fds"]
             calls.append((argv, k.get("env")))
             return _Cp(returncode, stdout)
 
@@ -116,6 +117,16 @@ class PhonesLaunchTest(unittest.TestCase):
             self.assertNotIn(value, " ".join(argv))
         with self.assertRaises(SystemExit):
             self._run_conversion("convert", "import", schema="o19_import", staging_login=login)
+
+    def test_import_sessions_bound_statements_and_retain_import_locks(self):
+        for mode in ("convert", "dry-run"):
+            for seconds in (0, 12):
+                with self.subTest(mode=mode, seconds=seconds):
+                    calls = self._run_conversion(mode, "import", statement_timeout=seconds, lock_fds=(7, 8))
+                    self.assertEqual(self.pass_fds, (7, 8))
+                    self.assertIn(f"&sessionVariables=max_statement_time%3D{seconds}", calls[0][1]["FLYWAY_URL"])
+        calls = self._run_conversion("check", "operator-command")
+        self.assertNotIn("sessionVariables", calls[0][1]["FLYWAY_URL"])
 
     def test_launch_adds_each_option_once(self):
         calls = self._run_conversion("convert", "import", area_code="604",
@@ -196,9 +207,11 @@ class PhonesLaunchTest(unittest.TestCase):
 
     def test_feature_is_silent_when_the_manifest_directory_is_missing(self):
         err = io.StringIO()
-        with mock.patch.object(phones.o19manifest, "load", side_effect=FileNotFoundError()), \
+        with mock.patch.object(phones.o19manifest, "manifest_dir", return_value="/nonexistent/o19-manifest"), \
+                mock.patch.object(phones.o19manifest, "load", side_effect=FileNotFoundError()), \
                 contextlib.redirect_stderr(err):
             self.assertIsNone(phones.feature())
+            self.assertIsNone(phones.feature(for_write=True))
         self.assertEqual(err.getvalue(), "")
 
     def test_feature_warns_on_any_other_os_error(self):
@@ -229,6 +242,7 @@ class _DatabaseCommandTest(unittest.TestCase):
         root = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(mock.patch.object(util, "DB_OWNERSHIP_LOCK", os.path.join(root, "lock")))
         self.enterContext(mock.patch.object(provision, "O19_GUARD", os.path.join(root, "guard")))
+        self.enterContext(mock.patch.object(o19host, "STATE_DIR", os.path.join(root, "import")))
         self.service = self.enterContext(mock.patch.object(phones.Host, "app_running_refusal", return_value=None))
 
 
@@ -439,6 +453,30 @@ class DbMigrateTest(_DatabaseCommandTest):
         self.assertIn("carlos-emr is active", self.err.getvalue())
         self.flyway.assert_not_called()
 
+    def test_db_migrate_refuses_an_unusable_installed_manifest(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(phones.o19manifest, "manifest_dir", return_value=folder), \
+                mock.patch.object(dbops, "need_root"), mock.patch.object(dbops, "run_flyway") as flyway, \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            dbops.cmd_db_migrate([])
+        flyway.assert_not_called()
+
+    def test_db_migrate_refuses_a_missing_guard_with_an_import_workspace(self):
+        os.mkdir(o19host.STATE_DIR)
+        with open(os.path.join(o19host.STATE_DIR, "state.json"), "w") as fh:
+            json.dump({"phases": {"etl": {"status": "done"}}}, fh)
+        self._invoke([])
+        self.assertNotEqual(self.code, 0)
+        self.assertIn("missing or not executable", self.err.getvalue())
+        self.flyway.assert_not_called()
+
+    def test_invalid_phone_check_count_warns_after_success(self):
+        for check in ({}, {"notStored": -1}, {"notStored": False}, {"notStored": "0"}):
+            with self.subTest(check=check):
+                self._invoke([], check=check)
+                self.assertEqual(self.code, 0)
+                self.assertIn("invalid count", self.warnings[0])
+
     def test_db_migrate_refuses_an_active_or_interrupted_import(self):
         with mock.patch.object(util, "hold_db_ownership_lock", side_effect=SystemExit(1)) as take:
             self._invoke([])
@@ -532,19 +570,26 @@ class DbMigrateTest(_DatabaseCommandTest):
 
 class DemoDataPhonesTest(_DatabaseCommandTest):
 
-    def _invoke(self, loaded=False, feature=True, conversion_fails=False, converted=True):
+    def _invoke(self, loaded=False, feature=True, conversion_fails=False, converted=True, pending=False):
         self.events = []
         events = self.events
         state = tempfile.mkdtemp(prefix="demo-state-")
         self.addCleanup(shutil.rmtree, state, True)
 
         def fake_count(s, sql, what):
-            return 1 if "information_schema" in sql and loaded else 0
+            if "information_schema.tables" in sql:
+                return int(loaded)
+            if "information_schema.columns" in sql or "phone_conversion_after IS NOT NULL" in sql:
+                return int(pending or (feature and not loaded))
+            if "a.id > m.phone_conversion_after" in sql:
+                return int(converted)
+            return 0
 
         def fake_db_root(args, **kw):
-            if "route='demo-data'" in args[-1]:
-                return _Cp(0, "1" if converted else "")
+            if "SET phone_conversion_after=NULL" in args[-1]:
+                events.append("completed")
             if len(args) > 2 and "CREATE TABLE" in args[2]:
+                self.assertEqual("phone_conversion_after" in args[2], feature)
                 events.append("marker")
             return mock.Mock(returncode=0, stderr="")
 
@@ -573,11 +618,12 @@ class DemoDataPhonesTest(_DatabaseCommandTest):
                                   return_value={"version": 1} if feature else None), \
                 mock.patch.object(phones, "deployed_prefix", return_value="604-"), \
                 mock.patch.object(phones, "run_conversion", side_effect=fake_conversion), \
-                contextlib.redirect_stderr(io.StringIO()):
+                contextlib.redirect_stderr(io.StringIO()) as err:
             try:
                 self.code = dbops.cmd_demo_data([])
             except SystemExit as e:
                 self.code = e.code
+            self.error = err.getvalue()
 
     def test_demo_data_runs_the_conversion_after_its_load(self):
         self._invoke()
@@ -589,6 +635,7 @@ class DemoDataPhonesTest(_DatabaseCommandTest):
         at = self.events.index(converts[0])
         self.assertLess(self.events.index("marker"), self.events.index("seed"))
         self.assertLess(self.events.index("seed"), at)
+        self.assertLess(at, self.events.index("completed"))
         self.assertEqual(self.events[at + 1:].count("log"), 2)
 
     def test_demo_data_already_loaded_runs_nothing(self):
@@ -598,10 +645,17 @@ class DemoDataPhonesTest(_DatabaseCommandTest):
         self.service.assert_not_called()
         self.assertFalse([e for e in self.events if isinstance(e, tuple)])
 
-    def test_demo_data_reports_a_load_interrupted_before_conversion(self):
-        self._invoke(loaded=True, converted=False)
+    def test_demo_data_recovers_a_committed_conversion_without_rewriting(self):
+        self._invoke(loaded=True, pending=True)
         self.assertEqual(self.code, 0)
-        self.assertIn("phone-convert --dry-run", self.warnings[0])
+        self.assertIn("completed", self.events)
+        self.assertFalse([e for e in self.events if isinstance(e, tuple)])
+
+    def test_demo_data_keeps_an_interrupted_conversion_incomplete(self):
+        self._invoke(loaded=True, pending=True, converted=False)
+        self.assertNotEqual(self.code, 0)
+        self.assertIn("carlos-ctl phone-convert", self.error)
+        self.assertNotIn("completed", self.events)
         self.assertFalse([e for e in self.events if isinstance(e, tuple)])
 
     def test_demo_data_checks_the_lock_and_service_before_the_load(self):

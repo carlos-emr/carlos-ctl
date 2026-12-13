@@ -275,6 +275,35 @@ class PhoneVerificationMariadbTest(unittest.TestCase):
                "WHERE table_name='demographicExt' AND row_key='100'")
         self.assertTrue(originals())
 
+    def test_generated_rows_keep_their_patient_and_value(self):
+        expected = phones.added_row_digest(self.q, self.src, self.dst)
+        self.assertEqual(expected[0], 2)
+
+        def verify():
+            return phones.added_note_parity(self.q, SECTION, RUN_ID, self.src, self.dst,
+                                            expected_digest=expected)[1]
+
+        self.assertEqual(verify(), [])
+        for row, patient in ((100, 3), (101, 1)):
+            self.q(f"UPDATE `{self.dst}`.demographicExt SET demographic_no=2 WHERE id={row}")
+            self.assertIn("patient assignments", verify()[0])
+            self.q(f"UPDATE `{self.dst}`.demographicExt SET demographic_no={patient} WHERE id={row}")
+        self.assertEqual(verify(), [])
+        self.q(f"UPDATE `{self.dst}`.demographicExt SET value='cell' WHERE id=101")
+        self.assertIn("patient assignments", verify()[0])
+
+    def test_omitted_column_uses_its_target_default_for_the_before_image(self):
+        self.q(f"ALTER TABLE `{self.src}`.demographic DROP COLUMN phone2; "
+               f"ALTER TABLE `{self.dst}`.demographic MODIFY phone2 VARCHAR(32) DEFAULT '604-555-0101'; "
+               f"UPDATE `{self.dst}`.phone_number_original SET value_before='604-555-0101' "
+               "WHERE table_name='demographic' AND field_name='phone2'")
+        self.assertEqual(self.originals("demographic"), 0)
+        self.q(f"UPDATE `{self.dst}`.phone_number_original SET value_before=NULL "
+               "WHERE table_name='demographic' AND field_name='phone2'")
+        self.assertEqual(self.originals("demographic"), 1)
+        self.q(f"ALTER TABLE `{self.dst}`.demographic MODIFY phone2 VARCHAR(32) DEFAULT NULL")
+        self.assertEqual(self.originals("demographic"), 0)
+
     def test_value_check_passes_with_every_change_archived(self):
         ok, bad = self.copy_check(self.expectation())
         self.assertEqual(bad, [])
@@ -568,7 +597,7 @@ def _drive_row_parity(test, phase, phones_done=True, section=SECTION,
     if phones_done:
         state["phases"]["phones"] = ledger or {
             "status": "done", "run_id": RUN_ID,
-            "appended": {"demographicExt": 2}, "report": {}}
+            "appended": {"demographicExt": 2}, "added_digest": [2, 123, 456, 0], "report": {}}
     ctx = {"state_dir": state_dir, "state": state, "query": lambda *a, **k: [],
            "target_db": "carlos", "archive_schema": "o19_archive", "accepted": []}
     calls = _Calls()
@@ -637,6 +666,7 @@ class PhoneVerificationWiringTest(unittest.TestCase):
                          phones.added_row_predicates(SECTION))
         calls.originals.assert_called_once()
         calls.notes.assert_called_once()
+        self.assertEqual(calls.notes.call_args.kwargs["expected_digest"], [2, 123, 456, 0])
         ok, bad = calls.result
         self.assertIn("originals ok", ok)
         self.assertIn("notes ok", ok)
@@ -666,6 +696,11 @@ class PhoneVerificationWiringTest(unittest.TestCase):
         self.assertEqual(len(bad), 1, bad)
         self.assertIn("phone conversion", bad[0])
         self.assertIn("marker", bad[0])
+
+    def test_missing_patient_digest_fails_verification(self):
+        calls = _drive_row_parity(self, "P7", phones_done=True, ledger={
+            "status": "done", "run_id": RUN_ID, "appended": {"demographicExt": 1}})
+        self.assertTrue(any("generated patient rows" in line for line in calls.result[1]))
 
     def test_a_malformed_phones_ledger_fails_loudly(self):
         calls = _drive_row_parity(self, "P7", phones_done=True,

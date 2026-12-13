@@ -35,28 +35,32 @@ UNCHANGED_KINDS = ("left", "noted")
 STEP = "phone conversion"
 
 
-def feature() -> Optional[Dict]:
+def feature(*, for_write: bool = False) -> Optional[Dict]:
     """The manifest's PHONE_CONVERSION section when it is version 1, else None.
-    A missing or unreadable manifest means the installed CARLOS predates it."""
+    A missing directory can predate conversion. A broken manifest cannot
+    establish that a migration or data load will skip conversion."""
     try:
         data = o19manifest.load("o19map-schema")
-    except o19manifest.ManifestError:
-        # No manifest directory at all is a CARLOS that predates the feature:
-        # silent. A directory whose manifest cannot be used is worth one short
-        # line (never its contents, which can name paths and values).
-        if os.path.isdir(o19manifest.manifest_dir()):
-            warn("the OSCAR 19 import manifest could not be used, so the "
-                 "installed CARLOS is treated as having no phone conversion")
-        return None
-    except FileNotFoundError:
-        return None
-    except OSError:
+    except (o19manifest.ManifestError, OSError) as exc:
+        if isinstance(exc, (o19manifest.ManifestError, FileNotFoundError)):
+            try:
+                os.lstat(o19manifest.manifest_dir())
+            except FileNotFoundError:
+                return None
+            except OSError:
+                # Absence is unconfirmed. Handle it as an unreadable
+                # manifest below, including the refusal on a write.
+                pass
+        if for_write:
+            die("Cannot read the installed phone conversion manifest. Repair it before proceeding.")
         warn("the phone conversion marker could not be read, so the installed "
              "CARLOS is treated as having no phone conversion")
         return None
     section = data.get("PHONE_CONVERSION") if isinstance(data, dict) else None
-    if isinstance(section, dict) and section.get("version") == 1:
+    if isinstance(section, dict) and type(section.get("version")) is int and section["version"] == 1:
         return section
+    if for_write and (not isinstance(data, dict) or "PHONE_CONVERSION" in data):
+        die("Unsupported phone conversion marker. Check the installed CARLOS and carlos-ctl versions.")
     return None
 
 
@@ -97,6 +101,7 @@ def stale_tables(section: Dict, tables: Dict, staged: set) -> List[str]:
 def run_conversion(mode: str, route: str, *, area_code: Optional[str] = None,
                    schema: Optional[str] = None,
                    staging_login: Optional[Tuple[str, str]] = None,
+                   statement_timeout: int = 0, lock_fds: Sequence[int] = (),
                    stale_tables: Sequence[str] = ()) -> Dict:
     """Run the conversion class from the deployed webapp and return its report.
 
@@ -120,7 +125,10 @@ def run_conversion(mode: str, route: str, *, area_code: Optional[str] = None,
         env = dbops.java_env(staging=(schema, *staging_login))
     else:
         env = dbops.java_env()
-    cp = run(argv, env=env, stdout=subprocess.PIPE)
+    if route == "import":
+        # MariaDB Connector/J applies sessionVariables when opening the connection.
+        env["FLYWAY_URL"] += f"&sessionVariables=max_statement_time%3D{int(statement_timeout)}"
+    cp = run(argv, env=env, stdout=subprocess.PIPE, pass_fds=tuple(lock_fds))
     if cp.returncode != 0:
         die(f"the phone number conversion ({mode}) failed with exit status "
             f"{cp.returncode}; every change was rolled back")
@@ -136,7 +144,7 @@ def run_conversion(mode: str, route: str, *, area_code: Optional[str] = None,
 def not_stored_lines(report: Dict) -> List[str]:
     """The warning for values not in the stored form: counts only."""
     count = report.get("notStored")
-    if not isinstance(count, int) or isinstance(count, bool):
+    if type(count) is not int or count < 0:
         die("the phone number conversion report is malformed (no notStored count)")
     lines = [
         f"{count:,} phone and fax values in this database "
@@ -452,7 +460,7 @@ def archived_original_mismatch_sql(table: str, entry: dict, src_schema: str,
 
     Only the fields the marker names are read: a change to any other field
     is not expected by `post_copy`, so the copy check already fails it."""
-    from .o19etl import (ident, idmap_table, preseed_table, target_key_expr,
+    from .o19etl import (ident, idmap_table, preseed_table, required_fallback, target_key_expr,
                          written_expr)
     spec = table_fields(section).get(table)
     if spec is None:
@@ -478,8 +486,14 @@ def archived_original_mismatch_sql(table: str, entry: dict, src_schema: str,
             _binary_text("a.row_key"))
 
     def written(col: str) -> Optional[str]:
-        if col not in copied or col not in dst_cols:
+        if col not in dst_cols:
             return None
+        if col not in copied:
+            # Keep this expression inside the staged-row lookup. A newly
+            # inserted note has no source row and still has a NULL original.
+            info = dst_cols[col]
+            default = info.get("default")
+            return _literal(default) if default is not None else (required_fallback(info) or "NULL")
         return written_expr(entry, col, dst_cols, repaired, archive_schema)
 
     if entry.get("class") == "merge":
@@ -653,9 +667,31 @@ def added_row_predicates(section: Dict) -> Dict[str, Tuple[str, str]]:
     return out
 
 
+def added_row_digest(query, src_schema: str, dst_schema: str) -> List[int]:
+    """Bind each new note or preference to its patient, row ID, key and value.
+
+    The converter checks these four fields on insert. Take a digest of its
+    committed rows while the import owns the database. The private ledger
+    holds only aggregate hashes, never patient numbers or note text.
+    """
+    from . import o19digest, o19etl
+    table = "demographicExt"
+    staged = table in o19etl.schema_tables(query, src_schema)
+    where = o19etl.appended_twinless_predicate(table, src_schema if staged else None)
+    if not where:
+        raise ValueError("no key to identify generated phone rows")
+    types = {"id": "int", "demographic_no": "int", "key_val": "varchar", "value": "text"}
+    sql = o19digest.digest_sql(dst_schema, table, list(types), types, where=where, alias="d")
+    digest = o19digest.Digest.from_row(query(sql)[0])
+    if digest.unhashed:
+        raise ValueError("could not hash all generated phone rows")
+    return list(digest)
+
+
 def added_note_parity(query, section: Dict, run_id: int, src_schema: str,
                       dst_schema: str,
                       dst_info: Optional[Dict[str, Dict[str, dict]]] = None,
+                      *, expected_digest: Optional[List[int]] = None,
                       ) -> Tuple[List[str], List[str]]:
     """(ok_lines, mismatch_lines): the notes rows the step added (a
     `phoneComment` for a patient who had none) pair one for one with the
@@ -667,6 +703,13 @@ def added_note_parity(query, section: Dict, run_id: int, src_schema: str,
     from . import o19etl
     ok: List[str] = []
     bad: List[str] = []
+    if expected_digest is not None:
+        try:
+            if added_row_digest(query, src_schema, dst_schema) != expected_digest:
+                bad.append("demographicExt: generated phone rows differ from the recorded "
+                           "patient assignments or values")
+        except (ValueError, o19etl.QueryError):
+            bad.append("demographicExt: cannot verify generated phone rows against the conversion")
     arch_table = section.get("archive_table") or "phone_number_original"
     arch = _archive_ref(dst_schema, arch_table)
     notes = section.get("notes_keys") or {}

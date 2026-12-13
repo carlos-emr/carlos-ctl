@@ -2684,8 +2684,13 @@ def _phone_verification(ctx, phase: str) -> Tuple[Optional[Dict], List[str]]:
         return None, ["phone conversion: its record in the import state cannot be "
                       "used to verify it ({0})".format(
                           exc if isinstance(exc, ValueError) else "malformed ledger")]
+    digest = ledger.get("added_digest")
+    if appended.get("demographicExt") and not (
+            isinstance(digest, list) and len(digest) == 4 and all(type(n) is int for n in digest)
+            and digest[0] == appended["demographicExt"] and digest[3] == 0):
+        return None, ["phone conversion: missing or invalid record of generated patient rows"]
     return {"section": section, "run_id": run_id, "appended": appended,
-            "appended_where": appended_where}, []
+            "appended_where": appended_where, "added_digest": digest}, []
 
 
 def _phone_value_checks(ctx, phone: Dict, post_copy: Dict, src_info, dst_info,
@@ -2714,7 +2719,8 @@ def _phone_value_checks(ctx, phone: Dict, post_copy: Dict, src_info, dst_info,
         ctx.get("archive_schema", ARCHIVE_SCHEMA), src_info, dst_info,
         repairs=repairs, protect_charset_residuals=protect_residuals)
     notes_ok, notes_bad = phones.added_note_parity(
-        query, section, run_id, STAGING_SCHEMA, target, dst_info)
+        query, section, run_id, STAGING_SCHEMA, target, dst_info,
+        expected_digest=phone["added_digest"])
     return ok + notes_ok, bad + notes_bad
 
 
@@ -2814,6 +2820,14 @@ def _phone_inputs(ctx):
     return ctx.get("local_area_code"), phones.bundle_prefix(props)
 
 
+def _phone_launch_options(ctx):
+    # Keep both flocks alive until the child exits even if the importer is
+    # killed before Java commits. A retry must wait for the child to finish.
+    return {"statement_timeout": ctx.get("statement_timeout", 0),
+            "lock_fds": tuple(lock["fd"] for lock in (_DB_OWNERSHIP_LOCK, _WORKSPACE_LOCK)
+                              if "fd" in lock)}
+
+
 def _committed_phone_report(ctx, section, area_code):
     """Recover this import's first committed run, including its counts.
 
@@ -2829,7 +2843,8 @@ def _committed_phone_report(ctx, section, area_code):
     phase = ctx["state"].get("phases", {}).get("phones")
     if phase is None:
         previous = int(query("SELECT COALESCE(MAX(id), 0) " + runs)[0][0])
-        mark_started(ctx["state_dir"], ctx["state"], "phones", previous_run_id=previous)
+        mark_started(ctx["state_dir"], ctx["state"], "phones",
+                     previous_run_id=previous, area_code=area_code)
     else:
         previous = phase.get("previous_run_id")
         if type(previous) is not int or previous < 0:
@@ -2841,7 +2856,7 @@ def _committed_phone_report(ctx, section, area_code):
     if not rows:
         staged = o19etl.schema_tables(query, STAGING_SCHEMA)
         HOST.phone_conversion(
-            "convert", "import", area_code=area_code,
+            "convert", "import", area_code=area_code, **_phone_launch_options(ctx),
             stale_tables=phones.stale_tables(section, o19map_schema.TABLES, staged))
         rows = query(sql)
     if not rows:
@@ -2895,11 +2910,23 @@ def run_phones(ctx) -> None:
         if any(type(n) is not int or n < 0 for n in counts):
             die(f"invalid phone conversion insert counts for {table}")
         appended[table] = sum(counts)
+    digest = ctx["state"]["phases"]["phones"].get("added_digest")
+    if appended.get("demographicExt") and digest is None:
+        try:
+            digest = phones.added_row_digest(ctx["query"], STAGING_SCHEMA, ctx["target_db"])
+        except ValueError:
+            die("cannot record the patient assignments of the generated phone rows")
+        if digest[0] != appended["demographicExt"]:
+            die("generated phone row count differs from the committed conversion")
+        # A retry after reporting was interrupted must reuse the recorded
+        # result. Recomputing here would accept a subsequent reassignment.
+        mark_started(ctx["state_dir"], ctx["state"], "phones", added_digest=digest)
     report_append(ctx["state_dir"], "Phone numbers",
                   "\n".join(phones.summary_lines(report, False, prefix)))
     phones.print_summary(report, False, prefix)
     mark_done(ctx["state_dir"], ctx["state"], "phones",
-              run_id=report["runId"], appended=appended, report=report)
+              run_id=report["runId"], appended=appended, report=report, area_code=area_code,
+              added_digest=digest)
 
 
 @contextmanager
@@ -2943,7 +2970,7 @@ def run_phones_dry_run(ctx) -> None:
     with _phone_preview_login(ctx["query"]) as login:
         report = HOST.phone_conversion(
             "dry-run", "import", schema=STAGING_SCHEMA,
-            area_code=area_code, staging_login=login)
+            area_code=area_code, staging_login=login, **_phone_launch_options(ctx))
     report_append(ctx["state_dir"], title,
                   "\n".join(phones.summary_lines(report, True, prefix)))
 
@@ -5298,8 +5325,14 @@ def _cmd_import_o19(argv) -> int:
     # that omits it continues with the recorded one, and one that names a
     # different one is refused rather than guessed at. State holding no
     # phase is not a run (a dry run or a failed start), so nothing carries.
-    recorded_area = (state.get("phone_area_code")
-                     if set(state.get("phases", {})) - {"stage"} else None)
+    phases = state.get("phases", {})
+    recorded_area = state.get("phone_area_code") if set(phases) - {"stage"} else None
+    if "phones" in phases:
+        # After dispatch, an omitted area code is itself a conversion
+        # decision. Older ledgers only recorded non-empty options.
+        recorded_area = phases["phones"].get("area_code", recorded_area)
+        if args.local_area_code and recorded_area is None:
+            die("Phone conversion started without an area code. Resume without --local-area-code.")
     if (args.local_area_code and recorded_area
             and args.local_area_code != recorded_area):
         die("--local-area-code {0} differs from the {1} recorded when this "

@@ -741,10 +741,11 @@ class TestDbBaselinePhoneCounts(unittest.TestCase):
     REPORT = {"changed": 40, "sevenDigit": 31,
               "byKind": {"converted": 30, "left": 1}, "byFix": {"A": 4}}
 
-    def _run(self, args, feature=True, report=None, flyway=0):
+    def _run(self, args, feature=True, report=None, flyway=0, login=True):
         stdout, stderr = io.StringIO(), io.StringIO()
         report = dict(self.REPORT) if report is None else report
-        with mock.patch.object(dbadopt.phones, "feature",
+        with mock.patch.object(dbadopt.dbops, "prop_get", return_value="configured" if login else None), \
+                mock.patch.object(dbadopt.phones, "feature",
                                return_value={"version": 1} if feature else None), \
                 mock.patch.object(dbadopt.phones, "deployed_prefix", return_value="905-"), \
                 mock.patch.object(dbadopt.phones, "run_conversion",
@@ -754,6 +755,15 @@ class TestDbBaselinePhoneCounts(unittest.TestCase):
             self.rc = dbadopt.cmd_db_baseline(args)
         self.conversion = conversion
         return stdout.getvalue() + stderr.getvalue()
+
+    @unittest.skipUnless(os.path.isdir(REPO_MIGRATIONS), "source checkout only")
+    def test_db_baseline_dry_run_before_application_login(self):
+        printed = self._run(["--dry-run"], login=False)
+        self.conversion.assert_not_called()
+        self.assertIn("Phone preview unavailable", printed)
+        self.assertIn("Nothing was changed.", printed)
+        self.assertEqual(self.executed, [])
+        self.assertEqual(self.rc, 0)
 
     @unittest.skipUnless(os.path.isdir(REPO_MIGRATIONS), "source checkout only")
     def test_db_baseline_dry_run_reports_phone_counts(self):

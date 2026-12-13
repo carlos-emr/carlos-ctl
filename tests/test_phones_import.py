@@ -58,6 +58,7 @@ class _Base(unittest.TestCase):
         self.host = _Host()
         self.staged = set(TABLES)
         self.run_rows = {}
+        self.digest = ["12", "123", "456", "0"]
         self.added = {"demographicExt.phoneComment": 2, "demographicExt.phone_preference": 10}
         launch = self.host.phone_conversion
 
@@ -72,6 +73,8 @@ class _Base(unittest.TestCase):
 
     def query(self, sql, db=None):
         self.queries.append(sql)
+        if "BIT_XOR" in sql:
+            return [self.digest]
         if "information_schema.TABLES" in sql:
             return [[name] for name in self.staged]
         if RUN_ID_SQL in sql:
@@ -133,9 +136,22 @@ class RunPhonesTest(_Base):
         self.assertNotIn("schema", kw)
 
     def test_step_without_an_area_code_passes_none(self):
-        with self.patched():
-            o19import.run_phones(self.ctx(local_area_code=None))
-        self.assertIsNone(self.host.calls[0][2]["area_code"])
+        ctx = self.ctx(local_area_code=None, statement_timeout=18)
+        with self.patched(), mock.patch.dict(o19import._DB_OWNERSHIP_LOCK, fd=17), \
+                mock.patch.dict(o19import._WORKSPACE_LOCK, fd=19):
+            o19import.run_phones(ctx)
+        kw = self.host.calls[0][2]
+        self.assertIsNone(kw["area_code"])
+        self.assertEqual(kw["statement_timeout"], 18)
+        self.assertEqual(kw["lock_fds"], (17, 19))
+        self.assertIsNone(ctx["state"]["phases"]["phones"]["area_code"])
+
+    def test_no_area_code_is_durable_before_dispatch(self):
+        ctx = self.ctx(local_area_code=None)
+        self.host.phone_conversion = mock.Mock(side_effect=InterruptedError)
+        with self.patched(), self.assertRaises(InterruptedError):
+            o19import.run_phones(ctx)
+        self.assertIsNone(ctx["state"]["phases"]["phones"]["area_code"])
 
     def test_step_records_run_id_and_added_rows_from_the_database(self):
         ctx = self.ctx()
@@ -216,12 +232,14 @@ class RunPhonesTest(_Base):
                 self.assertRaises(InterruptedError):
             o19import.run_phones(ctx)
         self.assertEqual(ctx["state"]["phases"]["phones"]["previous_run_id"], 12)
+        self.digest = ["12", "0", "0", "0"]
         self.host.report = dict(REPORT, changed=0)
         with self.patched():
             o19import.run_phones(ctx)
         entry = ctx["state"]["phases"]["phones"]
         self.assertEqual(len(self.host.calls), 1)
         self.assertEqual(entry["run_id"], 13)
+        self.assertEqual(entry["added_digest"], [12, 123, 456, 0])
         self.assertEqual(entry["appended"], {"demographicExt": 12})
         self.assertEqual(entry["report"]["changed"], 5)
         self.assertEqual(entry["report"], self.run_rows[13])
@@ -256,11 +274,12 @@ class DryRunPhonesTest(_Base):
         self.host.report = dict(REPORT, mode="dry-run", changed=3, sevenDigit=1,
                                 byKind={"converted": 1, "completed": 1, "note-added": 1})
         with self.patched(), mock.patch.object(o19import, "genpw", return_value="preview-pw"):
-            o19import.run_phones_dry_run(self.ctx(dry_run=True))
+            o19import.run_phones_dry_run(self.ctx(dry_run=True, statement_timeout=23))
         self.assertEqual(self.host.calls, [(
             "dry-run", "import",
             {"schema": "o19_import", "area_code": "604",
-             "staging_login": (o19import.STAGING_USER, "preview-pw")})])
+             "staging_login": (o19import.STAGING_USER, "preview-pw"),
+             "statement_timeout": 23, "lock_fds": ()})])
         grants = [q for q in self.queries if "GRANT" in q]
         self.assertEqual(len(grants), len(o19import.STAGING_ACCOUNT_HOSTS))
         self.assertTrue(all(r"GRANT SELECT ON `o19\_import`.*" in q for q in grants))
@@ -459,6 +478,16 @@ class VerbOrderTest(unittest.TestCase):
         self.assertNotIn(code, (0, None))
         self.assertIn("differs from the 604 recorded", message)
         self.assertEqual(self.events, [])
+
+    def test_resume_cannot_add_an_area_code_after_dispatch(self):
+        for status in ("in-progress", "done"):
+            state = {"phases": {"phones": {"status": status, "area_code": None}},
+                     "accepted": [], "inputs": {}}
+            code, message = self.run_verb(
+                self.BASE + ["--resume", "--local-area-code", "604"], SECTION, state=state)
+            self.assertNotIn(code, (0, None))
+            self.assertIn("without an area code", message)
+            self.assertEqual(self.events, [])
 
     def test_a_fresh_start_over_a_failed_one_takes_the_new_area_code(self):
         # state with no phase is not a run: nothing carries over

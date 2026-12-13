@@ -192,6 +192,9 @@ transport, exact delegation scope, lifecycle, compatibility and completion rules
 `+16045550123`, an extension as `;ext=22`); `db-migrate` and `demo-data` do the
 same, and `db-baseline --dry-run` reports the counts and names
 `carlos-ctl db-migrate --local-area-code NNN` when seven-digit numbers exist.
+Before `db-users` configures the application login, `db-baseline --dry-run`
+still prints the adoption plan and flags the phone preview as unavailable.
+
 `import-o19 --local-area-code NNN` converts during the import (step `phones`,
 between P6 and P7): refused with `--dev-target` and `--mariadb-arg`, kept
 across `--resume` (a conflicting code is refused), shown in the dry run as
@@ -204,13 +207,24 @@ The import preview reads the staged dump through a temporary, read-only
 account. Counts reflect the tables in the dump. If the dump omits
 `demographicExt`, the live conversion can add notes and preferences to
 the target that the preview could not count. P7 checks these additions
-against the committed run. If the import stops after conversion commits,
-`--resume` recovers that run's counts and continues with verification.
+against the committed run. The private import ledger stores a digest of
+each new row's ID, patient number, key and value, aggregated across rows.
+Verification checks that digest to detect reassigned notes and preferences.
+If the import stops after conversion commits, `--resume` recovers the run's
+counts. Once conversion starts, a run started without an area code must
+also resume without one. `--statement-timeout` applies to both the preview
+and the conversion.
 
 On installations with phone conversion enabled, stop CARLOS before
 `db-migrate`, the first `demo-data` load, or `phone-convert`. These commands
 share the database lock with `import-o19`. The read-only
 `phone-convert --dry-run` remains available while CARLOS is running.
+
+If a new demo load stops during conversion, rerun `demo-data`. It checks
+whether the conversion committed. If it reports a pending conversion,
+keep CARLOS stopped, run `carlos-ctl phone-convert`, then retry the
+installation. Existing demo loads from before this tracking began are
+left alone.
 
 ## OSCAR 19 historical billing files
 

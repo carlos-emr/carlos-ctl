@@ -528,6 +528,11 @@ def _find_java() -> str:
     die("no Java 25 runtime found; install openjdk-25-jre-headless")
 
 
+def application_login_configured() -> bool:
+    return bool((prop_get(PROPERTIES, "db_username") or "").strip()
+                and prop_get(PROPERTIES, "db_password"))
+
+
 def java_env(*, staging: Optional[tuple[str, str, str]] = None) -> dict:
     """The environment of a Java launch from the deployed webapp: the
     database connection as FLYWAY_URL / FLYWAY_USER / FLYWAY_PASSWORD.
@@ -592,7 +597,18 @@ def database_write(verb: str):
     from . import provision
     held = util.hold_db_ownership_lock(verb)
     try:
-        if os.path.exists(provision.O19_GUARD):
+        # An older package can lack the guard. Only skip it if there is
+        # no import workspace either. Never interpret a stat error as absence.
+        from .o19host import STATE_DIR
+        try:
+            os.lstat(STATE_DIR)
+        except FileNotFoundError:
+            workspace = False
+        except OSError:
+            die(f"{verb} refused. Cannot check the OSCAR 19 import workspace.")
+        else:
+            workspace = True
+        if workspace or os.path.lexists(provision.O19_GUARD):
             reason = provision._o19_import_running()
             if reason:
                 die(f"{verb} refused. {reason}")
@@ -621,7 +637,7 @@ def cmd_db_migrate(argv) -> int:
         else:
             die(f"unknown option: {arg}")
     need_root("db-migrate")
-    converting = phones.feature() is not None
+    converting = phones.feature(for_write=True) is not None
     if area_code is not None:
         if not converting:
             die("the installed CARLOS has no phone conversion; "
@@ -651,7 +667,11 @@ def _migrate_with_phones(area_code: Optional[str]) -> int:
     # cannot run must not turn a migration that succeeded into a failure.
     try:
         report = phones.run_conversion("check", "operator-command")
-        if report.get("notStored"):
+        count = report.get("notStored")
+        if type(count) is not int or count < 0:
+            phones.warn("The migration succeeded, but the phone check returned an invalid count. "
+                        "Run `carlos-ctl phone-convert --dry-run`.")
+        elif count:
             phones.warn_not_stored(report)
     except (SystemExit, OSError):
         phones.warn("the migration succeeded, but the check for phone and fax "
@@ -1042,6 +1062,37 @@ def cmd_demo_data(argv) -> int:
         return _load_demo_data()
 
 
+def _finish_demo_conversion(s, conversion) -> None:
+    """Clear a new demo load's pending flag only after a committed conversion.
+
+    Pre-conversion loads have no boundary column. Leave those installations
+    alone, even on an upgrade that introduces phone conversion.
+    """
+    if not _demo_count(s, "SELECT COUNT(*) FROM information_schema.columns "
+                       f"WHERE table_schema='{s.db_name}' AND table_name='{DEMO_MARKER_TABLE}' "
+                       "AND column_name='phone_conversion_after'", "the demo marker format"):
+        return
+    marker = f"`{DEMO_MARKER_TABLE}`"
+    if not _demo_count(s, f"SELECT COUNT(*) FROM {marker} WHERE phone_conversion_after IS NOT NULL",
+                       "pending demo phone conversion"):
+        return
+    if conversion is None:
+        die("Demo phone conversion is pending. Restore the matching CARLOS installation before retrying.")
+    from .o19etl import ident
+    archive = ident(conversion.get("archive_table") or "phone_number_original")
+    # An operator can finish an interrupted conversion with phone-convert.
+    # A timestamp is ambiguous when the migration and load run in one second.
+    if not _demo_count(s, f"SELECT COUNT(*) FROM {archive} a JOIN {marker} m "
+                       "ON a.id > m.phone_conversion_after WHERE a.kind='run' "
+                       "AND a.route IN ('demo-data','operator-command')", "the demo phone conversion"):
+        die("Demo phone conversion is pending. Stop CARLOS, run `carlos-ctl phone-convert`, "
+            "then retry `carlos-ctl demo-data`.")
+    cp = db_root([s.db_name, "-e", f"UPDATE {marker} SET phone_conversion_after=NULL"],
+                 capture_output=True)
+    if cp.returncode:
+        die("Could not record the completed phone conversion. Retry `carlos-ctl demo-data`.")
+
+
 def _load_demo_data() -> int:
     from . import phones
     s = config.load()
@@ -1073,26 +1124,14 @@ def _load_demo_data() -> int:
         "SELECT COUNT(*) FROM information_schema.tables "
         f"WHERE table_schema='{s.db_name}' AND table_name='{DEMO_MARKER_TABLE}'",
         "the demo-data marker")
-    conversion = phones.feature()
+    conversion = phones.feature(for_write=True)
     if marker:
         log("the demonstration dataset is already loaded; leaving it alone")
         # The document files are seeded separately from the SQL and skip what is
         # already there, so a load whose file copy failed (or a store re-provisioned
         # since) is repaired by simply re-running demo-data.
         _demo_seed_document_files()
-        if conversion is not None:
-            # The SQL marker precedes the Java transaction. Never rewrite a
-            # previously loaded database automatically on a package upgrade.
-            from .o19etl import ident
-            archive = ident(conversion.get("archive_table") or "phone_number_original")
-            # A later manual conversion or migration can also finish the job.
-            sql = (f"SELECT 1 FROM {archive} WHERE kind='run' AND (route='demo-data' OR "
-                   "(route IN ('operator-command', 'migration') AND created_at > "
-                   f"(SELECT MAX(loaded_at) FROM `{DEMO_MARKER_TABLE}`))) LIMIT 1")
-            result = db_root(["-N", "-B", s.db_name, "-e", sql], capture_output=True)
-            if result.returncode or not result.stdout.strip():
-                warn("Could not confirm a completed demo phone conversion. Check with "
-                     "`carlos-ctl phone-convert --dry-run` before converting.")
+        _finish_demo_conversion(s, conversion)
         return 0
 
     if conversion is not None:
@@ -1212,10 +1251,17 @@ def _load_demo_data() -> int:
             "<server-name>', re-provision (dpkg-reconfigure carlos-emr), then "
             "re-run 'carlos-ctl demo-data'.")
 
-    cp = db_root([s.db_name, "-e",
-                  f"CREATE TABLE `{DEMO_MARKER_TABLE}` "
-                  "(loaded_at DATETIME NOT NULL) ENGINE=InnoDB; "
-                  f"INSERT INTO `{DEMO_MARKER_TABLE}` VALUES (NOW())"],
+    # Publish the pending boundary with the load marker in one statement.
+    marker_sql = f"CREATE TABLE `{DEMO_MARKER_TABLE}` (loaded_at DATETIME NOT NULL"
+    if conversion is not None:
+        from .o19etl import ident
+        archive = ident(conversion.get("archive_table") or "phone_number_original")
+        marker_sql += (", phone_conversion_after BIGINT NULL) ENGINE=InnoDB AS "
+                       "SELECT NOW() AS loaded_at, COALESCE(MAX(id), 0) AS phone_conversion_after "
+                       f"FROM {archive} WHERE kind='run'")
+    else:
+        marker_sql += ") ENGINE=InnoDB AS SELECT NOW() AS loaded_at"
+    cp = db_root([s.db_name, "-e", marker_sql],
                  capture_output=True)
     if cp.returncode != 0:
         die(f"the demonstration data loaded but the completion marker could not "
@@ -1233,12 +1279,12 @@ def _load_demo_data() -> int:
         # table says the load is complete.
         try:
             phones.run_conversion("convert", "demo-data")
-        except SystemExit:
+        except (SystemExit, OSError):
             warn("the demonstration data and its document files are loaded, "
-                 "but its phone numbers were not converted. Nothing else "
-                 "remains: run `carlos-ctl phone-convert` (re-running "
-                 "demo-data would not convert them).")
-            raise
+                 "but conversion is unconfirmed. Retry `carlos-ctl demo-data` "
+                 "to check whether `carlos-ctl phone-convert` is needed.")
+            raise SystemExit(1) from None
+        _finish_demo_conversion(s, conversion)
 
     log("demonstration dataset loaded: ~3000 FAKE- patients, demo providers, "
         "60 fake referral specialists, and synthetic Administration fixtures.")
