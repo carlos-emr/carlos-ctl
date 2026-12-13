@@ -4619,6 +4619,12 @@ def _make_ctx(args, import_mode: bool,
     if real_run and recorded_sources and recorded_sources != inputs.get("sources_sha256"):
         if not getattr(args, "restage", False) or etl_started(state_dir):
             die("the complete backup set or properties differ from this run's recorded inputs. Resume with the original inputs; before ETL starts, --restage may select another complete set. After ETL starts, restore the pre-import snapshot")
+        # Only a fresh clinic decision covers the replacement's locked notes.
+        # Drop the old sign-off before saving the new source hash, even if
+        # the import stops before staging and resumes again.
+        locked_notes = o19_preflight.LOCKED_NOTES_ACCEPT
+        if locked_notes in accepted and locked_notes not in args.accept:
+            accepted.remove(locked_notes)
     contract = None
     if import_mode and not dev_target and HOST.is_packaged_host():
         try:

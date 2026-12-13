@@ -976,8 +976,14 @@ hold the right NUMBER of rows but not the same values \(em about what
 the ETL did, where content-transfer is about the dump and the restore;
 the few tables a later step deliberately rewrites are reported
 .B NOT CHECKED
-with the reason instead of compared). Every class is recorded in the report and
-survives \-\-resume.
+with the reason instead of compared). The report records each sign-off.
+.B \-\-resume
+keeps those decisions for the same inputs. Changing the backup set or
+properties with
+.B \-\-restage
+clears the previous locked-notes sign-off. Review any locked notes with
+the clinic again before passing
+.BR "\-\-accept locked-notes" .
 .RE
 .TP
 .B o19-preflight (experimental)

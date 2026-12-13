@@ -10,7 +10,9 @@ import unittest
 import contextlib
 from unittest import mock
 
-from carlos_ctl import o19bundle, o19debug, o19import, o19sources
+from carlos_ctl import o19_preflight, o19bundle, o19debug, o19import, o19sources
+
+from .test_preflight import FakeDb, base_tables, clean_props
 
 
 class TestCompleteBackupSet(unittest.TestCase):
@@ -383,13 +385,12 @@ class TestCompleteBackupSet(unittest.TestCase):
         self.assertEqual(args.dump_parts, ["main.sql", "myisam.sql"])
         self.assertEqual(args.documents_parts, ["full.tar", "increment.tar"])
 
-    def context(self, dump, state, restage=False, assessment=False, debug=False):
+    def context(self, dump, state, *flags, assessment=False, debug=False):
         properties = self.root / "oscar.properties"
         properties.write_text("billregion=ON\n")
         args = o19import._parser("test", True).parse_args([
             "--dump", dump, "--properties", str(properties), "--skip-documents",
-            "--accept", "no-documents", "--dev-target", "--mariadb-arg=--no-defaults"])
-        args.restage = restage
+            "--accept", "no-documents", "--dev-target", "--mariadb-arg=--no-defaults", *flags])
         args.debug = debug
         versions = {"carlos-ctl": "1.3.6", "carlos-emr": "2026.08.0-beta9"}
         with mock.patch.object(o19import.HOST, "is_packaged_host", return_value=False), \
@@ -412,6 +413,41 @@ class TestCompleteBackupSet(unittest.TestCase):
         self.assertFalse(path.exists())
         attempts = [json.loads(p.read_text())["attempt"] for p in state.glob(o19debug.FILENAME + ".completed-*")]
         self.assertEqual(len(set(attempts)), 2)
+
+    def preflighted_dump(self, state):
+        dump = self.dump("clinic.sql")
+        ctx = self.context(dump, state, "--accept", "locked-notes", "--accept", "no-pre-backup")
+        o19import.mark_done(str(state), ctx["state"], "preflight", verdict="go",
+                            acknowledged=["B4-encrypted-notes"])
+        return dump
+
+    def test_replacement_dump_requires_fresh_locked_notes_sign_off_before_etl(self):
+        state = self.root / "state"
+        self.preflighted_dump(state)
+        dump = self.dump("clinic.sql", value="replacement")
+        ctx = self.context(dump, state, "--resume", "--restage")
+        db = FakeDb(base_tables(), where_counts={("casemgmt_note", "locked = '1'"): 11})
+        report = o19_preflight.run_checks(db, properties=clean_props(), accepted=ctx["accepted"])
+        self.assertEqual(report["verdict"], "go-with-acknowledgements")
+        self.assertEqual(report["required_accepts"], ["locked-notes"])
+        self.assertIn("no-pre-backup", ctx["accepted"])
+        # A later resume reads the replacement's hash and sign-offs together.
+        self.assertNotIn("locked-notes", o19import.load_state(str(state))["accepted"])
+
+    def test_unchanged_resume_keeps_locked_notes_sign_off_even_when_restaging(self):
+        state = self.root / "state"
+        dump = self.preflighted_dump(state)
+        for flags in (("--resume",), ("--resume", "--restage")):
+            with self.subTest(flags=flags):
+                self.assertIn("locked-notes", self.context(dump, state, *flags)["accepted"])
+
+    def test_replacement_dump_can_be_explicitly_accepted_when_restaging(self):
+        state = self.root / "state"
+        self.preflighted_dump(state)
+        dump = self.dump("clinic.sql", value="replacement")
+        ctx = self.context(dump, state, "--resume", "--restage", "--accept", "locked-notes")
+        self.assertIn("locked-notes", ctx["accepted"])
+        self.assertIn("locked-notes", o19import.load_state(str(state))["accepted"])
 
     def test_only_accepted_durable_source_sets_retire_older_siblings(self):
         state = self.root / "state"
@@ -455,7 +491,7 @@ class TestCompleteBackupSet(unittest.TestCase):
 
         with mock.patch.object(o19import, "save_state", side_effect=durable_save), \
                 mock.patch.object(o19import.shutil, "rmtree", side_effect=retire):
-            accepted = self.context(dump, state, restage=True)
+            accepted = self.context(dump, state, "--restage")
         self.assertEqual(Path(accepted["properties"]).parent, candidate)
         self.assertFalse(original.exists())
         self.assertFalse(stale.exists())
@@ -469,7 +505,7 @@ class TestCompleteBackupSet(unittest.TestCase):
         with mock.patch.object(o19import, "save_state", side_effect=OSError("disk failure")), \
                 mock.patch.object(o19import, "retire_input_snapshots") as cleanup, \
                 self.assertRaises(OSError):
-            self.context(dump, state, restage=True)
+            self.context(dump, state, "--restage")
         cleanup.assert_not_called()
         self.assertTrue(candidate.exists())
 
