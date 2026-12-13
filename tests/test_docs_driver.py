@@ -343,7 +343,10 @@ class TestTheRefusals(DocsDriverBase):
 
 class TestDocumentAssessment(DocsDriverBase):
     def assess(self, db, accepted=()):
-        ctx = self.make_ctx(db, dry_run=True, province="on", accepted=accepted)
+        properties = Path(self.tmp, "target-access.properties")
+        properties.write_text("program=off\nFILTER_ON_FACILITY=false\n", encoding="utf-8")
+        ctx = self.make_ctx(db, dry_run=True, province="on", accepted=accepted,
+                            deploy_properties=str(properties))
         with patch.object(o19import.o19_preflight, "run_checks",
                           return_value={"schema_map_version": "test", "findings": []}), \
                 patch.object(o19import.o19etl, "schema_tables",

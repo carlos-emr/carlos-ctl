@@ -16,6 +16,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 from carlos_ctl import o19_preflight, o19etl, o19map_schema, o19roles
 # the classifier lives with the statement-shape tests; the sweep
@@ -221,6 +222,9 @@ class RunRolesBase(unittest.TestCase):
 
     """Shared fixture: a recording fake database and a temp workspace."""
     def setUp(self):
+        legacy = mock.patch.object(o19map_schema, "clinical_defaults_supported", return_value=False)
+        legacy.start()
+        self.addCleanup(legacy.stop)
         self.state_dir = tempfile.mkdtemp(prefix="o19roles-test-")
         self.fixups = os.path.join(self.state_dir, "fixups")
         os.makedirs(self.fixups)

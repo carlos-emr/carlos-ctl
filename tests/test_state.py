@@ -316,6 +316,9 @@ class TestTheP2ReportsAreWrittenPrivately(unittest.TestCase):
     def setUp(self):
         self.state_dir = tempfile.mkdtemp(prefix="o19p2-")
         self.addCleanup(shutil.rmtree, self.state_dir, True)
+        self.deployed_properties = os.path.join(self.state_dir, "carlos.properties")
+        with open(self.deployed_properties, "w", encoding="utf-8") as deployed:
+            deployed.write("program=off\nFILTER_ON_FACILITY=false\n")
         self.report = {"verdict": "go", "exit_code": 0, "acknowledged": [],
                        "required_accepts": [], "findings": []}
 
@@ -323,7 +326,7 @@ class TestTheP2ReportsAreWrittenPrivately(unittest.TestCase):
         return {"state_dir": self.state_dir, "state": {"phases": {}},
                 "query": lambda sql, db=None: [],
                 "province": "on", "accepted": [], "properties": None,
-                "dry_run": True}
+                "dry_run": True, "deploy_properties": self.deployed_properties}
 
     def run_p2(self):
         out = io.StringIO()
@@ -2953,6 +2956,27 @@ class TestVerifyPhaseFiles(unittest.TestCase):
                 "state": {"phases": {"stage": {
                     "dump_sha256": self.DUMP_SHA256}}},
                 "query": query, "target_db": "carlos"}
+
+    def test_resume_verifies_archived_columns_after_copy_and_documents_are_done(self):
+        ctx = self._ctx()
+        for phase in ("etl", "documents", "props"):
+            ctx["state"]["phases"][phase] = {"status": "done"}
+
+        with mock.patch.object(o19import, "_row_parity", self._parity), \
+                mock.patch.object(o19etl, "archived_column_parity",
+                                  wraps=o19etl.archived_column_parity) as archived, \
+                mock.patch.object(o19etl, "run_etl") as copy, \
+                mock.patch.object(o19import.o19docs, "run_docs") as restore:
+            o19import.run_p4(ctx)
+            o19import.run_p5(ctx)
+            o19import.run_p7(ctx)
+
+        copy.assert_not_called()
+        restore.assert_not_called()
+        self.assertEqual(archived.call_args.args[1:3],
+                         (o19import.STAGING_SCHEMA, ctx["target_db"]))
+        self.assertEqual(archived.call_args.kwargs["archive_schema"], o19import.ARCHIVE_SCHEMA)
+        self.assertTrue(o19import.phase_done(ctx["state"], "verify"))
 
     def test_absent_source_signatures_are_explicitly_not_applicable(self):
         ctx = self._ctx()

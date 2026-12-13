@@ -44,6 +44,8 @@ class TestO19Compatibility(unittest.TestCase):
             self.addCleanup(self.q, "DROP DATABASE IF EXISTS `{0}`".format(db))
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        self.deployed_properties = Path(self.temp.name, "carlos.properties")
+        self.deployed_properties.write_text("program=off\nFILTER_ON_FACILITY=false\n", encoding="utf-8")
 
     def q(self, sql):
         cp = subprocess.run(self.base + list(o19import.CLIENT_COMMON_ARGS), input=sql,
@@ -116,7 +118,8 @@ class TestO19Compatibility(unittest.TestCase):
 
         ctx = {"state_dir": self.temp.name, "state": {}, "target_db": self.dst, "query": self.q,
                "query_etl": counted, "dry_run": True, "accepted": ["content-migration"], "province": "on",
-               "diagnostics": self.diagnostics("dry-run")}
+               "diagnostics": self.diagnostics("dry-run"),
+               "deploy_properties": str(self.deployed_properties)}
 
         def assess():
             with patch.object(pf, "run_checks", return_value={"schema_map_version": "test", "findings": []}), \
@@ -183,7 +186,8 @@ class TestO19Compatibility(unittest.TestCase):
             return self.q(sql)
 
         ctx = {"state_dir": self.temp.name, "state": {}, "target_db": self.dst, "query": self.q,
-               "query_etl": scan, "dry_run": True, "accepted": [], "province": "on"}
+               "query_etl": scan, "dry_run": True, "accepted": [], "province": "on",
+               "deploy_properties": str(self.deployed_properties)}
         errors = io.StringIO()
         with patch.object(pf, "run_checks", return_value={"schema_map_version": "test", "findings": []}), \
                 patch.object(o19import, "STAGING_SCHEMA", self.src), contextlib.redirect_stderr(errors):
@@ -208,7 +212,8 @@ class TestO19Compatibility(unittest.TestCase):
             return query(sql)
 
         ctx = {"state_dir": self.temp.name, "state": {}, "target_db": self.dst, "query": self.q,
-               "query_etl": failed_read, "dry_run": True, "accepted": ["content-migration"], "province": "on"}
+               "query_etl": failed_read, "dry_run": True, "accepted": ["content-migration"], "province": "on",
+               "deploy_properties": str(self.deployed_properties)}
         entry = {"class": "copy", "cols": ["id", "data", "details"], "chunk_by": "id"}
         errors = io.StringIO()
         with patch.object(pf, "run_checks", return_value={"schema_map_version": "test", "findings": []}), \

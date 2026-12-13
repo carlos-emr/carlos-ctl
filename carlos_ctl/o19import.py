@@ -52,7 +52,7 @@ from typing import (Callable, Dict, Iterator, List, Optional,
 
 from . import (o19_preflight, o19billing, o19bundle, o19debug, o19digest, o19docs,
                o19etl, o19host, o19ledger, o19manifest, o19map_props, o19map_schema,
-               o19report, o19sql, o19sources, schema_contract)
+               o19report, o19sql, o19sources, phones, schema_contract)
 from .util import (die, genpw, genrandom, log, run, warn)
 
 #: The deployment this import runs on. Every substrate question -- where
@@ -74,7 +74,7 @@ ARCHIVE_SCHEMA = "o19_archive"
 ACCEPT_CLASSES = (
     "archived-forms", "unknown-as-archive", "dropped-columns",
     "charset-repair", "olis-gone", "no-documents", "no-pre-backup",
-    "unverified-bundle", "carry-credentials",
+    "unverified-bundle", "carry-credentials", o19etl.ACCESS_CHANGES_ACCEPT,
     o19docs.MISSING_DOCUMENTS_ACCEPT,
     o19_preflight.KEEP_UNREPAIRABLE_TEXT,
     o19_preflight.APPOINTMENT_STATUS_ACCEPT,
@@ -2098,6 +2098,18 @@ def run_p2(ctx) -> Dict:
     staged_names = {}
     for name in sorted(staged_tables, key=lambda value: (value != value.lower(), value)):
         staged_names.setdefault(name.lower(), name)
+    if o19map_schema.clinical_defaults_supported():
+        access_problems, access_changes = o19etl.clinical_default_findings(
+            ctx, query, STAGING_SCHEMA, staged_tables)
+        for problem in access_problems:
+            report["findings"].append(o19_preflight.finding(
+                "clinical-defaults", o19_preflight.BLOCKER,
+                "the target clinical settings or facility mappings need review", problem))
+        if access_changes:
+            report["findings"].append(o19_preflight.finding(
+                "access-changes", o19_preflight.BLOCKER,
+                "configured access may change after the import", "\n".join(access_changes),
+                accept=o19etl.ACCESS_CHANGES_ACCEPT))
     billing_problems = o19billing.manifest_problems(
         o19map_schema.TABLES,
         [name for name in o19billing.TABLES
@@ -2478,16 +2490,29 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
     archive = ctx.get("archive_schema", ARCHIVE_SCHEMA)
     progress = o19etl.load_progress(ctx["state_dir"])
     generations = o19billing.generation_tables(progress)
+    # what the phone conversion step did, which only P7 is told: at P4 the
+    # step has not run, and without a done `phones` phase nothing changes
+    phone, phone_bad = _phone_verification(ctx, phase)
+    appended = progress.get("roles", {}).get("appended")
+    appended_where = None
+    if phone:
+        appended = dict(appended or {})
+        for table, n in phone["appended"].items():
+            appended[table] = int(appended.get(table, 0)) + n
+        appended_where = phone["appended_where"]
     ok, bad = o19etl.row_parity(
         ctx["query"], STAGING_SCHEMA, ctx["target_db"],
         admin_user=(progress.get("admin_user") or ctx.get("admin_user")),
         admin_provider_no=progress.get("admin_provider_no"),
-        appended=progress.get("roles", {}).get("appended"),
+        appended=appended,
         dst_info=o19etl.introspect_columns(ctx["query"], ctx["target_db"]),
         archive_schema=archive,
         pruned_property_prefixes=o19_preflight.DROPPED_PROP_PREFIXES,
         pruned_property_keys=o19_preflight.DROPPED_PROP_KEYS,
-        billing_generations=generations)
+        billing_generations=generations, appended_where=appended_where)
+    # structural, like the mapping checks below: an archive that does not
+    # hold what OSCAR 19 held is never a content difference to sign off
+    bad.extend(phone_bad)
     kept_ok, kept_bad = o19etl.preserved_parity(
         ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive, archived_copy_tables=generations)
     # the same tables again, by VALUE this time: the three parity checks
@@ -2540,6 +2565,15 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
         post_copy["document"] = (o19docs.placeholder_predicate(document_placeholders, "s"),
                                  o19docs.placeholder_values("s"))
     protect_residuals = progress.get(o19etl.PROTECT_CHARSET_RESIDUALS, False)
+    merge_post_copy = None
+    if phone:
+        phone_ok, phone_value_bad = _phone_value_checks(
+            ctx, phone, post_copy, src_info, dst_info, progress.get("repairs"),
+            protect_residuals)
+        ok.extend(phone_ok)
+        bad.extend(phone_value_bad)
+        phone_bad = phone_bad + phone_value_bad
+        merge_post_copy = post_copy
     copy_read_errors = []
     copy_ok, copy_bad = o19etl.copy_content_parity(
         ctx.get("query_etl", ctx["query"]), STAGING_SCHEMA, ctx["target_db"],
@@ -2559,7 +2593,7 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
         details=details,
         pruned_property_prefixes=o19_preflight.DROPPED_PROP_PREFIXES,
         pruned_property_keys=o19_preflight.DROPPED_PROP_KEYS,
-        protect_charset_residuals=protect_residuals)
+        protect_charset_residuals=protect_residuals, post_copy=merge_post_copy)
     preserved_bad = content_bad
     content_ok = content_ok + copy_ok + merge_ok
     content_bad = content_bad + copy_bad + merge_bad
@@ -2574,7 +2608,7 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
         body = ("content verification findings (at most {0} entries per check)\n"
                 .format(o19etl.DETAIL_ROWS)
                 + "\n".join(details) + "\n")
-    elif content_bad or copy_read_errors or dx_bad or mapping_bad:
+    elif content_bad or copy_read_errors or dx_bad or mapping_bad or phone_bad:
         # a check can FAIL without naming rows: the count query itself
         # errored, or the check is a whole-table digest with no keys to
         # give. Writing "clean" beside a FAILED verification would say
@@ -2593,7 +2627,7 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
     # to say carries no pointer: "clean" is nothing to send a reviewer to
     # open, but a failure with no keys still needs explaining.
     ctx.pop("content_details", None)
-    if details or content_bad or copy_read_errors or dx_bad or mapping_bad:
+    if details or content_bad or copy_read_errors or dx_bad or mapping_bad or phone_bad:
         ctx["content_details"] = path
     if content_bad and "content-migration" in (ctx.get("accepted") or ()):
         # a recorded sign-off: the operator was shown the mismatches and
@@ -2619,9 +2653,76 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
         ctx["query"], STAGING_SCHEMA, ctx["target_db"],
         pruned_property_prefixes=o19_preflight.DROPPED_PROP_PREFIXES,
         pruned_property_keys=o19_preflight.DROPPED_PROP_KEYS,
-        archive_schema=ctx["archive_schema"], billing_generations=generations)
+        archive_schema=archive, billing_generations=generations)
     return (ok + kept_ok + col_ok + content_ok,
             bad + kept_bad + col_bad + content_bad)
+
+
+def _phone_verification(ctx, phase: str) -> Tuple[Optional[Dict], List[str]]:
+    """(what the phone step did, problems) for `_row_parity`.
+
+    None unless this is P7 and the ledger holds a done `phones` phase: an
+    import without the marker, or whose step has not run, verifies exactly
+    as it did before the step existed. A done step whose marker is gone (or
+    whose ledger is unreadable) is a problem, never a quiet return to the
+    old checks: those would report every converted value as a mismatch with
+    no word of why."""
+    if phase != "P7":
+        return None, []
+    ledger = ((ctx.get("state") or {}).get("phases") or {}).get("phones") or {}
+    if ledger.get("status") != "done":
+        return None, []
+    section = phones.feature()
+    if section is None:
+        return None, ["phone conversion: the import converted phone numbers, but "
+                      "the installed CARLOS no longer has the phone conversion "
+                      "marker, so the conversion cannot be verified"]
+    try:
+        run_id = int(ledger["run_id"])
+        appended = {str(t): int(n) for t, n in (ledger.get("appended") or {}).items()}
+        appended_where = phones.added_row_predicates(section)
+    except (KeyError, TypeError, ValueError) as exc:
+        return None, ["phone conversion: its record in the import state cannot be "
+                      "used to verify it ({0})".format(
+                          exc if isinstance(exc, ValueError) else "malformed ledger")]
+    digest = ledger.get("added_digest")
+    if appended.get("demographicExt") and not (
+            isinstance(digest, list) and len(digest) == 4 and all(type(n) is int for n in digest)
+            and digest[0] == appended["demographicExt"] and digest[3] == 0):
+        return None, ["phone conversion: missing or invalid record of generated patient rows"]
+    return {"section": section, "run_id": run_id, "appended": appended,
+            "appended_where": appended_where, "added_digest": digest}, []
+
+
+def _phone_value_checks(ctx, phone: Dict, post_copy: Dict, src_info, dst_info,
+                        repairs, protect_residuals) -> Tuple[List[str], List[str]]:
+    """Add the phone step's expectations to `post_copy` (in place) and run
+    the two checks of its own: archived originals and added notes rows."""
+    section, run_id = phone["section"], phone["run_id"]
+    target = ctx["target_db"]
+    archive_table = section.get("archive_table") or "phone_number_original"
+    try:
+        expected = phones.post_copy(
+            section, run_id, archive_table, dst_schema=target,
+            dst_keys=o19etl.primary_key_columns(ctx["query"], target),
+            dst_info=dst_info)
+    except ValueError as exc:
+        return [], ["phone conversion: {0}".format(exc)]
+    clash = sorted(set(expected) & set(post_copy))
+    if clash:
+        return [], ["phone conversion: {0} already has a documented post-copy "
+                    "change, so the conversion's cannot be added".format(
+                        ", ".join(clash))]
+    post_copy.update(expected)
+    query = ctx.get("query_etl", ctx["query"])
+    ok, bad = phones.archived_original_parity(
+        query, section, run_id, STAGING_SCHEMA, target,
+        ctx.get("archive_schema", ARCHIVE_SCHEMA), src_info, dst_info,
+        repairs=repairs, protect_charset_residuals=protect_residuals)
+    notes_ok, notes_bad = phones.added_note_parity(
+        query, section, run_id, STAGING_SCHEMA, target, dst_info,
+        expected_digest=phone["added_digest"])
+    return ok + notes_ok, bad + notes_bad
 
 
 def run_p4(ctx) -> None:
@@ -2706,6 +2807,173 @@ def run_p6(ctx) -> None:
         return
     from . import o19props
     o19props.run_props(ctx)
+
+
+def _phone_inputs(ctx):
+    """The area code and the bundle's phoneprefix for the conversion."""
+    props = {}
+    if ctx.get("properties"):
+        try:
+            props = o19_preflight.parse_properties(ctx["properties"])
+        except (ValueError, OSError) as exc:
+            die("cannot parse {0} as a java.util.Properties file ({1})"
+                .format(ctx["properties"], exc))
+    return ctx.get("local_area_code"), phones.bundle_prefix(props)
+
+
+def _phone_launch_options(ctx):
+    # Keep both flocks alive until the child exits even if the importer is
+    # killed before Java commits. A retry must wait for the child to finish.
+    return {"statement_timeout": ctx.get("statement_timeout", 0),
+            "lock_fds": tuple(lock["fd"] for lock in (_DB_OWNERSHIP_LOCK, _WORKSPACE_LOCK)
+                              if "fd" in lock)}
+
+
+def _committed_phone_report(ctx, section, area_code):
+    """Recover this import's first committed run, including its counts.
+
+    The Java transaction writes the marker and its report atomically. Save
+    the previous run ID before launching so a retry can distinguish a
+    committed conversion from an older import or a rolled-back attempt.
+    The archived inventory names clinic objects and stays in the database.
+    """
+    query = ctx["query"]
+    archive = section.get("archive_table") or "phone_number_original"
+    runs = ("FROM {0}.{1} WHERE kind='run' AND route='import'".format(
+        o19etl.ident(ctx["target_db"]), o19etl.ident(archive)))
+    phase = ctx["state"].get("phases", {}).get("phones")
+    if phase is None:
+        previous = int(query("SELECT COALESCE(MAX(id), 0) " + runs)[0][0])
+        mark_started(ctx["state_dir"], ctx["state"], "phones",
+                     previous_run_id=previous, area_code=area_code)
+    else:
+        previous = phase.get("previous_run_id")
+        if type(previous) is not int or previous < 0:
+            die("cannot identify the start of the interrupted phone conversion")
+
+    sql = ("SELECT id, JSON_REMOVE(detail, '$.clinicSqlFindings') "
+           f"{runs} AND id > {previous} ORDER BY id LIMIT 1")
+    rows = query(sql) if phase else []
+    if not rows:
+        staged = o19etl.schema_tables(query, STAGING_SCHEMA)
+        HOST.phone_conversion(
+            "convert", "import", area_code=area_code, **_phone_launch_options(ctx),
+            stale_tables=phones.stale_tables(section, o19map_schema.TABLES, staged))
+        rows = query(sql)
+    if not rows:
+        die("the phone number conversion left no run on record in {0}; "
+            "re-run with --resume".format(archive))
+    try:
+        run_id, detail = rows[0]
+        report = json.loads(detail)
+        if (not isinstance(report, dict) or report.get("mode") != "convert"
+                or report.get("route") != "import"
+                or type(report.get("runId")) is not int or report["runId"] != int(run_id)
+                or type(report.get("changed")) is not int or report["changed"] < 0
+                or not isinstance(report.get("addedRows"), dict)):
+            raise ValueError()
+    except (TypeError, ValueError):
+        die("the committed phone conversion report is missing or invalid")
+    return report
+
+
+def run_phones(ctx) -> None:
+    """Convert copied phone and fax numbers between props and verification.
+
+    The deployed CARLOS runs against its own database, so a --dev-target
+    import is never converted. Older deployments have no conversion marker.
+    """
+    section = phones.feature()
+    if section is None:
+        return
+    if phase_done(ctx["state"], "phones"):
+        log("phones: already converted — skipping")
+        return
+    if ctx["dev_target"]:
+        message = ("phone numbers NOT converted: --dev-target imports into a "
+                   "database the deployed CARLOS does not use, so its phone "
+                   "numbers stay in their legacy form. No carlos-ctl command "
+                   "converts a development target.")
+        warn(message)
+        report_append(ctx["state_dir"], "Phone numbers", message)
+        return
+    area_code, prefix = _phone_inputs(ctx)
+    added_keys = section.get("added_row_keys") or {}
+    for table in added_keys:
+        if not o19etl.APPENDED_ROW_KEYS.get(table):
+            die(f"no key is declared to verify rows added to {table} by the phone conversion")
+    report = _committed_phone_report(ctx, section, area_code)
+    # P7 independently counts the rows without a staging twin. Use the
+    # transaction's own insert counts even when the source table was absent.
+    appended = {}
+    for table, keys in added_keys.items():
+        counts = [report["addedRows"].get(f"{table}.{key}", 0) for key in keys]
+        if any(type(n) is not int or n < 0 for n in counts):
+            die(f"invalid phone conversion insert counts for {table}")
+        appended[table] = sum(counts)
+    digest = ctx["state"]["phases"]["phones"].get("added_digest")
+    if appended.get("demographicExt") and digest is None:
+        try:
+            digest = phones.added_row_digest(ctx["query"], STAGING_SCHEMA, ctx["target_db"])
+        except ValueError:
+            die("cannot record the patient assignments of the generated phone rows")
+        if digest[0] != appended["demographicExt"]:
+            die("generated phone row count differs from the committed conversion")
+        # A retry after reporting was interrupted must reuse the recorded
+        # result. Recomputing here would accept a subsequent reassignment.
+        mark_started(ctx["state_dir"], ctx["state"], "phones", added_digest=digest)
+    report_append(ctx["state_dir"], "Phone numbers",
+                  "\n".join(phones.summary_lines(report, False, prefix)))
+    phones.print_summary(report, False, prefix)
+    mark_done(ctx["state_dir"], ctx["state"], "phones",
+              run_id=report["runId"], appended=appended, report=report, area_code=area_code,
+              added_digest=digest)
+
+
+@contextmanager
+def _phone_preview_login(query):
+    """Reuse P1's reserved staging identity with a fresh, read-only grant.
+
+    P1 already dropped its restore account. The workspace lock excludes
+    another restore, and both the next P1 and cleanup retire this identity
+    if the process is interrupted before the finally block.
+    """
+    password = genpw()
+    accounts = [f"'{STAGING_USER}'@'{host}'" for host in STAGING_ACCOUNT_HOSTS]
+    drop = "SET SESSION sql_log_bin=0; DROP USER IF EXISTS " + ", ".join(accounts)
+    # In a database-level GRANT an underscore is a wildcard.
+    schema = STAGING_SCHEMA.replace("_", r"\_")
+    query(drop)
+    try:
+        for account in accounts:
+            try:
+                query(f"SET SESSION sql_log_bin=0; CREATE USER {account} "
+                      f"IDENTIFIED BY '{HOST.sql_escape(password)}'")
+            except o19etl.QueryError:
+                # A failed CREATE can echo its input on the client's stderr.
+                die("could not create the temporary reader for the phone preview")
+            query(f"SET SESSION sql_log_bin=0; GRANT SELECT ON `{schema}`.* TO {account}")
+        yield STAGING_USER, password
+    finally:
+        query(drop)
+
+
+def run_phones_dry_run(ctx) -> None:
+    """The dry run's phone count over the staged dump: counts only."""
+    if phones.feature() is None:
+        return
+    title = "Phone numbers (dry run)"
+    if ctx["dev_target"]:
+        report_append(ctx["state_dir"], title,
+                      "not run: --dev-target has no deployed CARLOS to count with")
+        return
+    area_code, prefix = _phone_inputs(ctx)
+    with _phone_preview_login(ctx["query"]) as login:
+        report = HOST.phone_conversion(
+            "dry-run", "import", schema=STAGING_SCHEMA,
+            area_code=area_code, staging_login=login, **_phone_launch_options(ctx))
+    report_append(ctx["state_dir"], title,
+                  "\n".join(phones.summary_lines(report, True, prefix)))
 
 
 def write_private(path: str, text: str) -> None:
@@ -3910,6 +4178,11 @@ def _parser(prog: str, import_mode: bool) -> argparse.ArgumentParser:
                              "--accept flags are NOT recorded, and a "
                              "workspace whose import is in progress is "
                              "refused")
+        ap.add_argument("--local-area-code", metavar="NNN", default=None,
+                        help="the clinic's own area code: a seven-digit "
+                             "phone or fax number is completed with it when "
+                             "the stored phone numbers are converted to "
+                             "E.164 (needs a CARLOS with phone conversion)")
         ap.add_argument("--resume", action="store_true",
                         help="continue a previous run from its recorded "
                              "state (required whenever state exists)")
@@ -4770,6 +5043,7 @@ def _make_ctx(args, import_mode: bool,
         "admin_user": getattr(args, "admin_user", None),
         "role_templates": role_templates,
         "fixups_dir": getattr(args, "fixups_dir", None),
+        "local_area_code": getattr(args, "local_area_code", None),
     }
     mode = "preflight" if not import_mode else "dry-run" if ctx["dry_run"] else "import"
     ctx["diagnostics"] = o19debug.Diagnostics(
@@ -5037,6 +5311,19 @@ def _cmd_import_o19(argv) -> int:
             o19etl.validate_admin_user(args.admin_user)
         except ValueError as exc:
             die(str(exc))
+    if args.local_area_code is not None:
+        # before any phase: a bad value must never cost a half-run import
+        if args.dev_target or args.mariadb_arg:
+            die("--local-area-code cannot be used with --dev-target: the "
+                "phone conversion runs in the deployed CARLOS against its "
+                "own database, so a development target's phone numbers "
+                "cannot be converted by any carlos-ctl command")
+        if phones.feature() is None:
+            die("the installed CARLOS has no phone conversion, so "
+                "--local-area-code has nothing to do; upgrade CARLOS first")
+        if not phones.valid_area_code(args.local_area_code):
+            die("--local-area-code: not an area code (three digits, first "
+                "2-9, and not a service code such as 911)")
     state = load_state(HOST.state_dir)
     refusal = require_resume_for_existing_state(
         state, args.resume, args.dry_run)
@@ -5046,6 +5333,25 @@ def _cmd_import_o19(argv) -> int:
         state, args.resume, etl_started(HOST.state_dir))
     if refusal:
         die(refusal)
+    # the area code belongs to the run, not to the invocation: a --resume
+    # that omits it continues with the recorded one, and one that names a
+    # different one is refused rather than guessed at. State holding no
+    # phase is not a run (a dry run or a failed start), so nothing carries.
+    phases = state.get("phases", {})
+    recorded_area = state.get("phone_area_code") if set(phases) - {"stage"} else None
+    if "phones" in phases:
+        # After dispatch, an omitted area code is itself a conversion
+        # decision. Older ledgers only recorded non-empty options.
+        recorded_area = phases["phones"].get("area_code", recorded_area)
+        if args.local_area_code and recorded_area is None:
+            die("Phone conversion started without an area code. Resume without --local-area-code.")
+    if (args.local_area_code and recorded_area
+            and args.local_area_code != recorded_area):
+        die("--local-area-code {0} differs from the {1} recorded when this "
+            "import started; resume with {1} (or without the option)"
+            .format(args.local_area_code, recorded_area))
+    if not args.local_area_code and recorded_area:
+        args.local_area_code = recorded_area
     if not args.dry_run:
         refusal = webapp_running_refusal()
         if refusal:
@@ -5063,6 +5369,14 @@ def _cmd_import_o19(argv) -> int:
     log("import-o19 (experimental) — manifest {0}, province {1}{2}".format(
         o19map_schema.SCHEMA_MAP_VERSION, ctx["province"],
         ", DEV TARGET" if ctx["dev_target"] else ""))
+    if (not args.dry_run and (args.local_area_code or state.get("phone_area_code"))
+            and ctx["state"].get("phone_area_code") != args.local_area_code):
+        # a three-digit area code is configuration, not PHI
+        if args.local_area_code:
+            ctx["state"]["phone_area_code"] = args.local_area_code
+        else:
+            ctx["state"].pop("phone_area_code", None)
+        save_state(ctx["state_dir"], ctx["state"])
 
     run_p0(ctx)
     if not args.dry_run:
@@ -5072,12 +5386,14 @@ def _cmd_import_o19(argv) -> int:
     if args.dry_run:
         from . import o19props
         o19props.run_props(ctx)  # report-only in dry-run (fragment flagged)
+        run_phones_dry_run(ctx)
         log("dry run complete — reports in {0}; nothing was written beyond "
             "the throwaway staging schema".format(ctx["state_dir"]))
         return int(report["exit_code"])
     run_p4(ctx)
     run_p5(ctx)
     run_p6(ctx)
+    run_phones(ctx)
     run_p7(ctx)
     log("import complete (experimental). Remaining operator steps:\n  "
         + "\n  ".join("{0}. {1}".format(i, step)

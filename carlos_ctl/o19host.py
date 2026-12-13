@@ -89,6 +89,11 @@ class Host(object):
         from .schema_contract import load
         return load("/usr/share/carlos-emr/schema", province)
 
+    def phone_conversion(self, mode: str, route: str, **kw) -> Dict:
+        """Launch the phone number conversion from the deployed webapp."""
+        from . import phones
+        return phones.run_conversion(mode, route, **kw)
+
     def import_schema_upgrade(self) -> int:
         """Apply packaged migrations after the importer proves no copy began."""
         from . import dbops

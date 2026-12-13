@@ -53,6 +53,7 @@ from .util import PROPERTIES, REINSTALL_HINT, STATE, die, log, need_root, run, w
 MARKER = os.path.join(STATE, ".install-incomplete")
 
 START_VETO = Path("/run/carlos-emr/.start-vetoed")
+CHART_FILTER_DEFAULTS = Path(util.SHARE, "disable-legacy-chart-filters.py")
 
 
 def _clear_start_veto() -> None:
@@ -559,6 +560,20 @@ def _report_drugref_seed() -> None:
              "dpkg-reconfigure carlos-emr-drugref does not overwrite populated databases.")
 
 
+def _apply_chart_filter_defaults() -> int:
+    # Older application packages do not ship this migration.
+    if not CHART_FILTER_DEFAULTS.is_file():
+        return 0
+    try:
+        return run([
+            sys.executable, str(CHART_FILTER_DEFAULTS), PROPERTIES,
+            os.path.join(STATE, ".legacy-chart-filters-disabled"),
+        ]).returncode
+    except OSError as exc:
+        warn(f"could not run the chart filter defaults migration: {exc}")
+        return 1
+
+
 def cmd_finish_install(argv) -> int:
     """Resume an installation that did not finish provisioning its database.
 
@@ -629,6 +644,7 @@ def cmd_finish_install(argv) -> int:
     # running and the site enabled, fails outright on a port it cannot bind.
     _free_front_door(s.bind_ip, boot)
     _required("init-config", config.cmd_init_config, [], note=note)
+    _required("the chart filter defaults migration", _apply_chart_filter_defaults, note=note)
     _required("db-apply-settings", dbops.cmd_db_apply_settings, [], note=note)
     _required("db-users", dbops.cmd_db_users, [], note=note)
 
