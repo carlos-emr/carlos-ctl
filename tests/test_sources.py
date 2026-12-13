@@ -385,13 +385,13 @@ class TestCompleteBackupSet(unittest.TestCase):
         self.assertEqual(args.dump_parts, ["main.sql", "myisam.sql"])
         self.assertEqual(args.documents_parts, ["full.tar", "increment.tar"])
 
-    def context(self, dump, state, *flags, assessment=False, debug=False):
+    def context(self, dump, state, *flags, assessment=False, accept_no_documents=True):
         properties = self.root / "oscar.properties"
         properties.write_text("billregion=ON\n")
+        documents = ["--accept", "no-documents"] if accept_no_documents else []
         args = o19import._parser("test", True).parse_args([
             "--dump", dump, "--properties", str(properties), "--skip-documents",
-            "--accept", "no-documents", "--dev-target", "--mariadb-arg=--no-defaults", *flags])
-        args.debug = debug
+            "--dev-target", "--mariadb-arg=--no-defaults", *documents, *flags])
         versions = {"carlos-ctl": "1.3.6", "carlos-emr": "2026.08.0-beta9"}
         with mock.patch.object(o19import.HOST, "is_packaged_host", return_value=False), \
                 mock.patch.object(o19import, "take_workspace_lock"), \
@@ -400,7 +400,7 @@ class TestCompleteBackupSet(unittest.TestCase):
 
     def test_preflight_trace_records_both_packages_and_retires_even_before_staging(self):
         state = self.root / "state"
-        self.context(self.dump("clinic.sql"), state, assessment=True, debug=True)
+        self.context(self.dump("clinic.sql"), state, "--debug", assessment=True)
         path = state / o19debug.FILENAME
         opened = json.loads(path.read_text())
         self.assertEqual((opened["mode"], opened["carlos_ctl_version"], opened["carlos_emr_version"]),
@@ -408,15 +408,16 @@ class TestCompleteBackupSet(unittest.TestCase):
         self.assertFalse((state / "state.json").exists())
         with mock.patch.object(o19import.time, "strftime", return_value="same-second"):
             self.assertIsNone(o19import.archive_state(str(state)))
-            self.context(str(self.root / "clinic.sql"), state, assessment=True, debug=True)
+            self.context(str(self.root / "clinic.sql"), state, "--debug", assessment=True)
             self.assertIsNone(o19import.archive_state(str(state)))
         self.assertFalse(path.exists())
         attempts = [json.loads(p.read_text())["attempt"] for p in state.glob(o19debug.FILENAME + ".completed-*")]
         self.assertEqual(len(set(attempts)), 2)
 
-    def preflighted_dump(self, state):
+    def preflighted_dump(self, state, *flags):
         dump = self.dump("clinic.sql")
-        ctx = self.context(dump, state, "--accept", "locked-notes", "--accept", "no-pre-backup")
+        ctx = self.context(dump, state, "--accept", "locked-notes", "--accept", "no-pre-backup",
+                           *flags)
         o19import.mark_done(str(state), ctx["state"], "preflight", verdict="go",
                             acknowledged=["B4-encrypted-notes"])
         return dump
@@ -436,10 +437,14 @@ class TestCompleteBackupSet(unittest.TestCase):
 
     def test_unchanged_resume_keeps_locked_notes_sign_off_even_when_restaging(self):
         state = self.root / "state"
-        dump = self.preflighted_dump(state)
+        dump = self.preflighted_dump(state, "--accept", "carry-credentials",
+                                     "--accept", "no-content-digests")
+        original = o19import.load_state(str(state))["accepted"]
         for flags in (("--resume",), ("--resume", "--restage")):
             with self.subTest(flags=flags):
-                self.assertIn("locked-notes", self.context(dump, state, *flags)["accepted"])
+                ctx = self.context(dump, state, *flags, accept_no_documents=False)
+                self.assertIn("locked-notes", ctx["accepted"])
+                self.assertEqual(ctx["accepted"], original)
 
     def test_replacement_dump_can_be_explicitly_accepted_when_restaging(self):
         state = self.root / "state"
@@ -448,6 +453,48 @@ class TestCompleteBackupSet(unittest.TestCase):
         ctx = self.context(dump, state, "--resume", "--restage", "--accept", "locked-notes")
         self.assertIn("locked-notes", ctx["accepted"])
         self.assertIn("locked-notes", o19import.load_state(str(state))["accepted"])
+
+    def test_accepting_replacement_notes_does_not_accept_credentials_or_transfer(self):
+        state = self.root / "state"
+        self.preflighted_dump(state, "--accept", "carry-credentials",
+                              "--accept", "content-transfer", "--accept", "no-content-digests")
+        dump = self.dump("clinic.sql", value="replacement")
+        ctx = self.context(dump, state, "--resume", "--restage", "--accept", "locked-notes")
+        db = FakeDb(base_tables(ServiceClient=1, ServiceAccessToken=2),
+                    where_counts={("casemgmt_note", "locked = '1'"): 11})
+        report = o19_preflight.run_checks(db, properties=clean_props(), accepted=ctx["accepted"])
+        self.assertEqual(report["required_accepts"], ["carry-credentials"])
+        self.assertIn("B4-encrypted-notes", report["acknowledged"])
+        mismatch = {"status": "compared", "summary": "mismatch",
+                    "failed": [["casemgmt_note", "different values"]]}
+        self.assertIn("--accept content-transfer",
+                      o19import.content_transfer_refusal(mismatch, ctx["accepted"]))
+        self.assertIn("--accept no-content-digests",
+                      o19import.content_transfer_refusal({"status": "absent"}, ctx["accepted"]))
+        self.assertEqual(o19import.load_state(str(state))["accepted"],
+                         ["locked-notes", "no-documents", "no-pre-backup"])
+
+    def test_changing_only_the_digests_expires_only_transfer_sign_offs(self):
+        state = self.root / "state"
+        digests = self.root / "digests.json"
+        digests.write_text("{}")
+        dump = self.preflighted_dump(state, "--o19-digests", str(digests),
+                                     "--accept", "content-transfer", "--accept", "no-content-digests")
+        ctx = self.context(dump, state, "--resume", "--restage", accept_no_documents=False)
+        self.assertEqual(ctx["accepted"], ["locked-notes", "no-documents", "no-pre-backup"])
+
+    def test_refused_restage_keeps_original_sign_offs_and_digests(self):
+        state = self.root / "state"
+        digests = self.root / "digests.json"
+        digests.write_text("{}")
+        self.preflighted_dump(state, "--o19-digests", str(digests))
+        original = o19import.load_state(str(state))
+        dump = self.dump("clinic.sql", value="replacement")
+        with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            self.context(dump, state, "--resume", "--restage", accept_no_documents=False)
+        self.assertIn("--accept no-documents", err.getvalue())
+        self.assertEqual(o19import.load_state(str(state)), original)
+        self.assertEqual((state / o19import.DIGESTS_SNAPSHOT).read_bytes(), digests.read_bytes())
 
     def test_only_accepted_durable_source_sets_retire_older_siblings(self):
         state = self.root / "state"

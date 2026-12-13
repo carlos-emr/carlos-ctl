@@ -981,9 +981,16 @@ with the reason instead of compared). The report records each sign-off.
 keeps those decisions for the same inputs. Changing the backup set or
 properties with
 .B \-\-restage
-clears the previous locked-notes sign-off. Review any locked notes with
-the clinic again before passing
+clears all previous sign-offs except
+.BR no-pre-backup ,
+which concerns the target host. Review the new findings with the clinic
+and repeat each applicable
+.BR \-\-accept .
+In particular, review any locked notes in the replacement before passing
 .BR "\-\-accept locked-notes" .
+Changing only the clinic's content digests clears the
+.BR content-transfer " and " no-content-digests
+sign-offs.
 .RE
 .TP
 .B o19-preflight (experimental)

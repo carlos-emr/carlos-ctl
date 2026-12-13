@@ -3853,8 +3853,10 @@ def _parser(prog: str, import_mode: bool) -> argparse.ArgumentParser:
                              "carlos-emr's manifest inlined -- for copying "
                              "to the OSCAR 19 server, and do nothing else")
     ap.add_argument("--restage", action="store_true",
-                    help="drop and re-restore the staging schema (also "
-                         "clears the recorded preflight verdict)")
+                    help="drop and re-restore the staging schema and clear "
+                         "the recorded preflight verdict"
+                         + (". A different backup set or properties file "
+                            "requires fresh sign-offs" if import_mode else ""))
     ap.add_argument("--mariadb-arg", action="append", default=None,
                     metavar="ARG",
                     help="DEV ONLY: override the mariadb client argv "
@@ -4619,12 +4621,10 @@ def _make_ctx(args, import_mode: bool,
     if real_run and recorded_sources and recorded_sources != inputs.get("sources_sha256"):
         if not getattr(args, "restage", False) or etl_started(state_dir):
             die("the complete backup set or properties differ from this run's recorded inputs. Resume with the original inputs; before ETL starts, --restage may select another complete set. After ETL starts, restore the pre-import snapshot")
-        # Only a fresh clinic decision covers the replacement's locked notes.
-        # Drop the old sign-off before saving the new source hash, even if
-        # the import stops before staging and resumes again.
-        locked_notes = o19_preflight.LOCKED_NOTES_ACCEPT
-        if locked_notes in accepted and locked_notes not in args.accept:
-            accepted.remove(locked_notes)
+        # Only the rollback decision belongs to the target host. Require
+        # fresh sign-offs for the replacement data before saving its hash,
+        # or a later --resume would treat the old decisions as current.
+        accepted = [a for a in accepted if a == "no-pre-backup" or a in args.accept]
     contract = None
     if import_mode and not dev_target and HOST.is_packaged_host():
         try:
@@ -4637,6 +4637,14 @@ def _make_ctx(args, import_mode: bool,
     if real_run and contract_refresh and (not getattr(args, "resume", False)
                                          or etl_started(state_dir)):
         die("the application's target schema contract changed during this import; restore the original packages to finish, or restore the pre-import snapshot")
+    # Check the current no-documents decision before a restage can retire
+    # the previous run's digest snapshot.
+    refusal = documents_refusal(
+        bool(getattr(args, "skip_documents", False)), accepted,
+        inputs["documents"], import_mode,
+        bool(getattr(args, "cleanup", False)))
+    if refusal:
+        die(refusal)
     # An assessment records nothing and persists no sign-off, so it also
     # takes no copy and binds nothing: it reads the operator's file as
     # given, and cannot overwrite a real run's snapshot.
@@ -4645,15 +4653,20 @@ def _make_ctx(args, import_mode: bool,
         settled = resolve_digests(inputs, state_dir,
                                   bool(getattr(args, "restage", False)))
         digests_sha = settled["sha256"]
+        recorded_digests = state.get("inputs", {}).get("digests_sha256")
         refusal = digests_change_refusal(
-            state.get("inputs", {}).get("digests_sha256"), digests_sha,
-            bool(getattr(args, "restage", False)))
+            recorded_digests, digests_sha, bool(getattr(args, "restage", False)))
         if refusal:
             # the run's own copy stays where it is: the candidate that
             # was refused must not be what destroyed the evidence
             if settled["incoming"]:
                 os.unlink(settled["incoming"])
             die(refusal)
+        # The clinic's measurements are separate from sources_sha256.
+        # A different comparison needs its own decision even for the same dump.
+        if recorded_digests != digests_sha:
+            accepted = [a for a in accepted if a in args.accept
+                        or a not in ("content-transfer", "no-content-digests")]
         if settled["incoming"]:
             inputs["digests"] = commit_digests(settled["incoming"],
                                                state_dir)
@@ -4670,14 +4683,6 @@ def _make_ctx(args, import_mode: bool,
                 "CARLOS would reject it too. Obtain a readable "
                 "oscar.properties from the clinic; nothing has been "
                 "staged or written.".format(inputs["properties"], exc))
-    # the merged set on purpose: a recorded no-documents sign-off
-    # survives --resume
-    refusal = documents_refusal(
-        bool(getattr(args, "skip_documents", False)), accepted,
-        inputs["documents"], import_mode,
-        bool(getattr(args, "cleanup", False)))
-    if refusal:
-        die(refusal)
 
     if not getattr(args, "dry_run", False) and import_mode:
         # sign-offs persist only from a real run: a dry run's --accept is
