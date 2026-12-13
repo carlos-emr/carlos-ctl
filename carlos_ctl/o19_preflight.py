@@ -42,9 +42,11 @@ carry-credentials (B9 — live OAuth consumer secrets or signing keys the
 copy would carry verbatim; rotate or verify them before go-live),
 charset-repair (apply a lossless repair per value),
 keep-unrepairable-text (carry the source text when a repair cannot be
-verified), and appointment-status-codes (carry a clinic's own meaning for
+verified), appointment-status-codes (carry a clinic's own meaning for
 a status code CARLOS defines, or a code differing from one only by
-letter case). The
+letter case), and locked-notes (B4 — CARLOS has no note lock, so the
+notes the source locked are readable by everyone who can read the chart;
+the flag and the old note password are copied unchanged). The
 remaining import-side sign-offs belong to phases this mode never runs.
 The JSON report (--json) is the machine contract.
 
@@ -2682,9 +2684,13 @@ KEEP_UNREPAIRABLE_TEXT = "keep-unrepairable-text"
 #: the blocker classes an assessment can acknowledge (a subset of the
 #: import verb's --accept classes; a typo must not read as "accepted")
 APPOINTMENT_STATUS_ACCEPT = "appointment-status-codes"
+#: B4: the clinic accepts that CARLOS shows locked OSCAR notes to every
+#: reader of the chart (it has no note lock) and imports them anyway
+LOCKED_NOTES_ACCEPT = "locked-notes"
 ACCEPT_IDS = ("archived-forms", "unknown-as-archive", "olis-gone",
               "dropped-columns", "carry-credentials", "charset-repair",
-              KEEP_UNREPAIRABLE_TEXT, APPOINTMENT_STATUS_ACCEPT)
+              KEEP_UNREPAIRABLE_TEXT, APPOINTMENT_STATUS_ACCEPT,
+              LOCKED_NOTES_ACCEPT)
 #: copy-class tables whose rows are live credentials (OAuth consumer
 #: secrets, signing keys); mirrors o19map_schema.CREDENTIAL_TABLES
 CREDENTIAL_TABLES = ("ServiceClient", "ServiceAccessToken", "oscarKeys", "publicKeys")
@@ -3826,9 +3832,17 @@ def check_locked_notes(c):
             "B4-encrypted-notes", BLOCKER,
             "{0} locked casemgmt note(s)"
             .format(locked_notes),
-            "OSCAR note access restrictions need a supported CARLOS mapping "
-            "before these notes can be imported. A password value alone "
-            "does not establish encryption. No --accept flag exists for this."))
+            "CARLOS cannot lock a note: it has no note password or unlock "
+            "step, and most chart screens show the text of these notes to "
+            "everyone who can read the patient's notes (OSCAR hid it "
+            "behind the note's password). The import copies each note, its "
+            "locked flag and its old password unchanged. The password is "
+            "plain text in the source and CARLOS never reads it. Accept "
+            "only after the clinic has agreed that, from cutover, staff "
+            "who can read these charts can read these notes. The notes are "
+            "not encrypted, so none is lost. A password value alone does "
+            "not establish encryption.",
+            accept=LOCKED_NOTES_ACCEPT, data={"locked_notes": locked_notes}))
     return locked_notes
 
 
