@@ -1041,7 +1041,7 @@ def rtl_current(rows: Sequence[Sequence[str]]) -> bool:
 
 def verify_role_checks(query: Callable, dst_schema: str,
                        admin_provider_no: Optional[str],
-                       seed_floor: int
+                       seed_floor: int, report: Optional[Callable[[str], None]] = None
                        ) -> Tuple[List[str], List[str], List[str], List[str]]:
     """(ok_lines, problems, advisories, private_lines) for P7.
 
@@ -1113,13 +1113,17 @@ def verify_role_checks(query: Callable, dst_schema: str,
 
     if n(enabled_facility_count_sql(dst_schema)):
         ok.append("an enabled Facility exists")
+        if o19map_schema.clinic_settings_supported():
+            expected = clinic_settings(query, dst_schema)
+            failures = clinic_settings_problems(query, dst_schema, expected)
+            if failures:
+                problems.extend(failures)
+            else:
+                ok.append("clinic settings match the imported facilities")
+                if report is not None:
+                    report("verified clinic settings: " + clinic_settings_summary(expected))
     else:
         problems.append("no enabled Facility (login cannot set a facility)")
-    if o19map_schema.clinic_settings_supported():
-        if clinic_settings_match(query, dst_schema, clinic_settings(query, dst_schema)):
-            ok.append("clinic settings match the imported facilities")
-        else:
-            problems.append("clinic settings do not match the imported facilities")
     if n(clinic_count_sql(dst_schema)):
         ok.append("clinic row present")
     else:
@@ -1570,19 +1574,35 @@ def clinic_settings(query: Callable, dst: str) -> Dict[str, str]:
     return dict(zip(CLINIC_SETTINGS, [*flags, str(int(warning))]))
 
 
-def clinic_settings_match(query: Callable, dst: str, expected: Dict[str, str]) -> bool:
-    """Require all four keys and no stale duplicates, even on a resumed import."""
-    names = ", ".join(f"'{name}'" for name in CLINIC_SETTINGS)
-    rows = query(f"SELECT name, `value` FROM `{dst}`.SystemPreferences WHERE name IN ({names})")
-    return bool(expected) and {(name, value) for name, value in rows} == set(expected.items())
+def clinic_settings_summary(expected: Dict[str, str]) -> str:
+    return ", ".join(f"{name}={value}" for name, value in expected.items())
+
+
+def clinic_settings_problems(query: Callable, dst: str, expected: Dict[str, str]) -> List[str]:
+    """Check one row per key. Report only known names and facility-derived values."""
+    if not expected:
+        return ["no enabled Facility row to supply clinic settings"]
+    # Match using the column's collation and return the canonical key even
+    # when a stored name differs in case or carries trailing spaces.
+    keys = " UNION ALL ".join(f"SELECT '{name}' AS name" for name in CLINIC_SETTINGS)
+    rows = query(f"SELECT k.name, p.`value` FROM `{dst}`.SystemPreferences p "
+                 f"JOIN ({keys}) k ON p.name = k.name")
+    problems = []
+    for name, value in expected.items():
+        values = [stored for key, stored in rows if key == name]
+        if len(values) != 1:
+            problems.append(f"SystemPreferences: expected one row for {name}={value}, found {len(values)}")
+        elif values[0] != value:
+            problems.append(f"SystemPreferences: {name} differs from the imported facilities (expected {value})")
+    return problems
 
 
 def roles_clinic_settings(run: 'RolesRun') -> None:
     """Replace only the four install defaults, once per import.
 
-    SystemPreferences has no unique key on name. Update every matching row
-    and fill missing keys. A replay after any statement leaves timestamps
-    alone for values already written.
+    SystemPreferences has no unique key on name. Serialize the lookup and
+    insert even for absent keys. For each key keep the row CARLOS reads
+    (SystemPreferencesDaoImpl orders by updateDate, then id, descending).
     """
     if not o19map_schema.clinic_settings_supported() or run.ledger.get("clinic_settings"):
         return
@@ -1591,16 +1611,26 @@ def roles_clinic_settings(run: 'RolesRun') -> None:
     if not expected:
         die("roles: no enabled Facility row to supply clinic settings")
     table = f"`{run.dst}`.SystemPreferences"
+    # Each query opens a new client. Keep the InnoDB transaction and its
+    # write lock in one invocation so an error rolls back on disconnect.
+    statements = ["SET autocommit = 0", f"LOCK TABLES {table} WRITE"]
     for name, value in expected.items():
-        run.query(f"UPDATE {table} SET `value` = '{value}', updateDate = CURRENT_TIMESTAMP "
-                  f"WHERE name = '{name}' AND (`value` IS NULL OR BINARY `value` <> BINARY '{value}')")
-        run.query(f"INSERT INTO {table} (name, `value`, updateDate) "
-                  f"SELECT '{name}', '{value}', CURRENT_TIMESTAMP FROM DUAL "
-                  f"WHERE NOT EXISTS (SELECT 1 FROM {table} WHERE name = '{name}')")
-    if not clinic_settings_match(run.plain, run.dst, expected):
-        die("roles: clinic settings do not match the imported facilities")
-    run.report("roles: imported clinic settings: " + ", ".join(
-        f"{name}={value}" for name, value in expected.items()))
+        statements.extend([
+            f"SET @keep_id = (SELECT id FROM {table} WHERE name = '{name}' "
+            "ORDER BY updateDate DESC, id DESC LIMIT 1)",
+            f"DELETE FROM {table} WHERE name = '{name}' AND id <> @keep_id",
+            f"UPDATE {table} SET name = '{name}', `value` = '{value}', updateDate = CURRENT_TIMESTAMP "
+            f"WHERE id = @keep_id AND (BINARY name <> BINARY '{name}' "
+            f"OR `value` IS NULL OR BINARY `value` <> BINARY '{value}')",
+            f"INSERT INTO {table} (name, `value`, updateDate) "
+            f"SELECT '{name}', '{value}', CURRENT_TIMESTAMP FROM DUAL WHERE @keep_id IS NULL",
+        ])
+    statements.extend(["COMMIT", "UNLOCK TABLES"])
+    run.query(";\n".join(statements))
+    problems = clinic_settings_problems(run.plain, run.dst, expected)
+    if problems:
+        die("roles: " + "; ".join(problems))
+    run.report("roles: imported clinic settings: " + clinic_settings_summary(expected))
     run.mark("clinic_settings")
 
 

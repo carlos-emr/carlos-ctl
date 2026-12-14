@@ -17,7 +17,9 @@ import subprocess
 import tempfile
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -52,37 +54,83 @@ class TestO19Compatibility(unittest.TestCase):
                             text=True, capture_output=True, timeout=30, check=True)
         return o19import.batch_rows(cp.stdout)
 
-    def test_import_replaces_only_the_four_clinic_defaults_and_replays_cleanly(self):
+    def create_clinic_tables(self):
         self.q(f"""
             CREATE TABLE {self.dst}.Facility (disabled INT, enableDigitalSignatures INT,
                 enableGroupNotes INT, enableEncounterTime INT, rxInteractionWarningLevel INT);
             INSERT INTO {self.dst}.Facility VALUES (0,0,1,0,4), (0,0,0,1,2), (1,1,0,0,0);
             CREATE TABLE {self.dst}.SystemPreferences
-                (name VARCHAR(64), value TEXT, updateDate DATETIME);
-            INSERT INTO {self.dst}.SystemPreferences VALUES
-                ('enable_digital_signatures','true',NULL), ('enable_group_notes','false',NULL),
-                ('enable_group_notes',NULL,NULL), ('rx_interaction_warning_level','0',NULL),
-                ('unrelated','keep',NULL);
+                (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(40), value VARCHAR(255),
+                 updateDate DATETIME) ENGINE=InnoDB;
         """)
+
+    def clinic_run(self):
         ledger = {}
-        run = SimpleNamespace(plain=self.q, query=self.q, ledger=ledger, dst=self.dst,
-                              report=lambda line: None, mark=lambda key: ledger.update({key: True}))
-        read = f"SELECT name, value FROM {self.dst}.SystemPreferences ORDER BY name"
-        with patch.dict(o19roles.o19map_schema._DATA, format=6):
+        return SimpleNamespace(plain=self.q, query=o19import.make_etl_query(self.base),
+                               ledger=ledger, dst=self.dst, report=lambda line: None,
+                               mark=lambda key: ledger.update({key: True}))
+
+    @patch.dict(o19roles.o19map_schema._DATA, format=6)
+    def test_import_replaces_only_the_four_clinic_defaults_and_replays_cleanly(self):
+        self.create_clinic_tables()
+        table = f"{self.dst}.SystemPreferences"
+        self.q(f"""INSERT INTO {table} (name, value, updateDate) VALUES
+            ('enable_digital_signatures','true',NULL),
+            ('enable_group_notes','false','2026-01-01'), ('Enable_Group_Notes ',NULL,'2026-01-01'),
+            ('ENABLE_GROUP_NOTES','false',NULL), ('Rx_Interaction_Warning_Level','2',NULL),
+            ('unrelated','keep',NULL), ('unrelated','also keep',NULL)""")
+        run = self.clinic_run()
+        read = f"SELECT id, name, value FROM {table} ORDER BY id"
+        o19roles.roles_clinic_settings(run)
+        self.assertTrue(run.ledger["clinic_settings"])
+        self.assertEqual(self.q(read), [
+            ["1", "enable_digital_signatures", "false"], ["3", "enable_group_notes", "true"],
+            ["5", "rx_interaction_warning_level", "2"], ["6", "unrelated", "keep"],
+            ["7", "unrelated", "also keep"], ["8", "enable_encounter_time", "true"]])
+        # Simulate a crash after all writes but before persisting the mark.
+        self.q(f"UPDATE {table} SET updateDate = NULL")
+        run.ledger.clear()
+        o19roles.roles_clinic_settings(run)
+        self.assertEqual(self.q(f"SELECT COUNT(*), COUNT(updateDate) FROM {table}"), [["6", "0"]])
+        self.q(f"UPDATE {self.dst}.Facility SET rxInteractionWarningLevel=5 WHERE enableGroupNotes=1")
+        self.assertEqual(o19roles.clinic_settings(self.q, self.dst)["rx_interaction_warning_level"], "0")
+
+    @patch.dict(o19roles.o19map_schema._DATA, format=6)
+    def test_failed_clinic_insert_rolls_back_updates_and_duplicate_removal(self):
+        self.create_clinic_tables()
+        table = f"{self.dst}.SystemPreferences"
+        self.q(f"""INSERT INTO {table} (name, value) VALUES
+            ('Enable_Digital_Signatures','true'), ('enable_digital_signatures','true');
+            ALTER TABLE {table} ADD CHECK (name <> 'enable_encounter_time')""")
+        read = f"SELECT * FROM {table} ORDER BY id"
+        before = self.q(read)
+        run = self.clinic_run()
+        with self.assertRaises(o19etl.QueryError):
             o19roles.roles_clinic_settings(run)
-            self.assertTrue(ledger["clinic_settings"])
-            self.assertEqual(self.q(read), [
-                ["enable_digital_signatures", "false"], ["enable_encounter_time", "true"],
-                ["enable_group_notes", "true"], ["enable_group_notes", "true"],
-                ["rx_interaction_warning_level", "2"], ["unrelated", "keep"]])
-            # Simulate a crash after all writes but before persisting the mark.
-            self.q(f"UPDATE {self.dst}.SystemPreferences SET updateDate = NULL")
-            ledger.clear()
+        self.assertNotIn("clinic_settings", run.ledger)
+        self.assertEqual(self.q(read), before)
+
+    @patch.dict(o19roles.o19map_schema._DATA, format=6)
+    def test_overlapping_clinic_runs_fill_each_missing_preference_once(self):
+        self.create_clinic_tables()
+        start = Barrier(2, timeout=10)
+
+        def reconcile():
+            run = self.clinic_run()
+            start.wait()
             o19roles.roles_clinic_settings(run)
-            self.assertEqual(self.q(f"SELECT COUNT(*), COUNT(updateDate) FROM {self.dst}.SystemPreferences"),
-                             [["6", "0"]])
-            self.q(f"UPDATE {self.dst}.Facility SET rxInteractionWarningLevel=5 WHERE enableGroupNotes=1")
-            self.assertEqual(o19roles.clinic_settings(self.q, self.dst)["rx_interaction_warning_level"], "0")
+            return run.ledger["clinic_settings"]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            runs = [pool.submit(reconcile) for _ in range(2)]
+            self.assertTrue(all(job.result() for job in runs))
+        self.assertEqual(self.q(f"SELECT COUNT(*), COUNT(DISTINCT name) FROM {self.dst}.SystemPreferences"),
+                         [["4", "4"]])
+        # Even identical duplicates must fail verification under the table's collation.
+        self.q(f"INSERT INTO {self.dst}.SystemPreferences (name, value) VALUES ('Enable_Group_Notes', 'true')")
+        expected = o19roles.clinic_settings(self.q, self.dst)
+        self.assertEqual(o19roles.clinic_settings_problems(self.q, self.dst, expected),
+                         ["SystemPreferences: expected one row for enable_group_notes=true, found 2"])
 
     def test_transfer_digests_separate_distinct_stored_floats_with_the_same_display(self):
         columns = ["id", "dose"]

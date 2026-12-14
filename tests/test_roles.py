@@ -932,7 +932,8 @@ class TestVerifyRoleChecks(unittest.TestCase):
         legacy.start()
         self.addCleanup(legacy.stop)
 
-    def make_query(self, **over):
+    @staticmethod
+    def make_query(**over):
         answers = {
             "roles": [["doctor"], ["admin"], ["Triage Nurse"]],
             "admin_active": "2", "admin_grant": "1", "facility": "1",
@@ -957,10 +958,18 @@ class TestVerifyRoleChecks(unittest.TestCase):
                 return [[answers["admin_active"]]]
             if "p.objectName = '_admin'" in sql:
                 return [[answers["admin_grant"]]]
+            if "MAX(COALESCE(enableDigitalSignatures" in sql:
+                return [["0", "1", "1", "2"]]
+            if ".SystemPreferences" in sql:
+                return answers["settings"]
             if "Facility WHERE disabled = 0" in sql:
                 return [[answers["facility"]]]
             if ".clinic" in sql:
                 return [[answers["clinic"]]]
+            if ".program_info WHERE program_id = 0" in sql:
+                return [["1"]]
+            if ".demographic WHERE program_id <> 0" in sql:
+                return [["0"]]
             if "program WHERE name = 'OSCAR'" in sql:
                 return [[answers["program"]]]
             if "NOT EXISTS (SELECT 1 FROM `carlos`.program_provider" in sql:
@@ -986,20 +995,17 @@ class TestVerifyRoleChecks(unittest.TestCase):
             raise AssertionError("unexpected SQL: " + sql)
         return q
 
-    @mock.patch.object(o19map_schema, "clinic_settings_supported", return_value=True)
-    def test_verification_rejects_install_defaults_after_a_completed_copy(self, _supported):
-        other = self.make_query()
-
-        def query(sql):
-            if "MAX(COALESCE(enableDigitalSignatures" in sql:
-                return [["0", "1", "1", "2"]]
-            if ".SystemPreferences" in sql:
-                return [["enable_digital_signatures", "true"], ["enable_group_notes", "false"],
-                        ["enable_encounter_time", "false"], ["rx_interaction_warning_level", "0"]]
-            return other(sql)
-
-        _, problems, _, _ = o19roles.verify_role_checks(query, "carlos", "100001", 513)
-        self.assertEqual(problems, ["clinic settings do not match the imported facilities"])
+    @mock.patch.dict(o19map_schema._DATA, format=6)
+    def test_verification_rejects_install_defaults_after_a_completed_copy(self):
+        query = self.make_query(settings=[
+            ["enable_digital_signatures", "true"], ["enable_group_notes", "false"],
+            ["enable_encounter_time", "false"], ["rx_interaction_warning_level", "0"]])
+        ok, problems, _, _ = o19roles.verify_role_checks(query, "carlos", "100001", 513)
+        self.assertIn("every patient uses program index 0 (CARLOS)", ok)
+        self.assertEqual(len(problems), 4)
+        for key, value in (("enable_digital_signatures", "false"), ("enable_group_notes", "true"),
+                           ("enable_encounter_time", "true"), ("rx_interaction_warning_level", "2")):
+            self.assertTrue(any(key in line and f"expected {value}" in line for line in problems))
 
     def test_clean_target_passes_every_hard_check(self):
         ok, bad, adv, private = o19roles.verify_role_checks(
