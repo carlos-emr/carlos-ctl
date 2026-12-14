@@ -3138,6 +3138,38 @@ class TestVerifyPhaseFiles(unittest.TestCase):
             text = fh.read()
         self.assertIn("VERDICT", text)
 
+    @mock.patch.dict(o19map_schema._DATA, format=6)
+    def test_resume_reports_the_failing_clinic_key_then_all_verified_values(self):
+        from carlos_ctl import o19roles
+        from tests.test_roles import TestVerifyRoleChecks
+
+        ctx = self._ctx()
+        ctx["state"]["phases"]["etl"] = {"status": "done"}
+        settings = [["enable_digital_signatures", "false"], ["enable_group_notes", "true"],
+                    ["enable_encounter_time", "true"], ["rx_interaction_warning_level", "unexpected text"]]
+        role_query = TestVerifyRoleChecks.make_query(settings=settings)
+
+        def check_roles(query, *args):
+            return self._checks(role_query, *args)
+
+        with mock.patch.object(o19roles, "verify_role_checks", check_roles):
+            with self.assertRaises(SystemExit):
+                o19import.run_p7(ctx)
+            self.assertFalse(o19import.phase_done(ctx["state"], "verify"))
+            for name in ("verify-problems.txt", "import-report.txt", "import-report.json"):
+                text = Path(self.state_dir, name).read_text()
+                self.assertIn("rx_interaction_warning_level", text)
+                self.assertIn("expected 2", text)
+                self.assertNotIn("unexpected text", text)
+                self.assertNotIn("verified clinic settings", text)
+            settings[-1][1] = "2"
+            o19import.run_p7(ctx)
+        self.assertTrue(o19import.phase_done(ctx["state"], "verify"))
+        for name in ("import-report.txt", "import-report.json"):
+            text = Path(self.state_dir, name).read_text()
+            for key, value in settings:
+                self.assertIn(f"{key}={value}", text)
+
     def test_a_one_sided_claim_header_is_not_reported_as_a_match(self):
         # the claim header present in the target but absent from
         # staging: the run records that it cannot compare. Zeroing both

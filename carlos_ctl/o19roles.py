@@ -1041,7 +1041,7 @@ def rtl_current(rows: Sequence[Sequence[str]]) -> bool:
 
 def verify_role_checks(query: Callable, dst_schema: str,
                        admin_provider_no: Optional[str],
-                       seed_floor: int
+                       seed_floor: int, report: Optional[Callable[[str], None]] = None
                        ) -> Tuple[List[str], List[str], List[str], List[str]]:
     """(ok_lines, problems, advisories, private_lines) for P7.
 
@@ -1113,6 +1113,15 @@ def verify_role_checks(query: Callable, dst_schema: str,
 
     if n(enabled_facility_count_sql(dst_schema)):
         ok.append("an enabled Facility exists")
+        if o19map_schema.clinic_settings_supported():
+            expected = clinic_settings(query, dst_schema)
+            failures = clinic_settings_problems(query, dst_schema, expected)
+            if failures:
+                problems.extend(failures)
+            else:
+                ok.append("clinic settings match the imported facilities")
+                if report is not None:
+                    report("verified clinic settings: " + clinic_settings_summary(expected))
     else:
         problems.append("no enabled Facility (login cannot set a facility)")
     if n(clinic_count_sql(dst_schema)):
@@ -1539,6 +1548,90 @@ def roles_facility_links(run: 'RolesRun') -> None:
                    "{1} this run)".format(appended["provider_facility"],
                                           added))
         mark("facility_links")
+
+
+# V1.0.59.79 ran on the install seed. P4 replaces Facility, so derive the
+# same clinic-wide values from the copied rows, excluding disabled sites.
+# The import requires at least one enabled row before it starts copying.
+CLINIC_SETTINGS = (
+    "enable_digital_signatures", "enable_group_notes",
+    "enable_encounter_time", "rx_interaction_warning_level",
+)
+
+
+def clinic_settings(query: Callable, dst: str) -> Dict[str, str]:
+    """Match the Flyway MAX of each flag and lowest valid warning level."""
+    rows = query(
+        "SELECT MAX(COALESCE(enableDigitalSignatures, 0)), "
+        "MAX(COALESCE(enableGroupNotes, 0)), MAX(COALESCE(enableEncounterTime, 0)), "
+        "MIN(CASE WHEN rxInteractionWarningLevel BETWEEN 0 AND 4 "
+        "THEN rxInteractionWarningLevel ELSE 0 END) "
+        f"FROM `{dst}`.Facility WHERE disabled = 0 HAVING COUNT(*) > 0")
+    if not rows:
+        return {}
+    signatures, groups, encounter, warning = rows[0]
+    flags = ["true" if int(v) else "false" for v in (signatures, groups, encounter)]
+    return dict(zip(CLINIC_SETTINGS, [*flags, str(int(warning))]))
+
+
+def clinic_settings_summary(expected: Dict[str, str]) -> str:
+    return ", ".join(f"{name}={value}" for name, value in expected.items())
+
+
+def clinic_settings_problems(query: Callable, dst: str, expected: Dict[str, str]) -> List[str]:
+    """Check one row per key. Report only known names and facility-derived values."""
+    if not expected:
+        return ["no enabled Facility row to supply clinic settings"]
+    # Match using the column's collation and return the canonical key even
+    # when a stored name differs in case or carries trailing spaces.
+    keys = " UNION ALL ".join(f"SELECT '{name}' AS name" for name in CLINIC_SETTINGS)
+    rows = query(f"SELECT k.name, p.`value` FROM `{dst}`.SystemPreferences p "
+                 f"JOIN ({keys}) k ON p.name = k.name")
+    problems = []
+    for name, value in expected.items():
+        values = [stored for key, stored in rows if key == name]
+        if len(values) != 1:
+            problems.append(f"SystemPreferences: expected one row for {name}={value}, found {len(values)}")
+        elif values[0] != value:
+            problems.append(f"SystemPreferences: {name} differs from the imported facilities (expected {value})")
+    return problems
+
+
+def roles_clinic_settings(run: 'RolesRun') -> None:
+    """Replace only the four install defaults, once per import.
+
+    SystemPreferences has no unique key on name. Serialize the lookup and
+    insert even for absent keys. For each key keep the row CARLOS reads
+    (SystemPreferencesDaoImpl orders by updateDate, then id, descending).
+    """
+    if not o19map_schema.clinic_settings_supported() or run.ledger.get("clinic_settings"):
+        return
+    from .util import die
+    expected = clinic_settings(run.plain, run.dst)
+    if not expected:
+        die("roles: no enabled Facility row to supply clinic settings")
+    table = f"`{run.dst}`.SystemPreferences"
+    # Each query opens a new client. Keep the InnoDB transaction and its
+    # write lock in one invocation so an error rolls back on disconnect.
+    statements = ["SET autocommit = 0", f"LOCK TABLES {table} WRITE"]
+    for name, value in expected.items():
+        statements.extend([
+            f"SET @keep_id = (SELECT id FROM {table} WHERE name = '{name}' "
+            "ORDER BY updateDate DESC, id DESC LIMIT 1)",
+            f"DELETE FROM {table} WHERE name = '{name}' AND id <> @keep_id",
+            f"UPDATE {table} SET name = '{name}', `value` = '{value}', updateDate = CURRENT_TIMESTAMP "
+            f"WHERE id = @keep_id AND (BINARY name <> BINARY '{name}' "
+            f"OR `value` IS NULL OR BINARY `value` <> BINARY '{value}')",
+            f"INSERT INTO {table} (name, `value`, updateDate) "
+            f"SELECT '{name}', '{value}', CURRENT_TIMESTAMP FROM DUAL WHERE @keep_id IS NULL",
+        ])
+    statements.extend(["COMMIT", "UNLOCK TABLES"])
+    run.query(";\n".join(statements))
+    problems = clinic_settings_problems(run.plain, run.dst, expected)
+    if problems:
+        die("roles: " + "; ".join(problems))
+    run.report("roles: imported clinic settings: " + clinic_settings_summary(expected))
+    run.mark("clinic_settings")
 
 
 def roles_normalise_activeyn(run: 'RolesRun') -> None:
@@ -2483,6 +2576,7 @@ def run_roles(ctx, progress: Dict, save: Callable[[], None]) -> None:
     roles_append_carlos_roles(run)
     roles_align_role_spelling(run)
     roles_facility_links(run)
+    roles_clinic_settings(run)
     # activeyn before program: a membership's role_id follows the
     # provider's ACTIVE role, so it must be normalised first
     roles_normalise_activeyn(run)

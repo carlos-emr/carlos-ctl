@@ -1,8 +1,8 @@
 {
- "format": 4,
+ "format": 6,
  "kind": "o19map-schema",
  "generator": "scripts/migration/o19/generate_manifests.py",
- "SCHEMA_MAP_VERSION": "o19map-9+be2bc4fd",
+ "SCHEMA_MAP_VERSION": "o19map-10+708182f9",
  "O19_PROFILE": "on",
  "O19_SOURCE_COMMIT": "a7900d569d3faf741993e5e1da8c14021bbefede",
  "TABLES": {
@@ -2678,8 +2678,12 @@
     "newsletter",
     "anonymous",
     "lastUpdateUser",
-    "lastUpdateDate"
+    "lastUpdateDate",
+    "program_id"
    ],
+   "value_exprs": {
+    "program_id": "0"
+   },
    "charset_scan": [
     "last_name",
     "first_name",
@@ -13999,7 +14003,8 @@
    "id",
    "message",
    "creationDate",
-   "expiryDate"
+   "expiryDate",
+   "site_id"
   ],
   "access_type": [
    "access_id",
@@ -15047,7 +15052,8 @@
    "gender",
    "pref_name",
    "cds_identity_hin",
-   "cds_identity_issuer"
+   "cds_identity_issuer",
+   "program_id"
   ],
   "demographicArchive": [
    "id",
@@ -15423,7 +15429,8 @@
    "form_data",
    "showLatestFormOnly",
    "patient_independent",
-   "roleType"
+   "roleType",
+   "replaced_by_fdid"
   ],
   "eform_groups": [
    "id",
@@ -23351,7 +23358,8 @@
    "sub_decision_maker",
    "emergency_contact",
    "notes",
-   "deleted"
+   "deleted",
+   "reciprocal_pair_id"
   ],
   "remoteAttachments": [
    "id",
@@ -24127,12 +24135,10 @@
    "uniqueyn"
   ],
   "appointment": [
-   "demographic_no",
-   "program_id"
+   "demographic_no"
   ],
   "appointmentArchive": [
-   "demographic_no",
-   "program_id"
+   "demographic_no"
   ],
   "appointmentType": [
    "duration"
@@ -24208,9 +24214,6 @@
   ],
   "client_image": [
    "demographic_no"
-  ],
-  "client_referral": [
-   "temporary_admission_flag"
   ],
   "clinic_location": [
    "clinic_no"
@@ -25521,17 +25524,6 @@
   "program_access": [
    "all_roles"
   ],
-  "program_client_restriction": [
-   "demographic_no",
-   "is_enabled",
-   "program_id"
-  ],
-  "program_functional_user": [
-   "user_type_id"
-  ],
-  "program_queue": [
-   "temporary_admission_flag"
-  ],
   "providerLabRouting": [
    "lab_no"
   ],
@@ -25595,16 +25587,6 @@
   ],
   "tickler_category": [
    "active"
-  ],
-  "vacancy_client_match": [
-   "client_id",
-   "contact_attempts",
-   "form_id",
-   "match_percent",
-   "vacancy_id"
-  ],
-  "vacancy_template": [
-   "ACTIVE"
   ],
   "waitingList": [
    "demographic_no",
@@ -25894,9 +25876,112 @@
    "h"
   ]
  },
+ "PHONE_CONVERSION": {
+  "version": 1,
+  "archive_table": "phone_number_original",
+  "contact_columns": {
+   "demographic": [
+    "phone",
+    "phone2"
+   ],
+   "provider": [
+    "phone",
+    "work_phone"
+   ],
+   "clinic": [
+    "clinic_phone",
+    "clinic_fax"
+   ],
+   "site": [
+    "phone",
+    "fax"
+   ],
+   "Contact": [
+    "residencePhone",
+    "cellPhone",
+    "workPhone",
+    "fax",
+    "workPhoneExtension"
+   ],
+   "professionalSpecialists": [
+    "phone",
+    "fax",
+    "privatePhoneNumber",
+    "cellPhoneNumber",
+    "pagerNumber"
+   ],
+   "pharmacyInfo": [
+    "phone1",
+    "phone2",
+    "fax"
+   ],
+   "billingreferral": [
+    "phone",
+    "fax"
+   ],
+   "billing_on_3rdPartyAddress": [
+    "telephone",
+    "fax"
+   ],
+   "Institution": [
+    "phone",
+    "fax"
+   ]
+  },
+  "contact_keys": {
+   "demographicExt": [
+    "demo_cell",
+    "hPhoneExt",
+    "wPhoneExt"
+   ],
+   "property": [
+    "rxPhone",
+    "faxnumber",
+    "appointmentCardPhone",
+    "appointmentCardFax",
+    "pref.fax",
+    "APPT_CARD_PHONE",
+    "APPT_CARD_FAX"
+   ]
+  },
+  "whole_columns": {
+   "provider": [
+    "comments"
+   ],
+   "clinic": [
+    "clinic_delim_phone",
+    "clinic_delim_fax"
+   ]
+  },
+  "notes_columns": {
+   "Contact": [
+    "note"
+   ],
+   "professionalSpecialists": [
+    "annotation"
+   ],
+   "pharmacyInfo": [
+    "notes"
+   ],
+   "Institution": [
+    "annotation"
+   ]
+  },
+  "notes_keys": {
+   "demographicExt": [
+    "phoneComment"
+   ]
+  },
+  "added_row_keys": {
+   "demographicExt": [
+    "phone_preference",
+    "phoneComment"
+   ]
+  }
+ },
  "PROFILES": {
   "bc": {
-   "SCHEMA_MAP_VERSION": "o19map-9+958f564b",
+   "SCHEMA_MAP_VERSION": "o19map-10+b3a61e82",
    "O19_PROFILE": "bc",
    "TABLES": {
     "AppDefinition": {
@@ -28543,8 +28628,12 @@
       "newsletter",
       "anonymous",
       "lastUpdateUser",
-      "lastUpdateDate"
+      "lastUpdateDate",
+      "program_id"
      ],
+     "value_exprs": {
+      "program_id": "0"
+     },
      "charset_scan": [
       "last_name",
       "first_name",
@@ -45182,7 +45271,8 @@
      "id",
      "message",
      "creationDate",
-     "expiryDate"
+     "expiryDate",
+     "site_id"
     ],
     "access_type": [
      "access_id",
@@ -46195,7 +46285,8 @@
      "gender",
      "pref_name",
      "cds_identity_hin",
-     "cds_identity_issuer"
+     "cds_identity_issuer",
+     "program_id"
     ],
     "demographicArchive": [
      "id",
@@ -46571,7 +46662,8 @@
      "form_data",
      "showLatestFormOnly",
      "patient_independent",
-     "roleType"
+     "roleType",
+     "replaced_by_fdid"
     ],
     "eform_groups": [
      "id",
@@ -58637,7 +58729,8 @@
      "sub_decision_maker",
      "emergency_contact",
      "notes",
-     "deleted"
+     "deleted",
+     "reciprocal_pair_id"
     ],
     "remoteAttachments": [
      "id",
@@ -59498,12 +59591,10 @@
      "uniqueyn"
     ],
     "appointment": [
-     "demographic_no",
-     "program_id"
+     "demographic_no"
     ],
     "appointmentArchive": [
-     "demographic_no",
-     "program_id"
+     "demographic_no"
     ],
     "appointmentType": [
      "duration"
@@ -59556,7 +59647,6 @@
      "demographic_no"
     ],
     "billingmaster": [
-     "appointment_no",
      "billing_no",
      "billingmaster_no",
      "demographic_no",
@@ -59586,9 +59676,6 @@
     ],
     "client_image": [
      "demographic_no"
-    ],
-    "client_referral": [
-     "temporary_admission_flag"
     ],
     "clinic_location": [
      "clinic_no"
@@ -60923,17 +61010,6 @@
     "program_access": [
      "all_roles"
     ],
-    "program_client_restriction": [
-     "demographic_no",
-     "is_enabled",
-     "program_id"
-    ],
-    "program_functional_user": [
-     "user_type_id"
-    ],
-    "program_queue": [
-     "temporary_admission_flag"
-    ],
     "providerLabRouting": [
      "lab_no"
     ],
@@ -61001,16 +61077,6 @@
     ],
     "tickler_category": [
      "active"
-    ],
-    "vacancy_client_match": [
-     "client_id",
-     "contact_attempts",
-     "form_id",
-     "match_percent",
-     "vacancy_id"
-    ],
-    "vacancy_template": [
-     "ACTIVE"
     ],
     "waitingList": [
      "demographic_no",

@@ -3640,7 +3640,7 @@ def run_p7(ctx) -> None:
     progress = o19etl.load_progress(ctx["state_dir"])
     r_ok, r_bad, r_adv, r_private = o19roles.verify_role_checks(
         query, dst, progress.get("admin_provider_no"),
-        o19map_schema.SEED_ROW_COUNTS.get("secObjPrivilege", 0))
+        o19map_schema.SEED_ROW_COUNTS.get("secObjPrivilege", 0), lines.append)
     lines.append("roles/privileges: {0} check(s) passed".format(len(r_ok)))
     problems.extend(r_bad)
     # the roles post-step already wrote this file (activated assignments);

@@ -75,7 +75,7 @@ import subprocess
 import sys
 
 # === BEGIN GENERATED DATA (generate_manifests.py) ===
-SCHEMA_MAP_VERSION = 'o19map-9+0131dee7'
+SCHEMA_MAP_VERSION = 'o19map-10+708182f9'
 O19_PROFILE = 'on'
 SUPPORTED_PROVINCES = ['on', 'bc']
 REQUIRED_TABLES = [
@@ -808,6 +808,7 @@ DROPPED_PROP_KEYS = [
     'HELP_SEARCH_URL',
     'HL7_A04_TRANSPORT_ADDR',
     'HL7_A04_TRANSPORT_PORT',
+    'NEW_BC_TELEPLAN',
     'OMD_HRM_AUTH_KEY_FILENAME',
     'OMD_HRM_IP',
     'OMD_HRM_PORT',
@@ -984,7 +985,7 @@ APPOINTMENT_STATUS_RULES = {
     'carlos_added': ['f', 'h'],
 }
 PROFILE_BC = {
-    'SCHEMA_MAP_VERSION': 'o19map-9+2ef3b4d0',
+    'SCHEMA_MAP_VERSION': 'o19map-10+b3a61e82',
     'O19_PROFILE': 'bc',
     'PATIENT_DATA_TABLES': [
         'DrugDispensing',

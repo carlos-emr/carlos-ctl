@@ -44,7 +44,12 @@ _DEFAULT_PROFILE = dict((n, globals()[n]) for n in _PROFILE_NAMES)
 
 def clinical_defaults_supported():
     """Whether the destination uses membership-independent chart access."""
-    return _DATA["format"] == 5
+    return _DATA["format"] >= 5
+
+
+def clinic_settings_supported():
+    """Whether the destination reads the four clinic flags from SystemPreferences."""
+    return _DATA["format"] >= 6
 
 
 def bind(province):
