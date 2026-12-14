@@ -222,7 +222,7 @@ class RunRolesBase(unittest.TestCase):
 
     """Shared fixture: a recording fake database and a temp workspace."""
     def setUp(self):
-        legacy = mock.patch.object(o19map_schema, "clinical_defaults_supported", return_value=False)
+        legacy = mock.patch.dict(o19map_schema._DATA, format=4)
         legacy.start()
         self.addCleanup(legacy.stop)
         self.state_dir = tempfile.mkdtemp(prefix="o19roles-test-")
@@ -300,10 +300,34 @@ class TestEveryWriteIsIdempotent(RunRolesBase):
 class TestCleanRun(RunRolesBase):
 
     """One complete roles run, asserted on its writes and its report."""
+    @mock.patch.object(o19map_schema, "clinic_settings_supported", return_value=True)
+    def test_clinic_settings_mark_only_after_replay_and_readback(self, _supported):
+        class ClinicDb(FakeDb):
+            def plain(self, sql, db=None):
+                if "MAX(COALESCE(enableDigitalSignatures" in sql:
+                    return [["0", "1", "1", "2"]]
+                if ".SystemPreferences" in sql:
+                    return [["enable_digital_signatures", "false"], ["enable_group_notes", "true"],
+                            ["enable_encounter_time", "true"], ["rx_interaction_warning_level", "2"]]
+                return super().plain(sql, db)
+
+        progress = {"tables": {}}
+        db = ClinicDb(fail_on="enable_encounter_time")
+        with self.assertRaises(o19etl.QueryError):
+            self.run_roles(db, progress)
+        self.assertNotIn("clinic_settings", progress["roles"])
+        self.run_roles(db, progress)
+        self.assertTrue(progress["roles"]["clinic_settings"])
+        db.writes.clear()
+        self.run_roles(db, progress)
+        self.assertFalse(any("SystemPreferences" in sql for sql in db.writes))
+
     def test_every_step_marks_and_the_ledger_records_twinless_counts(self):
         db = FakeDb()
         progress, saves = self.run_roles(db)
         ledger = progress["roles"]
+        self.assertNotIn("clinic_settings", ledger)
+        self.assertFalse(any("SystemPreferences" in sql for sql in db.writes))
         for key in ("roles_appended", "facility_links", "activeyn", "program",
                     "backfill", "diff", "property_pruned", "prevention_types",
                     "rtl"):

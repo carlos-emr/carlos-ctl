@@ -1115,6 +1115,11 @@ def verify_role_checks(query: Callable, dst_schema: str,
         ok.append("an enabled Facility exists")
     else:
         problems.append("no enabled Facility (login cannot set a facility)")
+    if o19map_schema.clinic_settings_supported():
+        if clinic_settings_match(query, dst_schema, clinic_settings(query, dst_schema)):
+            ok.append("clinic settings match the imported facilities")
+        else:
+            problems.append("clinic settings do not match the imported facilities")
     if n(clinic_count_sql(dst_schema)):
         ok.append("clinic row present")
     else:
@@ -1539,6 +1544,64 @@ def roles_facility_links(run: 'RolesRun') -> None:
                    "{1} this run)".format(appended["provider_facility"],
                                           added))
         mark("facility_links")
+
+
+# V1.0.59.79 ran on the install seed. P4 replaces Facility, so derive the
+# same clinic-wide values from the copied rows, excluding disabled sites.
+# The import requires at least one enabled row before it starts copying.
+CLINIC_SETTINGS = (
+    "enable_digital_signatures", "enable_group_notes",
+    "enable_encounter_time", "rx_interaction_warning_level",
+)
+
+
+def clinic_settings(query: Callable, dst: str) -> Dict[str, str]:
+    """Match the Flyway MAX of each flag and lowest valid warning level."""
+    rows = query(
+        "SELECT MAX(COALESCE(enableDigitalSignatures, 0)), "
+        "MAX(COALESCE(enableGroupNotes, 0)), MAX(COALESCE(enableEncounterTime, 0)), "
+        "MIN(CASE WHEN rxInteractionWarningLevel BETWEEN 0 AND 4 "
+        "THEN rxInteractionWarningLevel ELSE 0 END) "
+        f"FROM `{dst}`.Facility WHERE disabled = 0 HAVING COUNT(*) > 0")
+    if not rows:
+        return {}
+    signatures, groups, encounter, warning = rows[0]
+    flags = ["true" if int(v) else "false" for v in (signatures, groups, encounter)]
+    return dict(zip(CLINIC_SETTINGS, [*flags, str(int(warning))]))
+
+
+def clinic_settings_match(query: Callable, dst: str, expected: Dict[str, str]) -> bool:
+    """Require all four keys and no stale duplicates, even on a resumed import."""
+    names = ", ".join(f"'{name}'" for name in CLINIC_SETTINGS)
+    rows = query(f"SELECT name, `value` FROM `{dst}`.SystemPreferences WHERE name IN ({names})")
+    return bool(expected) and {(name, value) for name, value in rows} == set(expected.items())
+
+
+def roles_clinic_settings(run: 'RolesRun') -> None:
+    """Replace only the four install defaults, once per import.
+
+    SystemPreferences has no unique key on name. Update every matching row
+    and fill missing keys. A replay after any statement leaves timestamps
+    alone for values already written.
+    """
+    if not o19map_schema.clinic_settings_supported() or run.ledger.get("clinic_settings"):
+        return
+    from .util import die
+    expected = clinic_settings(run.plain, run.dst)
+    if not expected:
+        die("roles: no enabled Facility row to supply clinic settings")
+    table = f"`{run.dst}`.SystemPreferences"
+    for name, value in expected.items():
+        run.query(f"UPDATE {table} SET `value` = '{value}', updateDate = CURRENT_TIMESTAMP "
+                  f"WHERE name = '{name}' AND (`value` IS NULL OR BINARY `value` <> BINARY '{value}')")
+        run.query(f"INSERT INTO {table} (name, `value`, updateDate) "
+                  f"SELECT '{name}', '{value}', CURRENT_TIMESTAMP FROM DUAL "
+                  f"WHERE NOT EXISTS (SELECT 1 FROM {table} WHERE name = '{name}')")
+    if not clinic_settings_match(run.plain, run.dst, expected):
+        die("roles: clinic settings do not match the imported facilities")
+    run.report("roles: imported clinic settings: " + ", ".join(
+        f"{name}={value}" for name, value in expected.items()))
+    run.mark("clinic_settings")
 
 
 def roles_normalise_activeyn(run: 'RolesRun') -> None:
@@ -2483,6 +2546,7 @@ def run_roles(ctx, progress: Dict, save: Callable[[], None]) -> None:
     roles_append_carlos_roles(run)
     roles_align_role_spelling(run)
     roles_facility_links(run)
+    roles_clinic_settings(run)
     # activeyn before program: a membership's role_id follows the
     # provider's ACTIVE role, so it must be normalised first
     roles_normalise_activeyn(run)

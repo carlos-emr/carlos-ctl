@@ -928,7 +928,7 @@ class TestVerifyRoleChecks(unittest.TestCase):
     """A fake query answers the exact shapes verify_role_checks issues."""
 
     def setUp(self):
-        legacy = mock.patch.object(o19map_schema, "clinical_defaults_supported", return_value=False)
+        legacy = mock.patch.dict(o19map_schema._DATA, format=4)
         legacy.start()
         self.addCleanup(legacy.stop)
 
@@ -985,6 +985,21 @@ class TestVerifyRoleChecks(unittest.TestCase):
                 return answers["rtl"]
             raise AssertionError("unexpected SQL: " + sql)
         return q
+
+    @mock.patch.object(o19map_schema, "clinic_settings_supported", return_value=True)
+    def test_verification_rejects_install_defaults_after_a_completed_copy(self, _supported):
+        other = self.make_query()
+
+        def query(sql):
+            if "MAX(COALESCE(enableDigitalSignatures" in sql:
+                return [["0", "1", "1", "2"]]
+            if ".SystemPreferences" in sql:
+                return [["enable_digital_signatures", "true"], ["enable_group_notes", "false"],
+                        ["enable_encounter_time", "false"], ["rx_interaction_warning_level", "0"]]
+            return other(sql)
+
+        _, problems, _, _ = o19roles.verify_role_checks(query, "carlos", "100001", 513)
+        self.assertEqual(problems, ["clinic settings do not match the imported facilities"])
 
     def test_clean_target_passes_every_hard_check(self):
         ok, bad, adv, private = o19roles.verify_role_checks(

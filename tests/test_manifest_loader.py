@@ -92,13 +92,16 @@ class TestEnvelope(unittest.TestCase):
         self.assertIn("reinstall carlos-emr", message)
 
     def test_the_required_keys_are_what_the_shipped_manifests_carry(self):
-        # the fixtures are the generator's output: every required key is
-        # there, and every data key is required (the two lists move together)
+        # The current generator includes PHONE_CONVERSION. phones.py handles
+        # this optional section separately because older packages omit it.
         for kind, filename in o19manifest.MANIFEST_FILES.items():
             with open(os.path.join(MANIFEST_FIXTURES, filename), encoding="utf-8") as fh:
                 keys = {k for k in json.load(fh)
                         if k not in ("format", "kind", "generator")}
-            self.assertEqual(keys, set(o19manifest.REQUIRED_KEYS[kind]), kind)
+            expected = set(o19manifest.REQUIRED_KEYS[kind])
+            if kind == "o19map-schema":
+                expected.add("PHONE_CONVERSION")
+            self.assertEqual(keys, expected, kind)
 
     def test_a_missing_file_names_carlos_emr_as_the_provider(self):
         with self.assertRaises(o19manifest.ManifestError) as caught:
@@ -130,6 +133,15 @@ class TestEnvelope(unittest.TestCase):
                 self.assertEqual(data["SCHEMA_MAP_VERSION"], body["SCHEMA_MAP_VERSION"])
                 self.assertEqual([data[key] for key in added_keys],
                                  [{} for _ in added_keys])
+
+    def test_schema_format_selects_the_destination_clinic_features(self):
+        for version in (4, 5, 6):
+            with self.subTest(version=version):
+                _write(self.tmp.name, "o19map-schema", format=version)
+                data = o19manifest.load("o19map-schema", include_format=True)
+                with mock.patch.dict(o19map_schema._DATA, data):
+                    self.assertEqual(o19map_schema.clinical_defaults_supported(), version >= 5)
+                    self.assertEqual(o19map_schema.clinic_settings_supported(), version >= 6)
 
     def test_a_file_of_another_kind_is_refused(self):
         _write(self.tmp.name, "o19map-schema", kind="o19map-props")

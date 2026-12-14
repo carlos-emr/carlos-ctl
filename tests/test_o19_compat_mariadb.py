@@ -21,7 +21,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from carlos_ctl import o19_preflight as pf, o19debug, o19digest, o19docs, o19etl, o19host, o19import, o19sources
+from carlos_ctl import o19_preflight as pf, o19debug, o19digest, o19docs, o19etl, o19host, o19import, o19roles, o19sources
 from tests.test_docs_driver import make_tar
 
 
@@ -51,6 +51,38 @@ class TestO19Compatibility(unittest.TestCase):
         cp = subprocess.run(self.base + list(o19import.CLIENT_COMMON_ARGS), input=sql,
                             text=True, capture_output=True, timeout=30, check=True)
         return o19import.batch_rows(cp.stdout)
+
+    def test_import_replaces_only_the_four_clinic_defaults_and_replays_cleanly(self):
+        self.q(f"""
+            CREATE TABLE {self.dst}.Facility (disabled INT, enableDigitalSignatures INT,
+                enableGroupNotes INT, enableEncounterTime INT, rxInteractionWarningLevel INT);
+            INSERT INTO {self.dst}.Facility VALUES (0,0,1,0,4), (0,0,0,1,2), (1,1,0,0,0);
+            CREATE TABLE {self.dst}.SystemPreferences
+                (name VARCHAR(64), value TEXT, updateDate DATETIME);
+            INSERT INTO {self.dst}.SystemPreferences VALUES
+                ('enable_digital_signatures','true',NULL), ('enable_group_notes','false',NULL),
+                ('enable_group_notes',NULL,NULL), ('rx_interaction_warning_level','0',NULL),
+                ('unrelated','keep',NULL);
+        """)
+        ledger = {}
+        run = SimpleNamespace(plain=self.q, query=self.q, ledger=ledger, dst=self.dst,
+                              report=lambda line: None, mark=lambda key: ledger.update({key: True}))
+        read = f"SELECT name, value FROM {self.dst}.SystemPreferences ORDER BY name"
+        with patch.dict(o19roles.o19map_schema._DATA, format=6):
+            o19roles.roles_clinic_settings(run)
+            self.assertTrue(ledger["clinic_settings"])
+            self.assertEqual(self.q(read), [
+                ["enable_digital_signatures", "false"], ["enable_encounter_time", "true"],
+                ["enable_group_notes", "true"], ["enable_group_notes", "true"],
+                ["rx_interaction_warning_level", "2"], ["unrelated", "keep"]])
+            # Simulate a crash after all writes but before persisting the mark.
+            self.q(f"UPDATE {self.dst}.SystemPreferences SET updateDate = NULL")
+            ledger.clear()
+            o19roles.roles_clinic_settings(run)
+            self.assertEqual(self.q(f"SELECT COUNT(*), COUNT(updateDate) FROM {self.dst}.SystemPreferences"),
+                             [["6", "0"]])
+            self.q(f"UPDATE {self.dst}.Facility SET rxInteractionWarningLevel=5 WHERE enableGroupNotes=1")
+            self.assertEqual(o19roles.clinic_settings(self.q, self.dst)["rx_interaction_warning_level"], "0")
 
     def test_transfer_digests_separate_distinct_stored_floats_with_the_same_display(self):
         columns = ["id", "dose"]

@@ -1,3 +1,11 @@
+carlos-ctl (1.5.2) resolute; urgency=medium
+
+  * Reconcile clinic settings after copying OSCAR 19 facilities on
+    format-6 installations. Verify the settings before cutover and
+    keep the previous import behavior for older manifests.
+
+ -- CARLOS EMR Maintainers <michael@maplecreekmedical.ca>  Sun, 13 Dec 2026 20:16:38 -0500
+
 carlos-ctl (1.5.1) resolute; urgency=medium
 
   * Support the format-5 OSCAR 19 manifest alongside phone conversion.
