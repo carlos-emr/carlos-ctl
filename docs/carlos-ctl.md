@@ -435,7 +435,10 @@ Image Library to complete a form.
 This sign-off is separate from `missing-source-documents`: neither implies the
 other. It covers a reference that has no file at all, and nothing else:
 
-- A file that is in the backup is carried as it is, including an empty one.
+- A file that is in the backup is not a gap, even an empty one, and is copied
+  as it is. The exception is a packaged asset that CARLOS manages, such as
+  `editControl2.js`: the packaged version stays in use and the backup's copy
+  is kept in the private collision archive.
 - A reference that names a subdirectory of `eform/images` needs the form
   edited, because CARLOS serves that directory flat. The report of the document
   phase counts these references, and no sign-off is asked for them.
