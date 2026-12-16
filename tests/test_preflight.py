@@ -1446,6 +1446,78 @@ class TestReportContract(unittest.TestCase):
         self.assertIn("technical review", text)
         self.assertIn("go-with-acknowledgements", text)
 
+    def verdict_lines(self, report):
+        """What the report prints between the verdict and the recipe."""
+        lines = pf.render_text(report).splitlines()
+        start = lines.index("VERDICT: " + report["verdict"])
+        return lines[start:lines.index("", start)]
+
+    def test_flags_alone_are_offered_only_when_they_are_enough(self):
+        report = pf.run_checks(FakeDb(base_tables(formONAR=12)),
+                               properties=clean_props())
+        self.assertEqual(self.verdict_lines(report), [
+            "VERDICT: go-with-acknowledgements",
+            "would proceed with: --accept archived-forms"])
+
+    def test_a_no_go_names_what_no_flag_clears_before_any_flag(self):
+        """A blocker without an --accept needs the source corrected.
+
+        The flags used to be printed alone under the no-go as "would
+        proceed with", which an operator read as the whole remedy."""
+        props = clean_props()
+        props["ldap.enabled"] = "true"
+        report = pf.run_checks(FakeDb(base_tables(formONAR=12)),
+                               properties=props)
+        self.assertEqual(report["verdict"], "no-go")
+        uncleared = [f["title"] for f in report["findings"]
+                     if f["severity"] == pf.BLOCKER and not f.get("accept")]
+        self.assertEqual(len(uncleared), 1)
+        self.assertEqual(self.verdict_lines(report), [
+            "VERDICT: no-go",
+            "needs correction first — no --accept clears:",
+            "  - " + uncleared[0],
+            "once corrected, also needs: --accept archived-forms"])
+        self.assertNotIn("would proceed with", pf.render_text(report))
+
+    def test_a_no_go_with_nothing_to_sign_off_offers_no_flag(self):
+        props = clean_props()
+        props["ldap.enabled"] = "true"
+        report = pf.run_checks(FakeDb(base_tables()), properties=props)
+        self.assertEqual(report["required_accepts"], [])
+        lines = self.verdict_lines(report)
+        self.assertEqual(lines[:2], [
+            "VERDICT: no-go", "needs correction first — no --accept clears:"])
+        # the blocker itself, and no line after it naming a flag to pass
+        self.assertEqual(len(lines), 3, lines)
+        self.assertTrue(lines[2].startswith("  - "), lines)
+
+    def test_blockers_sharing_a_title_are_listed_once_with_their_count(self):
+        # import mode adds one finding per problem under a single title
+        report = pf.run_checks(FakeDb(base_tables()),
+                               properties=clean_props())
+        for detail in ("first", "second"):
+            report["findings"].append(pf.finding(
+                "clinical-defaults", pf.BLOCKER, "settings need review",
+                detail))
+        report["findings"].append(pf.finding(
+            "views", pf.BLOCKER, "one view cannot be restored"))
+        report["verdict"] = "no-go"
+        self.assertEqual(self.verdict_lines(report), [
+            "VERDICT: no-go",
+            "needs correction first — no --accept clears:",
+            "  - settings need review (2 findings)",
+            "  - one view cannot be restored"])
+
+    def test_an_acknowledged_blocker_is_not_listed_for_correction(self):
+        report = pf.run_checks(FakeDb(base_tables(formONAR=12)),
+                               properties=clean_props(),
+                               accepted=["archived-forms"])
+        self.assertEqual(report["verdict"], "go")
+        lines = self.verdict_lines(report)
+        self.assertEqual(lines[0], "VERDICT: go")
+        self.assertTrue(lines[1].startswith("acknowledged: "), lines)
+        self.assertEqual(len(lines), 2)
+
     def test_interactive_password_arg_is_detected(self):
         self.assertEqual(pf.interactive_password_arg(["-uroot", "-p"]), "-p")
         self.assertEqual(pf.interactive_password_arg(["--password"]),

@@ -5844,9 +5844,26 @@ def render_text(report):
     lines.append("")
     lines.append("-" * 72)
     lines.append("VERDICT: " + report["verdict"])
-    if report["required_accepts"]:
-        lines.append("would proceed with: " + " ".join(
-            "--accept " + a for a in report["required_accepts"]))
+    # A blocker with no --accept is cleared by correcting the source,
+    # never by a flag. The flags printed alone under a no-go read as
+    # "pass these and the import runs" to an operator who had one such
+    # blocker left, so name those blockers first and offer the flags only
+    # as what remains after them.
+    uncleared = []
+    for f in report["findings"]:
+        if f["severity"] == BLOCKER and not f.get("accept"):
+            uncleared.append(f["title"])
+    flags = " ".join("--accept " + a for a in report["required_accepts"])
+    if uncleared:
+        lines.append("needs correction first — no --accept clears:")
+        for title in sorted(set(uncleared), key=uncleared.index):
+            repeats = uncleared.count(title)
+            lines.append("  - " + title + (
+                " ({0} findings)".format(repeats) if repeats > 1 else ""))
+        if flags:
+            lines.append("once corrected, also needs: " + flags)
+    elif flags:
+        lines.append("would proceed with: " + flags)
     if report["acknowledged"]:
         lines.append("acknowledged: " + ", ".join(report["acknowledged"]))
     # A `go` printed straight above the bundling recipe reads as a
