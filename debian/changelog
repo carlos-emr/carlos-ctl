@@ -1,3 +1,17 @@
+carlos-ctl (1.5.3) resolute; urgency=medium
+
+  * Add the import-o19 sign-off --accept missing-eform-assets for an
+    eForm that references a file absent from the OSCAR 19 backup. The
+    form is carried unchanged and no stand-in file is created; the
+    final verification compares the gaps with the signed-off set.
+    Unsafe paths, empty files and missing HRM reports still require
+    source correction.
+  * In the preflight report, list the blockers no --accept clears and
+    print the sign-off flags after them. A no-go no longer shows the
+    flags alone as "would proceed with".
+
+ -- CARLOS EMR Maintainers <michael@maplecreekmedical.ca>  Tue, 15 Dec 2026 22:12:05 -0500
+
 carlos-ctl (1.5.2) resolute; urgency=medium
 
   * Reconcile clinic settings after copying OSCAR 19 facilities on
