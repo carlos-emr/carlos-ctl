@@ -396,11 +396,49 @@ real import to attach one PDF notice to each chart document whose original
 file is absent from the OSCAR 19 backup. The notice reads **Source document
 unavailable** and identifies the source backup as the gap. The private
 `documents-details.txt` maps each notice to its original filename, and the
-final verification report gives the count. Empty files, unsafe paths,
-missing HRM reports and missing eForm assets require source correction.
+final verification report gives the count. Empty files, unsafe paths and
+missing HRM reports require source correction.
 
 For a run that stopped at document reconciliation, repeat the original
 command with the same inputs and add `--resume --accept missing-source-documents`.
+
+### eForm assets absent from an OSCAR 19 backup
+
+An eForm can ask for an image, script or stylesheet through
+`${oscar_image_path}`. The same dry run reports each such reference whose file
+is in neither the backup's `eform/images` directory nor the assets packaged
+with CARLOS, and lists the forms and file names in
+`preflight-documents-details.txt`.
+
+First try to recover the file. Check that the clinic's `eform_image` setting
+points inside the directory that was archived, and look for the form's original
+package: a form imported as HTML alone never had its assets on the server.
+Add a recovered file to `eform/images` on the OSCAR 19 server and export again.
+
+When the clinic confirms a file cannot be recovered, add
+`--accept missing-eform-assets` to the real import. The import then:
+
+- carries each affected form unchanged;
+- creates no stand-in file. An empty script or a blank image would answer the
+  request, hide the gap, and later pass for the clinic's own file;
+- lists the forms and file names in the private `documents-details.txt`, and
+  gives the count in the report of the document phase and in the final
+  verification report;
+- checks the same list again at final verification, against the same archive.
+
+Each affected form opens without that asset, as it does wherever the file is
+absent: a missing image shows as a broken image, and a missing script can stop
+a form from filling itself in or calculating. Review the listed forms with the
+clinic before go-live. After the import, upload the genuine file to the eForm
+Image Library to complete a form.
+
+This sign-off is separate from `missing-source-documents`: neither implies the
+other. A reference that leaves `eform/images` is not a missing file and still
+requires source correction.
+
+For a run that stopped at document reconciliation on a missing eForm asset,
+repeat the original command with the same inputs and add
+`--resume --accept missing-eform-assets`.
 
 ## CDS import
 
