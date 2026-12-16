@@ -396,8 +396,8 @@ real import to attach one PDF notice to each chart document whose original
 file is absent from the OSCAR 19 backup. The notice reads **Source document
 unavailable** and identifies the source backup as the gap. The private
 `documents-details.txt` maps each notice to its original filename, and the
-final verification report gives the count. Empty files, unsafe paths and
-missing HRM reports require source correction.
+final verification report gives the count. Empty attachment files, unsafe
+paths and missing HRM reports require source correction.
 
 For a run that stopped at document reconciliation, repeat the original
 command with the same inputs and add `--resume --accept missing-source-documents`.
@@ -433,8 +433,13 @@ clinic before go-live. After the import, upload the genuine file to the eForm
 Image Library to complete a form.
 
 This sign-off is separate from `missing-source-documents`: neither implies the
-other. A reference that leaves `eform/images` is not a missing file and still
-requires source correction.
+other. It covers a reference that has no file at all, and nothing else:
+
+- A file that is in the backup is carried as it is, including an empty one.
+- A reference that names a subdirectory of `eform/images` needs the form
+  edited, because CARLOS serves that directory flat. The report of the document
+  phase counts these references, and no sign-off is asked for them.
+- A reference that leaves `eform/images` still requires source correction.
 
 For a run that stopped at document reconciliation on a missing eForm asset,
 repeat the original command with the same inputs and add

@@ -736,6 +736,9 @@ class TestEformAssetsAbsentFromTheSource(unittest.TestCase):
                             o19docs.asset_gaps_digest(gaps[:1]))
         self.assertNotEqual(o19docs.asset_gaps_digest(gaps),
                             o19docs.asset_gaps_digest([("31", "x", "a.png"), gaps[1]]))
+        # the same form asking for a different file is a different sign-off
+        self.assertNotEqual(o19docs.asset_gaps_digest(gaps),
+                            o19docs.asset_gaps_digest([("30", "FAKE Screening", "c.png"), gaps[1]]))
 
     def test_a_signed_off_gap_is_carried_and_no_file_is_created(self):
         rows = [("30", "FAKE Screening", '<img src="${oscar_image_path}fake-info.png">')]
