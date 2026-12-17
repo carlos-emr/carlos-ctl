@@ -370,20 +370,52 @@ class TestDocumentAssessment(DocsDriverBase):
         self.assertEqual(list(Path(self.ctx_root()).iterdir()), [])
         self.assertEqual(db.writes, [])
 
-    def test_missing_reports_assets_and_unusable_paths_still_block(self):
+    def test_missing_reports_and_unusable_paths_block_under_every_sign_off(self):
         self.tar = make_tar(
             os.path.join(self.tmp, "incomplete.tar.gz"),
             {"document/empty.pdf": "", "eform/images/logo.png": "image"})
         db = FakeDb(documents=[["1", "empty.pdf"], ["2", "../outside.pdf"]],
                     hrm=[["3", "/legacy/hrm/report.hl7"]],
                     eforms=[["4", "Source Form", '<img src="${oscar_image_path}/logo.png">'
-                                                '<img src="${oscar_image_path}missing.png">']])
-        report = self.assess(db, [o19docs.MISSING_DOCUMENTS_ACCEPT])
+                                                '<img src="${oscar_image_path}missing.png">'
+                                                '<img src="${oscar_image_path}../escape.png">']])
+        report = self.assess(db, [o19docs.MISSING_DOCUMENTS_ACCEPT,
+                                  o19docs.MISSING_EFORM_ASSETS_ACCEPT])
         self.assertEqual(report["exit_code"], 2)
+        hard = [f for f in report["findings"] if f["id"] == "source-document-problems"]
+        # the empty file, the unsafe path, the HRM report and the escaping
+        # reference: the signed-off missing.png is not counted among them
+        self.assertTrue(hard[0]["title"].startswith("4 source document or asset problem(s)"),
+                        hard[0]["title"])
         details = Path(self.state_dir, o19docs.DOCUMENT_PREFLIGHT_DETAILS).read_text()
-        for name in ("empty.pdf", "outside.pdf", "report.hl7", "missing.png"):
+        for name in ("empty.pdf", "outside.pdf", "report.hl7", "missing.png", "escape.png"):
             self.assertIn(name, details)
         self.assertNotIn("logo.png", details)
+
+    def test_a_missing_eform_asset_needs_its_own_sign_off(self):
+        db = FakeDb(documents=[["1", "a.pdf"]],
+                    eforms=[["30", "FAKE Screening",
+                             '<img src="${oscar_image_path}logo.png">'
+                             '<script src="${oscar_image_path}fake-calc.js"></script>']])
+        flag = o19docs.MISSING_EFORM_ASSETS_ACCEPT
+        report = self.assess(db)
+        self.assertEqual((report["exit_code"], report["required_accepts"]), (1, [flag]))
+        # the sign-off for chart attachments is a different decision
+        report = self.assess(db, accepted=[o19docs.MISSING_DOCUMENTS_ACCEPT])
+        self.assertEqual((report["exit_code"], report["required_accepts"]), (1, [flag]))
+        report = self.assess(db, accepted=[flag])
+        self.assertEqual((report["exit_code"], report["acknowledged"]), (0, [flag]))
+
+        details = Path(self.state_dir, o19docs.DOCUMENT_PREFLIGHT_DETAILS).read_text()
+        self.assertIn("eForm FAKE Screening (fid 30): 'fake-calc.js' is missing", details)
+        self.assertNotIn("logo.png", details)
+        shareable = Path(self.state_dir, "preflight.txt").read_text()
+        self.assertIn("1 eForm asset reference(s) absent from the OSCAR 19 backup", shareable)
+        self.assertIn("cleared by: --accept " + flag, shareable)
+        self.assertNotIn("fake-calc.js", shareable)
+        self.assertNotIn("FAKE Screening", shareable)
+        self.assertEqual(list(Path(self.ctx_root()).iterdir()), [])
+        self.assertEqual(db.writes, [])
 
     def test_preflight_respects_chart_and_hrm_filename_ownership(self):
         self.tar = make_tar(os.path.join(self.tmp, "collisions.tar.gz"), {
@@ -442,6 +474,80 @@ class TestDocumentAssessment(DocsDriverBase):
         reports["document/shared.hl7"] = "DATA"
         self.tar = make_tar(compressed, reports)
         self.assertEqual(self.assess(FakeDb())["exit_code"], 0)
+
+
+class TestEformAssetsAbsentFromTheBackup(DocsDriverBase):
+    """P5 under --accept missing-eform-assets: carried, counted, no file."""
+
+    FLAG = o19docs.MISSING_EFORM_ASSETS_ACCEPT
+    EFORMS = [["30", "FAKE Screening",
+               '<img src="${oscar_image_path}logo.png">'
+               '<script src="${oscar_image_path}fake-calc.js"></script>']]
+
+    def run_with(self, accepted, state=None):
+        db = FakeDb(documents=[["1", "a.pdf"], ["2", "b.pdf"]], eforms=self.EFORMS)
+        ctx = self.make_ctx(db, accepted=set(accepted),
+                            **({"state": state} if state is not None else {}))
+        with patch.object(o19docs.o19etl, "schema_tables",
+                          return_value={"document", "eform"}), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            try:
+                o19docs.run_docs(ctx)
+            except SystemExit:
+                return ctx, err.getvalue(), False
+        return ctx, err.getvalue(), True
+
+    def test_the_forms_are_carried_and_the_checkpoint_records_what_was_signed_off(self):
+        ctx, warned, done = self.run_with([self.FLAG])
+        self.assertTrue(done, warned)
+        phase = ctx["state"]["phases"]["documents"]
+        self.assertEqual(phase["status"], "done")
+        self.assertEqual(phase["missing_eform_assets"], 1)
+        self.assertEqual(phase["missing_eform_assets_sha256"], o19docs.asset_gaps_digest(
+            [("30", "FAKE Screening", "fake-calc.js")]))
+        self.assertEqual((phase["placeholders"], phase["placeholders_sha256"]), (0, None))
+        self.assertIn("1 eForm asset reference(s) absent", warned)
+
+    def test_no_stand_in_file_is_created(self):
+        self.run_with([self.FLAG])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.ctx_root(), "eform", "images"))),
+                         ["logo.png"])
+
+    def test_the_report_counts_and_only_the_private_file_names(self):
+        self.run_with([self.FLAG])
+        self.assertIn("1 eForm asset reference(s) absent from the OSCAR 19 backup, carried "
+                      "without a file under --accept " + self.FLAG, self.report())
+        self.assertNotIn("fake-calc.js", self.report())
+        self.assertNotIn("FAKE Screening", self.report())
+        self.assertIn("eForm 'FAKE Screening' (fid 30): fake-calc.js", self.details())
+
+    def test_without_the_sign_off_the_phase_refuses_and_names_the_flag(self):
+        ctx, refused, done = self.run_with([])
+        self.assertFalse(done)
+        self.assertNotEqual(ctx["state"]["phases"]["documents"].get("status"), "done")
+        self.assertIn("references missing image asset: fake-calc.js", self.details())
+        self.assertIn("--resume --accept " + self.FLAG, refused)
+        self.assertNotIn("fake-calc.js", refused)
+
+    def test_the_document_sign_off_does_not_carry_an_eform_asset(self):
+        _ctx, _refused, done = self.run_with([o19docs.MISSING_DOCUMENTS_ACCEPT])
+        self.assertFalse(done)
+
+    def test_a_refused_run_resumes_with_the_sign_off(self):
+        ctx, _refused, done = self.run_with([])
+        self.assertFalse(done)
+        ctx, _warned, done = self.run_with([self.FLAG], state=ctx["state"])
+        self.assertTrue(done)
+        self.assertEqual(ctx["state"]["phases"]["documents"]["missing_eform_assets"], 1)
+
+    def test_a_run_with_nothing_missing_records_no_gap(self):
+        self.EFORMS = [["30", "FAKE Screening", '<img src="${oscar_image_path}logo.png">']]
+        ctx, _warned, done = self.run_with([self.FLAG])
+        self.assertTrue(done)
+        phase = ctx["state"]["phases"]["documents"]
+        self.assertEqual((phase["missing_eform_assets"], phase["missing_eform_assets_sha256"]),
+                         (0, None))
+        self.assertNotIn(self.FLAG, self.report())
 
 
 class TestTheResume(DocsDriverBase):

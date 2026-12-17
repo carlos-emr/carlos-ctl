@@ -774,14 +774,33 @@ a real import attaches a PDF titled \(lqSource document unavailable\(rq
 to chart documents whose original file is absent from that archive.
 The final report counts the notices and
 .I documents-details.txt
-lists their original filenames. Unsafe paths, empty files, missing HRM
-reports and missing eForm assets require source correction.
+lists their original filenames.
+With
+.BR "\-\-accept missing-eform-assets" ,
+a real import carries an eForm whose image, script or stylesheet is in
+neither the archive's
+.I eform/images
+nor the packaged assets. No stand-in file is created: the form opens
+without that asset, as it does wherever the file is absent, until the
+clinic uploads the genuine file to the eForm Image Library. The final
+report counts the references and
+.I documents-details.txt
+lists the forms and file names. This sign-off is separate from the one
+for chart attachments, and neither implies the other.
+Unsafe paths, empty attachment files, missing HRM reports and an eForm
+reference that leaves
+.I eform/images
+require source correction.
 Preflight also checks for HRM report names already claimed by chart
 attachments. When incoming files could share a destination, it checks
 their sizes and compares the contents of equal-sized candidates.
 For an import that stopped at document reconciliation, repeat the command
 with the same inputs and add
-.BR "\-\-resume \-\-accept missing-source-documents" .
+.B \-\-resume
+with the sign-off that covers what stopped it:
+.B \-\-accept missing-source-documents
+or
+.BR "\-\-accept missing-eform-assets" .
 .PP
 On the CARLOS host, preflight checks whether the staged values fit the
 target columns after conversion. For example, a stock OSCAR 19
@@ -1012,6 +1031,9 @@ table after the clinic confirms which generation owns the surviving file),
 (import without the documents tree),
 .B missing-source-documents
 (attach a PDF notice for a chart attachment absent from the OSCAR 19 backup),
+.B missing-eform-assets
+(carry an eForm whose image, script or stylesheet is absent from the
+OSCAR 19 backup and the packaged assets; no stand-in file is created),
 .B no-pre-backup
 (no pre-import restic snapshot; required when backups are not configured),
 .B unverified-bundle

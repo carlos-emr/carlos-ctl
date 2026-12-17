@@ -8,7 +8,9 @@ directory, relocates HRM reports flat under document/ (refusing when two
 HRMDocument rows would reach the same basename by different paths) and
 rewrites their absolute paths, then reconciles document and eForm references.
 An explicit sign-off permits a PDF notice for a chart attachment absent
-from the source archive. Other missing referenced files block the import. Orphan
+from the source archive. A second, separate sign-off carries an eForm whose
+image, script or stylesheet is absent from it, without creating a stand-in
+file. Other missing referenced files block the import. Orphan
 files are report-only; derived cache directories (`document_cache`, …)
 are skipped with a report line and never migrated. Finally the
 `o19_archive` schema is exported as CSV into the root-only import state
@@ -38,6 +40,10 @@ from .util import STATE, die, log, run, sql_escape, warn
 DOCUMENTS_ROOT = os.path.join(STATE, "CarlosDocument")
 TARGET_CTX = "carlos"
 MISSING_DOCUMENTS_ACCEPT = "missing-source-documents"
+# Separate from the document sign-off: a chart attachment is a patient record
+# and gets a notice a reader can open; an eForm asset is part of a template
+# and gets no stand-in at all. Accepting one must never accept the other.
+MISSING_EFORM_ASSETS_ACCEPT = "missing-eform-assets"
 DOCUMENT_PREFLIGHT_DETAILS = "preflight-documents-details.txt"
 PLACEHOLDER_PREFIX = "o19-source-unavailable-"
 
@@ -1205,15 +1211,23 @@ def reconcile(query, dst_schema: str, ctx_root: str,
               source_asset_names: Optional[Set[str]] = None,
               packaged_asset_names: Optional[Set[str]] = None,
               placeholders: Optional[Dict[int, str]] = None,
+              absent_assets: Optional[Set[Tuple[str, str]]] = None,
               ) -> Tuple[List[str], List[str], List[str]]:
     """(blocking_problems, report_lines, private_lines) for the restored
     tree. File and form names can carry a patient's or a clinician's
     name: they appear in the problems (written to the root-only details
-    file) and the private lines, never in the report lines."""
+    file) and the private lines, never in the report lines.
+
+    `absent_assets` holds the `(fid, reference)` pairs the operator signed
+    off as absent from the source (see `eform_asset_gaps`). Only a missing
+    file for exactly such a pair is carried; every other check stands."""
     problems: List[str] = []
     lines: List[str] = []
     private: List[str] = []
     unroutable: List[str] = []
+    signed_off = set(absent_assets or ())
+    referenced: Set[Tuple[str, str]] = set()
+    carried: List[str] = []
     doc_dir = os.path.join(ctx_root, "document")
 
     rows = [(r[0], r[1]) for r in query(
@@ -1282,6 +1296,8 @@ def reconcile(query, dst_schema: str, ctx_root: str,
             asset = ref
             if not asset:
                 continue  # a bare `#fragment`: no request is made
+            pair = (str(fid), ref)
+            referenced.add(pair)
             if not contained(image_dir, asset):
                 # a traversal-shaped reference stays BLOCKING: unlike a
                 # subdirectory or a query suffix it is not a form
@@ -1305,6 +1321,13 @@ def reconcile(query, dst_schema: str, ctx_root: str,
                         "a query suffix that CARLOS does not strip (the "
                         "asset {3} is present)".format(
                             form_name, fid, ref, bare))
+                elif pair in signed_off:
+                    # No stand-in is written. An empty script or a blank
+                    # image would answer the request, hide the gap from the
+                    # clinic and later pass for the clinic's own file.
+                    carried.append(
+                        "eForm '{0}' (fid {1}): {2}".format(
+                            form_name, fid, ref))
                 else:
                     problems.append(
                         "eForm '{0}' (fid {1}) references missing image "
@@ -1317,6 +1340,22 @@ def reconcile(query, dst_schema: str, ctx_root: str,
                     "source documents tar and is not a packaged CARLOS "
                     "asset".format(form_name, fid, asset))
     lines.append("{0} eForm image reference(s) checked".format(checked))
+    # The sign-off names forms and references. One the imported forms no
+    # longer make was not reviewed against this target.
+    problems.extend(
+        "eForm fid {0}: the imported form does not reference {1}, which was "
+        "signed off as absent from the source".format(fid, ref)
+        for fid, ref in sorted(signed_off - referenced))
+    if carried:
+        lines.append("{0} eForm asset reference(s) absent from the OSCAR 19 "
+                     "backup, carried without a file under --accept {1} "
+                     "(itemised in documents-details.txt)".format(
+                         len(carried), MISSING_EFORM_ASSETS_ACCEPT))
+        private.append("eForm assets absent from the OSCAR 19 backup (no "
+                       "stand-in file was created; each form opens without "
+                       "the asset until the clinic uploads the genuine file "
+                       "to the eForm Image Library after the import):")
+        private.extend(carried)
     if unroutable:
         # These two shapes are the form HTML addressing a PRESENT image
         # wrongly, not a missing file: the only fix is an edit to
@@ -1570,6 +1609,60 @@ def source_eform_asset_names(entries: List[Tuple[str, str, int]],
     return names
 
 
+def eform_asset_gaps(query, schema: str, table: str, assets: Set[str],
+                     ) -> Tuple[List[Tuple[str, str, str]], List[str]]:
+    """Static eForm asset references that no available file can answer.
+
+    Returns `(gaps, escapes)`. A gap is `(fid, form name, reference)` for a
+    flat reference with no file among `assets` (the source archive's, plus
+    the packaged ones on a packaged target); it is what --accept
+    missing-eform-assets signs off. An escape is a line for a reference
+    that leaves eform/images, which no sign-off covers.
+
+    Read from the staged SOURCE rows at assessment, at P5 and again at P7,
+    so all three judge the same forms. The canonical Rich Text Letter row
+    is left out because the import replaces its HTML with the packaged
+    form."""
+    from . import o19roles
+
+    marker = "${oscar_image_path}"
+    gaps = []
+    escapes = []
+    for fid, name, html in query(
+            "SELECT fid, form_name, form_html FROM {0}.{1} "
+            "WHERE form_html LIKE '%oscar_image_path%' AND NOT COALESCE(({2}), 0)"
+            .format(o19etl.ident(schema), o19etl.ident(table),
+                    o19roles.RTL_CANONICAL_PREDICATE)):
+        for ref in image_refs(html.replace(marker + "/", marker)):
+            normalized = os.path.normpath(ref)
+            if "\0" in ref or os.path.isabs(ref) or normalized == ".." or normalized.startswith("../"):
+                escapes.append("eForm {0} (fid {1}): {2!r} escapes eform/images"
+                               .format(name, fid, ref))
+            elif not ("/" in ref or "\\" in ref
+                      or ref in assets or ref.split("?", 1)[0] in assets):
+                gaps.append((str(fid), name, ref))
+    # by form number, then name: the row order of an unordered SELECT must
+    # not decide what the details file or the checkpoint digest looks like
+    return sorted(gaps, key=lambda gap: (len(gap[0]), gap[0], gap[2])), escapes
+
+
+def asset_gap_lines(gaps: List[Tuple[str, str, str]]) -> List[str]:
+    """Private list of the forms and the files they ask for."""
+    return ["eForm {0} (fid {1}): {2!r} is missing from the source and packaged assets"
+            .format(name, fid, ref) for fid, name, ref in gaps]
+
+
+def asset_gap_pairs(gaps: List[Tuple[str, str, str]]) -> Set[Tuple[str, str]]:
+    """The `(fid, reference)` pairs `reconcile` carries under the sign-off."""
+    return {(fid, ref) for fid, _name, ref in gaps}
+
+
+def asset_gaps_digest(gaps: List[Tuple[str, str, str]]) -> str:
+    """Bind the document checkpoint to the exact forms and references signed off."""
+    return hashlib.sha256(
+        json.dumps(sorted(asset_gap_pairs(gaps))).encode("ascii")).hexdigest()
+
+
 def _differing_hrm_files(path, context, incoming, documents, claimed):
     """Compare exactly the basenames P5 would coalesce under document/."""
     conflicts = set()
@@ -1613,7 +1706,7 @@ def _differing_hrm_files(path, context, incoming, documents, claimed):
 
 def source_document_findings(ctx, schema: str, tables: Dict[str, str]) -> List[Dict]:
     """Assess archived attachments and assets against the staged rows without extracting files."""
-    from . import o19_preflight, o19import, o19roles
+    from . import o19_preflight, o19import
 
     details = os.path.join(ctx["state_dir"], DOCUMENT_PREFLIGHT_DETAILS)
     try:
@@ -1658,25 +1751,13 @@ def source_document_findings(ctx, schema: str, tables: Dict[str, str]) -> List[D
         name = served_name(report)
         if name not in claimed and not (documents.get(name) or any(incoming.get(name, {}).values())):
             blocked.append("HRMDocument {0}: {1!r} has no nonempty source report".format(number, report))
+    asset_gaps = []
     if "eform" in tables:
         assets = source_eform_asset_names(entries, context)
         if not ctx["dev_target"]:
             assets.update(packaged_eform_asset_names())
-        marker = "${oscar_image_path}"
-        for fid, name, html in query(
-                "SELECT fid, form_name, form_html FROM {0}.{1} "
-                "WHERE form_html LIKE '%oscar_image_path%' AND NOT COALESCE(({2}), 0)"
-                .format(o19etl.ident(schema), o19etl.ident(tables["eform"]),
-                        o19roles.RTL_CANONICAL_PREDICATE)):
-            for ref in image_refs(html.replace(marker + "/", marker)):
-                normalized = os.path.normpath(ref)
-                if "\0" in ref or os.path.isabs(ref) or normalized == ".." or normalized.startswith("../"):
-                    blocked.append("eForm {0} (fid {1}): {2!r} escapes eform/images"
-                                   .format(name, fid, ref))
-                elif not ("/" in ref or "\\" in ref
-                          or ref in assets or ref.split("?", 1)[0] in assets):
-                    blocked.append("eForm {0} (fid {1}): {2!r} is missing from the source and packaged assets"
-                                   .format(name, fid, ref))
+        asset_gaps, escapes = eform_asset_gaps(query, schema, tables["eform"], assets)
+        blocked.extend(escapes)
 
     findings = []
     if missing:
@@ -1686,25 +1767,41 @@ def source_document_findings(ctx, schema: str, tables: Dict[str, str]) -> List[D
             "See {0}. With --accept {1}, the real import attaches a PDF notice at each "
             "affected chart document.".format(DOCUMENT_PREFLIGHT_DETAILS, MISSING_DOCUMENTS_ACCEPT),
             accept=MISSING_DOCUMENTS_ACCEPT))
+    if asset_gaps:
+        findings.append(o19_preflight.finding(
+            MISSING_EFORM_ASSETS_ACCEPT, o19_preflight.BLOCKER,
+            "{0} eForm asset reference(s) absent from the OSCAR 19 backup".format(len(asset_gaps)),
+            "See {0}. An eForm asks for an image, script or stylesheet that is in neither "
+            "the backup's eform/images nor the packaged assets. Recover the genuine file "
+            "and re-export, or sign off with --accept {1}: the real import then carries each "
+            "form unchanged and creates no stand-in file, so the form opens without that "
+            "asset until the clinic uploads it to the eForm Image Library."
+            .format(DOCUMENT_PREFLIGHT_DETAILS, MISSING_EFORM_ASSETS_ACCEPT),
+            accept=MISSING_EFORM_ASSETS_ACCEPT))
     if blocked:
         findings.append(o19_preflight.finding(
             "source-document-problems", o19_preflight.BLOCKER,
             "{0} source document or asset problem(s) require correction".format(len(blocked)),
             "See {0} and correct the source data or archive.".format(DOCUMENT_PREFLIGHT_DETAILS)))
     o19import.write_private(
-        details, "\n".join(placeholder_lines(missing) + blocked) + "\n"
+        details, "\n".join(placeholder_lines(missing) + asset_gap_lines(asset_gaps) + blocked) + "\n"
         if findings else "The source attachment and asset checks found no missing files.\n")
     return findings
 
 
 def service_readability_problems(query, dst_schema: str, ctx_root: str,
-                                 account: str) -> List[str]:
+                                 account: str,
+                                 absent_assets: Optional[Set[str]] = None) -> List[str]:
     """Open every referenced clinical file as the running service account.
 
     Root's successful stat in ``reconcile`` does not prove Tomcat can read
     the bytes. Send the path inventory over a pipe (never argv or logs) to
     one short-lived, unprivileged process. This is read-only and runs again
     at P7, including when P5 was marked complete on a prior invocation.
+
+    `absent_assets` names the eForm assets signed off as absent from the
+    source: one with nothing at its path has no bytes to read, and
+    ``reconcile`` is what reports it. Anything that does sit there is probed.
     """
     doc_dir = os.path.join(ctx_root, "document")
     image_dir = os.path.join(ctx_root, "eform", "images")
@@ -1731,6 +1828,8 @@ def service_readability_problems(query, dst_schema: str, ctx_root: str,
                 if (not os.path.isfile(path) and bare
                         and os.path.isfile(os.path.join(image_dir, bare))):
                     continue  # the present bare asset makes this a report-only URL defect
+                if name in (absent_assets or ()) and not os.path.lexists(path):
+                    continue  # signed off as absent from the source; reconcile reports it
                 paths.add(path)
     if not paths:
         return []
@@ -2090,8 +2189,10 @@ def run_docs(ctx) -> None:
                                 "\n".join(hrm_lines))
     placeholders = {}
     source = o19import.STAGING_SCHEMA
-    if (MISSING_DOCUMENTS_ACCEPT in ctx["accepted"]
-            and "document" in o19etl.schema_tables(query, source)):
+    staged = (o19etl.schema_tables(query, source)
+              if {MISSING_DOCUMENTS_ACCEPT, MISSING_EFORM_ASSETS_ACCEPT} & set(ctx["accepted"])
+              else set())
+    if MISSING_DOCUMENTS_ACCEPT in ctx["accepted"] and "document" in staged:
         placeholders, source_problems = document_source_gaps(
             query, source, "document", source_document_entries(entries, old_ctx))
         if source_problems:
@@ -2117,12 +2218,20 @@ def run_docs(ctx) -> None:
     update_sql, _ = hrm_rewrite_sql(ctx["target_db"], documents_root)
     query(update_sql)  # idempotent: basename into DOCUMENT_DIR
 
+    source_assets = source_eform_asset_names(entries, old_ctx)
+    packaged_assets = packaged_eform_asset_names() if not ctx["dev_target"] else set()
+    asset_gaps = []
+    if MISSING_EFORM_ASSETS_ACCEPT in ctx["accepted"] and "eform" in staged:
+        # From the staged source and the archive, as the assessment judged
+        # them: a file that failed to reach the target is not among these
+        # and still fails the reconciliation below.
+        asset_gaps, _escapes = eform_asset_gaps(
+            query, source, "eform", source_assets | packaged_assets)
     problems, lines, private_lines = reconcile(
         query, ctx["target_db"], ctx_root,
         source_document_names(entries, old_ctx),
-        source_eform_asset_names(entries, old_ctx),
-        packaged_eform_asset_names() if not ctx["dev_target"] else set(),
-        placeholders=placeholders)
+        source_assets, packaged_assets,
+        placeholders=placeholders, absent_assets=asset_gap_pairs(asset_gaps))
     if placeholders:
         lines.append("{0} attachment(s) absent from the OSCAR 19 backup, with PDF notices "
                      "under --accept {1}; see documents-details.txt"
@@ -2151,7 +2260,9 @@ def run_docs(ctx) -> None:
             "bytes under {2} and re-run with --resume. If it was absent "
             "from the source tar, recover the original, rebuild the tar "
             "and start again from stock. For chart attachments absent from the source tar, "
-            "--resume --accept {4} can attach source-unavailable PDF notices. An eForm "
+            "--resume --accept {4} can attach source-unavailable PDF notices. For an eForm "
+            "image, script or stylesheet absent from the source tar, --resume --accept {5} "
+            "carries the form without it and creates no file. An eForm "
             "image reference that ESCAPES eform/images is not a missing "
             "file: correct the source form, re-export the complete source "
             "set and start a fresh import from stock. "
@@ -2160,12 +2271,19 @@ def run_docs(ctx) -> None:
             "it — every eform row that mentions oscar_image_path is checked.) "
             "To start again from stock: {3}."
             .format(len(problems), details_path, ctx_root,
-                    o19import.rollback_hint(state), MISSING_DOCUMENTS_ACCEPT))
+                    o19import.rollback_hint(state), MISSING_DOCUMENTS_ACCEPT,
+                    MISSING_EFORM_ASSETS_ACCEPT))
     o19import.mark_done(state_dir, state, "documents", tar_sha256=tar_sha,
                         restored=True, placeholders=len(placeholders),
-                        placeholders_sha256=placeholders_digest(placeholders) if placeholders else None)
+                        placeholders_sha256=placeholders_digest(placeholders) if placeholders else None,
+                        missing_eform_assets=len(asset_gaps),
+                        missing_eform_assets_sha256=asset_gaps_digest(asset_gaps) if asset_gaps else None)
     if placeholders:
         warn("{0} attachment(s) absent from the OSCAR 19 backup. PDF notices attached; "
              "see documents-details.txt".format(len(placeholders)))
-    else:
+    if asset_gaps:
+        warn("{0} eForm asset reference(s) absent from the OSCAR 19 backup. The forms were "
+             "carried without them and no file was created; see documents-details.txt"
+             .format(len(asset_gaps)))
+    if not (placeholders or asset_gaps):
         log("documents restored and reconciled clean")

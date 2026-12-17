@@ -76,6 +76,7 @@ ACCEPT_CLASSES = (
     "charset-repair", "olis-gone", "no-documents", "no-pre-backup",
     "unverified-bundle", "carry-credentials", o19etl.ACCESS_CHANGES_ACCEPT,
     o19docs.MISSING_DOCUMENTS_ACCEPT,
+    o19docs.MISSING_EFORM_ASSETS_ACCEPT,
     o19_preflight.KEEP_UNREPAIRABLE_TEXT,
     o19_preflight.APPOINTMENT_STATUS_ACCEPT,
     o19_preflight.LOCKED_NOTES_ACCEPT,
@@ -3074,14 +3075,25 @@ def phase_report_rows(state: Dict, content: Optional[Dict]
         unchecked.append(
             "documents (P5): SKIPPED ({0} acknowledged) — document rows "
             "reference files that are not there".format(docs["skipped"]))
-    elif docs.get("status") == "done" and docs.get("placeholders"):
+    elif docs.get("status") == "done" and (docs.get("placeholders")
+                                           or docs.get("missing_eform_assets")):
         arrived.append("documents (P5): tree restored from tar {0}".format(docs["tar_sha256"][:12]))
-        findings.append(o19report.finding(
-            "advisory", "{0} chart attachment(s) absent from the OSCAR 19 backup".format(
-                docs["placeholders"]),
-            ["Source-unavailable PDF notices were attached under --accept {0}. "
-             "See documents-details.txt for the affected chart documents."
-             .format(o19docs.MISSING_DOCUMENTS_ACCEPT)]))
+        if docs.get("placeholders"):
+            findings.append(o19report.finding(
+                "advisory", "{0} chart attachment(s) absent from the OSCAR 19 backup".format(
+                    docs["placeholders"]),
+                ["Source-unavailable PDF notices were attached under --accept {0}. "
+                 "See documents-details.txt for the affected chart documents."
+                 .format(o19docs.MISSING_DOCUMENTS_ACCEPT)]))
+        if docs.get("missing_eform_assets"):
+            findings.append(o19report.finding(
+                "advisory", "{0} eForm asset reference(s) absent from the OSCAR 19 backup".format(
+                    docs["missing_eform_assets"]),
+                ["The forms were carried unchanged under --accept {0} and no stand-in file "
+                 "was created: each opens without that image, script or stylesheet until "
+                 "the clinic uploads the genuine file to the eForm Image Library. "
+                 "See documents-details.txt for the forms and file names."
+                 .format(o19docs.MISSING_EFORM_ASSETS_ACCEPT)]))
     elif docs.get("status") == "done":
         arrived.append(
             "documents (P5): tree restored from tar {0} and reconciled "
@@ -3259,6 +3271,9 @@ def import_report(ctx, progress: Dict, parity_ok: Sequence[str],
         verdict = "PASSED"
     if not problems and phases.get("documents", {}).get("placeholders"):
         verdict += " — {0} SOURCE-DOCUMENT PLACEHOLDER(S)".format(phases["documents"]["placeholders"])
+    if not problems and phases.get("documents", {}).get("missing_eform_assets"):
+        verdict += " — {0} EFORM ASSET REFERENCE(S) WITHOUT A FILE".format(
+            phases["documents"]["missing_eform_assets"])
     if not problems and retained_text:
         verdict += " — {0} TEXT VALUE(S) KEPT WITH SOURCE ENCODING ISSUES".format(
             sum(retained_text.values()))
@@ -3444,11 +3459,28 @@ def run_p7(ctx) -> None:
                 if not tar_path:
                     raise ValueError("no source documents tar is recorded")
                 entries, source_ctx = o19docs.read_documents_archive(tar_path)
-                if docs_phase.get("placeholders"):
-                    if o19docs.MISSING_DOCUMENTS_ACCEPT not in ctx["accepted"]:
+                source_assets = o19docs.source_eform_asset_names(entries, source_ctx)
+                packaged_assets = (o19docs.packaged_eform_asset_names()
+                                   if not ctx.get("dev_target") else set())
+                recorded_gaps = docs_phase.get("missing_eform_assets")
+                if docs_phase.get("placeholders") or recorded_gaps:
+                    if (docs_phase.get("placeholders")
+                            and o19docs.MISSING_DOCUMENTS_ACCEPT not in ctx["accepted"]):
                         raise ValueError("document placeholders have no recorded sign-off")
+                    if recorded_gaps and o19docs.MISSING_EFORM_ASSETS_ACCEPT not in ctx["accepted"]:
+                        raise ValueError("missing eForm assets have no recorded sign-off")
+                    # one read of the archive serves both sign-offs
                     if sha256_file(tar_path) != docs_phase.get("tar_sha256"):
                         raise ValueError("the source documents archive differs from the P5 checkpoint")
+                absent_assets = set()
+                if recorded_gaps:
+                    gaps, _escapes = o19docs.eform_asset_gaps(
+                        query, src, "eform", source_assets | packaged_assets)
+                    if (len(gaps) != recorded_gaps or o19docs.asset_gaps_digest(gaps)
+                            != docs_phase.get("missing_eform_assets_sha256")):
+                        raise ValueError("missing eForm assets differ from the P5 checkpoint")
+                    absent_assets = o19docs.asset_gap_pairs(gaps)
+                if docs_phase.get("placeholders"):
                     planned, source_problems = o19docs.document_source_gaps(
                         query, src, "document", o19docs.source_document_entries(entries, source_ctx))
                     if (source_problems or len(planned) != docs_phase["placeholders"]
@@ -3458,9 +3490,8 @@ def run_p7(ctx) -> None:
                 doc_problems, doc_lines, doc_private = o19docs.reconcile(
                     query, dst, ctx_root,
                     o19docs.source_document_names(entries, source_ctx),
-                    o19docs.source_eform_asset_names(entries, source_ctx),
-                    o19docs.packaged_eform_asset_names()
-                    if not ctx.get("dev_target") else set(), placeholders=placeholders)
+                    source_assets, packaged_assets, placeholders=placeholders,
+                    absent_assets=absent_assets)
                 doc_problems.extend(o19billing.generation_file_problems(ctx, ctx_root))
                 write_private(os.path.join(ctx["state_dir"], "verify-documents-details.txt"),
                               "\n".join(doc_private + doc_problems) + "\n"
@@ -3472,7 +3503,7 @@ def run_p7(ctx) -> None:
                 if not ctx.get("dev_target"):
                     collision_problems = o19docs.stock_collision_problems(
                         ctx["state_dir"], docs_phase.get("tar_sha256"), ctx_root,
-                        o19docs.source_eform_asset_names(entries, source_ctx))
+                        source_assets)
                     if collision_problems:
                         append_private(os.path.join(ctx["state_dir"], "verify-documents-details.txt"),
                                        "stock asset receipts:\n" + "\n".join(collision_problems) + "\n")
@@ -3480,7 +3511,8 @@ def run_p7(ctx) -> None:
                                         "verify-documents-details.txt".format(len(collision_problems)))
                     owner = HOST.document_ownership()[0]
                     unreadable = o19docs.service_readability_problems(
-                        query, dst, ctx_root, owner)
+                        query, dst, ctx_root, owner,
+                        absent_assets={ref for _fid, ref in absent_assets})
                     if unreadable:
                         append_private(os.path.join(ctx["state_dir"], "verify-documents-details.txt"),
                                        "service account cannot read:\n" + "\n".join(unreadable) + "\n")
@@ -4062,7 +4094,9 @@ def _parser(prog: str, import_mode: bool) -> argparse.ArgumentParser:
             "failure)."),
         epilog=(
             "Use --accept {0} to attach PDF notices for chart attachments "
-            "absent from the source backup.".format(o19docs.MISSING_DOCUMENTS_ACCEPT)
+            "absent from the source backup, and --accept {1} to carry eForms "
+            "whose images, scripts or stylesheets are absent from it."
+            .format(o19docs.MISSING_DOCUMENTS_ACCEPT, o19docs.MISSING_EFORM_ASSETS_ACCEPT)
             if import_mode else None))
     ap.add_argument("--bundle", metavar="FILE",
                     help="single handoff archive (.tar/.tar.gz/.tar.enc/"
@@ -4106,6 +4140,7 @@ def _parser(prog: str, import_mode: bool) -> argparse.ArgumentParser:
     advertised = (ACCEPT_CLASSES if import_mode else
                   tuple(o19_preflight.ACCEPT_IDS)
                   + ("unverified-bundle", o19docs.MISSING_DOCUMENTS_ACCEPT,
+                     o19docs.MISSING_EFORM_ASSETS_ACCEPT,
                      o19billing.LATEST_GENERATION_ACCEPT))
     ap.add_argument("--accept", action="append", default=[],
                     metavar="CLASS", choices=list(ACCEPT_CLASSES),

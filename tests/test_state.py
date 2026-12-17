@@ -3084,6 +3084,96 @@ class TestVerifyPhaseFiles(unittest.TestCase):
         details = Path(self.state_dir, "verify-documents-details.txt").read_text()
         self.assertIn("differs from the generated notice", details)
 
+    def _ctx_with_a_signed_off_eform_asset_gap(self):
+        """A P5 checkpoint that carried one eForm without its script."""
+        ctx = self._ctx()
+        html = '<script src="${oscar_image_path}fake-calc.js"></script>'
+        root = Path(self.state_dir, "target")
+        self.images = root / o19docs.TARGET_CTX / "eform" / "images"
+        self.images.mkdir(parents=True)
+        (root / o19docs.TARGET_CTX / "document").mkdir()
+        tar_path = make_tar(str(Path(self.state_dir, "source.tar.gz")),
+                            {"document/unreferenced.pdf": "synthetic file"})
+        ctx.update(dev_target=True, documents=tar_path, documents_root=str(root),
+                   accepted=[o19docs.MISSING_EFORM_ASSETS_ACCEPT])
+        ctx["state"]["phases"]["documents"] = {
+            "status": "done", "tar_sha256": o19import.sha256_file(tar_path),
+            "placeholders": 0, "placeholders_sha256": None,
+            "missing_eform_assets": 1,
+            "missing_eform_assets_sha256": o19docs.asset_gaps_digest(
+                [("30", "FAKE Screening", "fake-calc.js")]),
+        }
+        self.eform_rows = [["30", "FAKE Screening", html]]
+        fallback = ctx["query"]
+
+        def query(sql, db=None):
+            if sql.startswith("SELECT fid, form_name, form_html FROM "):
+                return [list(row) for row in self.eform_rows]
+            return fallback(sql, db)
+
+        ctx["query"] = query
+        return ctx
+
+    def _verification_fails_with(self, ctx, reason):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            o19import.run_p7(ctx)
+        self.assertIn(reason, Path(self.state_dir, "verify-documents-details.txt").read_text())
+
+    def test_final_verification_carries_and_reports_signed_off_eform_asset_gaps(self):
+        ctx = self._ctx_with_a_signed_off_eform_asset_gap()
+        o19import.run_p7(ctx)
+        report = Path(self.state_dir, "import-report.txt").read_text()
+        self.assertIn("PASSED — 1 EFORM ASSET REFERENCE(S) WITHOUT A FILE", report)
+        self.assertIn("1 eForm asset reference(s) absent from the OSCAR 19 backup", report)
+        self.assertIn("--accept " + o19docs.MISSING_EFORM_ASSETS_ACCEPT, report)
+        # a form or file name can carry a clinician's name
+        self.assertNotIn("fake-calc.js", report)
+        self.assertNotIn("FAKE Screening", report)
+        self.assertIn("eForm 'FAKE Screening' (fid 30): fake-calc.js",
+                      Path(self.state_dir, "verify-documents-details.txt").read_text())
+        self.assertEqual(list(self.images.iterdir()), [])
+
+    def test_final_verification_refuses_eform_asset_gaps_with_no_recorded_sign_off(self):
+        ctx = self._ctx_with_a_signed_off_eform_asset_gap()
+        ctx["accepted"] = [o19docs.MISSING_DOCUMENTS_ACCEPT]
+        self._verification_fails_with(ctx, "missing eForm assets have no recorded sign-off")
+
+    def test_final_verification_refuses_eform_asset_gaps_that_changed_since_p5(self):
+        ctx = self._ctx_with_a_signed_off_eform_asset_gap()
+        self.eform_rows.append(["31", "FAKE Other", '<img src="${oscar_image_path}other.png">'])
+        self._verification_fails_with(ctx, "missing eForm assets differ from the P5 checkpoint")
+
+    def test_final_verification_refuses_a_different_archive_for_eform_asset_gaps(self):
+        ctx = self._ctx_with_a_signed_off_eform_asset_gap()
+        ctx["state"]["phases"]["documents"]["tar_sha256"] = "0" * 64
+        self._verification_fails_with(
+            ctx, "the source documents archive differs from the P5 checkpoint")
+
+    def test_final_verification_refuses_a_stand_in_for_a_signed_off_eform_asset(self):
+        ctx = self._ctx_with_a_signed_off_eform_asset_gap()
+        (self.images / "fake-calc.js").write_text("// stand-in placed by hand")
+        self._verification_fails_with(ctx, "has no file in the source documents tar")
+
+    def test_final_verification_does_not_probe_a_signed_off_absent_eform_asset(self):
+        # On a packaged target the service account opens every referenced
+        # file. Without the sign-off reaching that probe, an import that P5
+        # carried would fail here on the very gap that was signed off -- and
+        # only on a packaged host, which the development-target tests skip.
+        ctx = self._ctx_with_a_signed_off_eform_asset_gap()
+        ctx.update(dev_target=False, schema_contract={"schema": {"tables": []}})
+        with mock.patch.object(o19import.schema_contract, "capture", return_value={}), \
+                mock.patch.object(o19import.schema_contract, "differences", return_value=[]), \
+                mock.patch.object(o19import.schema_contract, "foreign_key_violations",
+                                  return_value=[]), \
+                mock.patch.object(o19docs, "packaged_eform_asset_names", return_value=set()), \
+                mock.patch.object(o19docs, "stock_collision_problems", return_value=[]), \
+                mock.patch.object(o19import.HOST, "document_ownership",
+                                  return_value=("unused", "2750", "0640")), \
+                mock.patch.object(o19docs, "service_readability_problems",
+                                  return_value=[]) as probe:
+            o19import.run_p7(ctx)
+        self.assertEqual(probe.call_args.kwargs["absent_assets"], {"fake-calc.js"})
+
     def test_private_files_carry_the_identifiers_and_report_the_counts(
             self):
         ctx = self._ctx()

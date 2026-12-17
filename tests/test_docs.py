@@ -652,6 +652,157 @@ class TestServiceAccountDocumentReadability(unittest.TestCase):
                     query, "carlos", root, "unused"),
                     [os.path.join(doc_dir, "pipe")])
 
+    def test_a_signed_off_absent_asset_is_skipped_only_while_nothing_sits_there(self):
+        with tempfile.TemporaryDirectory(prefix="o19-readability-") as root:
+            image_dir = os.path.join(root, "eform", "images")
+            os.makedirs(image_dir)
+            html = '<script src="${oscar_image_path}fake-calc.js"></script>'
+
+            def query(sql):
+                return [(html,)] if "SELECT form_html" in sql else []
+
+            probed = []
+
+            def run_probe(command, **kwargs):
+                probed.extend(json.loads(kwargs["input"]))
+                return subprocess.CompletedProcess(command, 0, "[]", "")
+
+            with mock.patch.object(o19docs.subprocess, "run", side_effect=run_probe):
+                o19docs.service_readability_problems(
+                    query, "carlos", root, "unused", absent_assets={"fake-calc.js"})
+                self.assertEqual(probed, [], "an absent, signed-off asset was probed")
+                # Whatever appears at that path is not what was signed off.
+                os.mkdir(os.path.join(image_dir, "fake-calc.js"))
+                o19docs.service_readability_problems(
+                    query, "carlos", root, "unused", absent_assets={"fake-calc.js"})
+            self.assertEqual(probed, [os.path.join(image_dir, "fake-calc.js")])
+
+
+class TestEformAssetsAbsentFromTheSource(unittest.TestCase):
+    """The --accept missing-eform-assets sign-off, below the driver.
+
+    The names are synthetic. A real form or file name can carry a
+    clinician's name, which is why these tests also pin where a name may
+    appear."""
+
+    FLAG = o19docs.MISSING_EFORM_ASSETS_ACCEPT
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="o19-asset-gaps-")
+        self.addCleanup(shutil.rmtree, self.root)
+        os.makedirs(os.path.join(self.root, "document"))
+        self.images = os.path.join(self.root, "eform", "images")
+        os.makedirs(self.images)
+
+    def query_for(self, rows):
+        def query(sql):
+            return list(rows) if "form_html" in sql else []
+        return query
+
+    def test_gaps_are_the_flat_references_no_available_file_answers(self):
+        rows = [
+            ("30", "FAKE Screening", '<img src="${oscar_image_path}/fake-info.png">'
+                                     '<img src="${oscar_image_path}present.png">'
+                                     '<img src="${oscar_image_path}packaged.png">'),
+            ("108", "FAKE Label", '<link href="${oscar_image_path}fake.css">'
+                                  '<img src="${oscar_image_path}present.png?v=2">'
+                                  '<img src="${oscar_image_path}sub/nested.png">'),
+            ("7", "FAKE Escape", '<img src="${oscar_image_path}../outside.png">'),
+        ]
+        gaps, escapes = o19docs.eform_asset_gaps(
+            self.query_for(rows), "o19_import", "eform", {"present.png", "packaged.png"})
+        # numeric form order, whatever order the rows came back in
+        self.assertEqual(gaps, [("30", "FAKE Screening", "fake-info.png"),
+                                ("108", "FAKE Label", "fake.css")])
+        self.assertEqual(len(escapes), 1)
+        self.assertIn("escapes eform/images", escapes[0])
+
+    def test_the_canonical_rich_text_letter_row_is_not_read_from_the_source(self):
+        asked = []
+
+        def query(sql):
+            asked.append(sql)
+            return []
+
+        o19docs.eform_asset_gaps(query, "o19_import", "eform", set())
+        self.assertIn("Rich Text Letter Generator", asked[0])
+        self.assertIn("`o19_import`.`eform`", asked[0])
+
+    def test_the_checkpoint_digest_follows_the_forms_and_references_only(self):
+        gaps = [("30", "FAKE Screening", "a.png"), ("108", "FAKE Label", "b.css")]
+        renamed = [("108", "FAKE Label, renamed", "b.css"), ("30", "FAKE Screening", "a.png")]
+        self.assertEqual(o19docs.asset_gaps_digest(gaps), o19docs.asset_gaps_digest(renamed))
+        self.assertNotEqual(o19docs.asset_gaps_digest(gaps),
+                            o19docs.asset_gaps_digest(gaps[:1]))
+        self.assertNotEqual(o19docs.asset_gaps_digest(gaps),
+                            o19docs.asset_gaps_digest([("31", "x", "a.png"), gaps[1]]))
+        # the same form asking for a different file is a different sign-off
+        self.assertNotEqual(o19docs.asset_gaps_digest(gaps),
+                            o19docs.asset_gaps_digest([("30", "FAKE Screening", "c.png"), gaps[1]]))
+
+    def test_a_signed_off_gap_is_carried_and_no_file_is_created(self):
+        rows = [("30", "FAKE Screening", '<img src="${oscar_image_path}fake-info.png">')]
+        problems, lines, private = o19docs.reconcile(
+            self.query_for(rows), "carlos", self.root, source_document_names=set(),
+            source_asset_names=set(), packaged_asset_names=set(),
+            absent_assets={("30", "fake-info.png")})
+        self.assertEqual(problems, [])
+        self.assertEqual(os.listdir(self.images), [])
+        counted = [line for line in lines if self.FLAG in line]
+        self.assertEqual(len(counted), 1, lines)
+        self.assertTrue(counted[0].startswith("1 eForm asset reference(s)"))
+        # the shareable report counts; only the private lines name
+        self.assertFalse([line for line in lines if "fake-info" in line or "FAKE" in line])
+        self.assertTrue(any("FAKE Screening" in line and "fake-info.png" in line
+                            for line in private))
+
+    def test_the_sign_off_covers_exactly_the_reviewed_form_and_reference(self):
+        rows = [("30", "FAKE Screening", '<img src="${oscar_image_path}fake-info.png">'
+                                         '<img src="${oscar_image_path}other.png">'),
+                ("31", "FAKE Copy", '<img src="${oscar_image_path}fake-info.png">')]
+        problems, _lines, _private = o19docs.reconcile(
+            self.query_for(rows), "carlos", self.root,
+            absent_assets={("30", "fake-info.png")})
+        self.assertEqual(len(problems), 2, problems)
+        self.assertTrue(any("fid 30" in p and "other.png" in p for p in problems))
+        self.assertTrue(any("fid 31" in p and "fake-info.png" in p for p in problems))
+
+    def test_without_the_sign_off_a_missing_asset_still_blocks(self):
+        rows = [("30", "FAKE Screening", '<img src="${oscar_image_path}fake-info.png">')]
+        problems, lines, _private = o19docs.reconcile(
+            self.query_for(rows), "carlos", self.root)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("references missing image asset: fake-info.png", problems[0])
+        self.assertFalse([line for line in lines if self.FLAG in line])
+
+    def test_a_stand_in_placed_on_the_target_is_refused_not_carried(self):
+        Path(self.images, "fake-info.png").write_bytes(b"stand-in (test migration)")
+        rows = [("30", "FAKE Screening", '<img src="${oscar_image_path}fake-info.png">')]
+        problems, lines, _private = o19docs.reconcile(
+            self.query_for(rows), "carlos", self.root, source_document_names=set(),
+            source_asset_names=set(), packaged_asset_names=set(),
+            absent_assets={("30", "fake-info.png")})
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("has no file in the source documents tar", problems[0])
+        self.assertFalse([line for line in lines if self.FLAG in line])
+
+    def test_a_sign_off_the_imported_forms_do_not_make_is_a_problem(self):
+        rows = [("30", "FAKE Screening", '<img src="${oscar_image_path}other.png">')]
+        Path(self.images, "other.png").write_bytes(b"image")
+        problems, _lines, _private = o19docs.reconcile(
+            self.query_for(rows), "carlos", self.root,
+            absent_assets={("30", "fake-info.png")})
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("does not reference fake-info.png", problems[0])
+
+    def test_an_escaping_reference_is_never_covered_by_the_sign_off(self):
+        rows = [("30", "FAKE Screening", '<img src="${oscar_image_path}../outside.png">')]
+        problems, _lines, _private = o19docs.reconcile(
+            self.query_for(rows), "carlos", self.root,
+            absent_assets={("30", "../outside.png")})
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("escapes eform/images", problems[0])
+
 
 class TestMoveIntoPlace(unittest.TestCase):
 
