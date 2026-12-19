@@ -385,6 +385,34 @@ fresh assessment and import with the matched packages. The
 [application runbook](https://github.com/carlos-emr/carlos/blob/main/docs/o19-import-deb.md#beta8-package-pair-and-a-beta7-import-already-in-progress)
 has the complete recovery sequence.
 
+### Native form history from OSCAR Galaxy 19
+
+Use the matching CARLOS schema manifest format 7 and carlos-ctl 1.5.4 for
+Rourke 2017 in Ontario or BC and BC-AR 2020 in BC. Form packages and their
+approved catalogue govern display. Import uses the ordinary `import-o19`
+workflow and needs no activation option. Older CLI versions refuse format 7.
+
+A dump can omit an entire optional family. If present, include the Rourke
+parent and flag table together, or the BC-AR header and both child tables.
+Staging checks the mapping and destination province. Before copying, the
+importer checks complete columns, compatible types, answer keys, page
+numbers, exact flag ownership and the patient link for every version.
+A populated BC-AR source requires a target with the BC tables. A flag from
+a different edition requires its own reviewed parent mapping.
+
+P4 and P7 check original values as well as counts. Blank text, absent
+answers, SQL NULL, zero dates, notes and author timestamps stay distinct.
+Neither `--accept unknown-as-archive` nor content sign-off can clear a
+native form preservation failure. Retain the staged database and inspect
+the table-level report before retrying with a corrected package pair or
+complete source. Do not change the clinical data to pass a check.
+
+If an older import put these tables in the archive, retain the archive and
+source backup. Assess the live rows against the original in isolation.
+Installing this version does not merge a previous archive into a live
+chart. Do not repeat a fresh import over a database with later edits.
+Follow the CARLOS [native form recovery guidance](https://github.com/carlos-emr/carlos/blob/feature/configurable-native-forms/docs/native-forms/import-validation.md).
+
 ### Attachments absent from an OSCAR 19 backup
 
 Run `import-o19 --dry-run` with the complete backup set to check the staged

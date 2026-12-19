@@ -135,7 +135,7 @@ class TestEnvelope(unittest.TestCase):
                                  [{} for _ in added_keys])
 
     def test_schema_format_selects_the_destination_clinic_features(self):
-        for version in (4, 5, 6):
+        for version in (4, 5, 6, 7):
             with self.subTest(version=version):
                 _write(self.tmp.name, "o19map-schema", format=version)
                 data = o19manifest.load("o19map-schema", include_format=True)

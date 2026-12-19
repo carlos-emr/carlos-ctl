@@ -1,0 +1,360 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 CARLOS Contributors
+"""Preservation checks for native OSCAR 19 Rourke and BC antenatal records."""
+import contextlib
+import tempfile
+import unittest
+from unittest import mock
+
+from carlos_ctl import o19etl, o19forms, o19import, o19manifest
+
+
+ROURKE = ("formRourke2017", "form_boolean_value")
+BCAR = ("formBCAR2020", "formBCAR2020Data", "formBCAR2020Text")
+SUPPORTED = (("on", ROURKE), ("bc", ROURKE), ("bc", BCAR))
+
+
+# OSCAR Galaxy 19.5036 schema with repeated well-child visits factored out.
+# Keep this fixture independent of the generated application manifest.
+def rourke_types():
+    fields = {"ID": "int(10)", "demographic_no": "int(10)", "provider_no": "varchar(6)",
+              "formCreated": "date", "formEdited": "timestamp", "c_birthDate": "date",
+              "start_of_gestation": "date", "c_male": "varchar(2)", "c_female": "varchar(2)",
+              "c_fsa": "char(3)", "c_lastVisited": "char(3)", "c_pName": "varchar(60)",
+              "c_birthWeight": "varchar(7)", "c_dischargeWeight": "varchar(7)",
+              "c_headCirc": "varchar(6)", "c_length": "varchar(6)", "c_APGAR1min": "int(11)",
+              "c_APGAR5min": "int(11)", "p4_bmi48m": "varchar(10)"}
+    fields.update(c_birthRemarks="text", c_riskFactors="text", c_famHistory="text",
+                  p2_immunization6m="text", p4_nippisingattained="text",
+                  p4_development36m="text", p4_development60m="text", p4_bmi24m="varchar(5)")
+    for page, ages in ((1, ("1w", "2w", "1m")), (2, ("2m", "4m", "6m")),
+                       (3, ("9m", "12m", "15m")), (4, ("18m", "24m", "48m"))):
+        visits = {"date": "date", "ht": "varchar(5)", "wt": "varchar(5)", "hc": "varchar(5)",
+                  "signature": "varchar(250)", "pConcern": "text", "development": "text",
+                  "problems": "text", "education": "text"}
+        if page == 1:
+            visits.update(pNutrition="text", pPhysical="text", immunization="text")
+        else:
+            visits.update(nutrition="text", physical="text")
+        for age in ages:
+            fields.update({f"p{page}_{name}{age}": kind for name, kind in visits.items()
+                           if not (age == "48m" and name == "hc")})
+    return fields
+
+
+BC_CHILD = {"form_id": "int(10)", "provider_no": "varchar(6)", "page_no": "int(1)",
+            "field": "varchar(255)", "field_edited": "timestamp"}
+TYPES = {
+    BCAR[0]: {"id": "int(10)", "demographic_no": "int(10)", "provider_no": "varchar(6)",
+              "formCreated": "date", "formEdited": "timestamp"},
+    BCAR[1]: {**BC_CHILD, "val": "varchar(255)"},
+    BCAR[2]: {**BC_CHILD, "val": "text"},
+    ROURKE[1]: {"form_name": "varchar(50)", "form_id": "int(10)",
+                "field_name": "varchar(50)", "value": "tinyint(1)"},
+    ROURKE[0]: rourke_types(),
+}
+NULLABLE = {BCAR[0]: {"formCreated"}, ROURKE[1]: {"value"}}
+
+
+def entries(family):
+    return {table: {"class": "copy", "native_form": "verbatim-v1", "cols": list(TYPES[table])}
+            for table in family}
+
+
+def shape(table, column, charset):
+    sql_type = TYPES[table][column]
+    nullable = (column not in ("ID", "formEdited") if table == ROURKE[0]
+                else column in NULLABLE.get(table, ()))
+    kind = sql_type.split("(")[0]
+    is_text = kind in ("char", "varchar", "text")
+    return {"type": kind, "column_type": sql_type, "nullable": nullable,
+            "charset": charset if is_text else None,
+            "collation": charset + "_general_ci" if is_text else None}
+
+
+def schema(family, charset):
+    result = {table: {col: shape(table, col, charset) for col in TYPES[table]}
+              for table in family}
+    result["demographic"] = {"demographic_no": {"type": "int", "column_type": "int(10)",
+                                               "nullable": False}}
+    return result
+
+
+def counts(*fragments):
+    """Return one anomaly for the named check, independent of query order."""
+    def answer(sql):
+        return [["1" if all(part in sql for part in fragments) else "0"]]
+    return mock.Mock(side_effect=answer)
+
+
+class TestNativeFormManifest(unittest.TestCase):
+    def test_packaged_profiles_copy_every_supported_column(self):
+        manifest = o19manifest.load("o19map-schema", include_format=True)
+        self.assertGreaterEqual(manifest["format"], 7)
+        for province, family in SUPPORTED:
+            with self.subTest(province=province, tables=family):
+                profile = manifest if province == "on" else manifest["PROFILES"][province]
+                tables = profile["TABLES"]
+                self.assertEqual(o19forms.manifest_problems(tables, family, province), [])
+                for table in family:
+                    self.assertEqual(tables[table]["class"], "copy")
+                    self.assertEqual(tables[table]["native_form"], "verbatim-v1")
+                    self.assertCountEqual(tables[table]["cols"], TYPES[table])
+
+    def test_unrelated_source_needs_no_native_form_mapping(self):
+        tables = {"formRourke2009": {"class": "copy", "cols": ["ID"]}}
+        query = mock.Mock(side_effect=AssertionError("No native forms to query"))
+        for province in ("on", "bc"):
+            with self.subTest(province=province):
+                self.assertEqual(o19forms.manifest_problems(tables, list(tables), province), [])
+                self.assertEqual(o19forms.precheck(query, "src", {}, {}, tables, province), [])
+                self.assertEqual(o19forms.verify(query, "src", "dst", {}, {}, tables, province),
+                                 ([], []))
+
+    def test_each_supported_family_and_both_together(self):
+        for province, family in (*SUPPORTED, ("bc", ROURKE + BCAR)):
+            with self.subTest(province=province, tables=family):
+                self.assertEqual(o19forms.manifest_problems(entries(family), family, province), [])
+
+    def test_restored_table_case_cannot_hide_a_partial_family_before_normalization(self):
+        for province, family in SUPPORTED:
+            with self.subTest(province=province):
+                restored = [name.upper() for name in family]
+                self.assertEqual(o19forms.manifest_problems(entries(family), restored, province), [])
+                self.assertTrue(o19forms.manifest_problems(entries(family), restored[:-1], province))
+
+    def test_omission_duplicate_and_key_substitution_in_copy_columns_are_refused(self):
+        for table, key in ((ROURKE[0], "ID"), (ROURKE[1], "form_name"), (BCAR[0], "id"),
+                           (BCAR[1], "page_no"), (BCAR[2], "field")):
+            family = ROURKE if table in ROURKE else BCAR
+            rules = entries(family)
+            rest = [name for name in TYPES[table] if name != key]
+            for columns in (rest, rest + [rest[0]], rest + ["other_column"]):
+                with self.subTest(table=table, key=key, last=columns[-1]):
+                    rules[table]["cols"] = columns
+                    self.assertTrue(o19forms.manifest_problems(rules, family, "bc"))
+
+    def test_partial_source_or_incomplete_manifest_refuses_copy(self):
+        for province, family in SUPPORTED:
+            for missing in family:
+                with self.subTest(province=province, missing=missing):
+                    complete = entries(family)
+                    incomplete = {t: e for t, e in complete.items() if t != missing}
+                    self.assertTrue(o19forms.manifest_problems(complete, list(incomplete), province))
+                    self.assertTrue(o19forms.manifest_problems(incomplete, family, province))
+
+    def test_ordinary_copy_rule_is_insufficient_for_native_forms(self):
+        for province, family in SUPPORTED:
+            for table in family:
+                with self.subTest(province=province, table=table):
+                    rules = entries(family)
+                    del rules[table]["native_form"]
+                    self.assertTrue(o19forms.manifest_problems(rules, family, province))
+
+    def test_mapping_cannot_replace_or_transform_a_clinical_value(self):
+        for province, family in SUPPORTED:
+            for table in family:
+                original = entries(family)
+                field = original[table]["cols"][-1]
+                for change in ({"class": "archive"}, {"native_form": "unknown"},
+                               {"renames": {field: "other_column"}},
+                               {"value_exprs": {field: "NULL"}}):
+                    with self.subTest(province=province, table=table, change=change):
+                        altered = {**original, table: {**original[table], **change}}
+                        self.assertTrue(o19forms.manifest_problems(altered, family, province))
+
+
+class TestNativeFormPrecheck(unittest.TestCase):
+    def test_legacy_and_target_character_sets_may_differ(self):
+        for province, family in SUPPORTED:
+            with self.subTest(province=province, tables=family):
+                source = schema(family, "utf8mb3")
+                target = schema(family, "utf8mb4")
+                self.assertEqual(o19forms.precheck(mock.Mock(return_value=[["0"]]), "src",
+                                                   source, target, entries(family), province), [])
+
+    def test_display_width_is_compatible_but_signedness_is_significant(self):
+        source = schema(BCAR, "utf8mb3")
+        target = schema(BCAR, "utf8mb4")
+        query = mock.Mock(return_value=[["0"]])
+        for kind, blocked in (("int", False), ("int(11)", False), ("int(10) unsigned", True)):
+            with self.subTest(kind=kind):
+                target[BCAR[0]]["id"]["column_type"] = kind
+                issues = o19forms.precheck(query, "src", source, target, entries(BCAR), "bc")
+                self.assertEqual(bool(issues), blocked)
+
+    def test_generated_target_or_unmapped_source_answer_blocks_before_row_queries(self):
+        query = mock.Mock(side_effect=AssertionError("Incompatible schema must stop before reads"))
+        for change in ("generated", "extra", "narrow_charset"):
+            with self.subTest(change=change):
+                source = schema(BCAR, "utf8mb3")
+                target = schema(BCAR, "utf8mb4")
+                if change == "generated":
+                    target[BCAR[2]]["val"]["generated"] = True
+                elif change == "extra":
+                    source[BCAR[2]]["clinic_answer"] = source[BCAR[2]]["val"]
+                else:
+                    target[BCAR[2]]["val"]["charset"] = "latin1"
+                self.assertTrue(o19forms.precheck(query, "src", source, target, entries(BCAR), "bc"))
+
+    def test_only_an_empty_bc_family_can_be_skipped_in_ontario(self):
+        source = schema(BCAR, "utf8mb3")
+        empty = mock.Mock(return_value=[["0"]])
+        self.assertEqual(o19forms.precheck(empty, "src", source, {}, {}, "on"), [])
+        for table in BCAR:
+            with self.subTest(populated=table):
+                query = counts(o19etl.ident(table))
+                self.assertTrue(o19forms.precheck(query, "src", source, {}, {}, "on"))
+
+    def test_column_loss_and_storage_changes_block_import(self):
+        for table, column in ((ROURKE[0], "start_of_gestation"), (ROURKE[1], "value"),
+                              (BCAR[0], "formCreated"), (BCAR[1], "page_no"), (BCAR[2], "val")):
+            family = BCAR if table in BCAR else ROURKE
+            for change in ("dropped", "changed_type", "changed_nullability"):
+                with self.subTest(table=table, column=column, change=change):
+                    source = schema(family, "utf8mb3")
+                    target = schema(family, "utf8mb4")
+                    info = target[table][column]
+                    if change == "dropped":
+                        del target[table][column]
+                    elif change == "changed_type":
+                        info.update(type="varchar", column_type="varchar(20)")
+                    else:
+                        info["nullable"] = not info["nullable"]
+                    self.assertTrue(o19forms.precheck(mock.Mock(return_value=[["0"]]), "src",
+                                                       source, target, entries(family), "bc"))
+
+
+class TestNativeFormCopy(unittest.TestCase):
+    def test_nullable_zero_dates_are_verbatim_in_copy_and_parity(self):
+        """A zero date, an absent date and a real observation date remain distinct."""
+        for family in (ROURKE, BCAR):
+            table = family[0]
+            entry = entries(family)[table]
+            columns = schema(family, "utf8mb4")[table]
+            sql = o19etl.copy_statement(table, entry, "src", "dst", columns)
+            self.assertNotIn("NULLIF", sql)
+            self.assertNotIn("0000-00-00", sql)
+            dates = [name for name, info in columns.items() if info["type"] == "date"]
+            self.assertIn("formCreated", dates)
+            for name in dates:
+                with self.subTest(table=table, column=name):
+                    original = "s." + o19etl.ident(name)
+                    self.assertIn(original, sql)
+                    self.assertEqual(o19etl.written_expr(entry, name, columns), original)
+
+    def test_ordinary_copy_keeps_existing_zero_date_policy(self):
+        entry = {"class": "copy", "cols": ["formCreated"]}
+        columns = {"formCreated": shape(BCAR[0], "formCreated", "utf8mb4")}
+        sql = o19etl.copy_statement("other", entry, "src", "dst", columns)
+        expected = o19etl.written_expr(entry, "formCreated", columns)
+        self.assertIn("NULLIF", expected)
+        self.assertIn(expected, sql)
+
+
+class TestNativeFormHistory(unittest.TestCase):
+    def setUp(self):
+        self.family = ROURKE + BCAR
+        self.source = schema(self.family, "utf8mb3")
+        self.target = schema(self.family, "utf8mb4")
+        self.rules = entries(self.family)
+
+    def precheck(self, query):
+        return o19forms.precheck(query, "src", self.source, self.target, self.rules, "bc")
+
+    def verify(self, query):
+        return o19forms.verify(query, "src", "dst", self.source, self.target, self.rules, "bc")
+
+    def test_failed_query_cannot_be_mistaken_for_zero_differences(self):
+        for operation in (self.precheck, self.verify):
+            with self.subTest(operation=operation.__name__):
+                with self.assertRaisesRegex(RuntimeError, "query failed"):
+                    operation(mock.Mock(side_effect=RuntimeError("query failed")))
+
+    def test_missing_and_unmatched_demographics_block_import(self):
+        for parent in (ROURKE[0], BCAR[0]):
+            with self.subTest(parent=parent):
+                query = counts(o19etl.ident(parent), o19etl.ident("demographic"))
+                self.assertTrue(self.precheck(query))
+        del self.source["demographic"]
+        self.assertTrue(self.precheck(counts("COUNT(*)", o19etl.ident(ROURKE[0]))))
+
+    def test_orphaned_boolean_short_and_long_answers_block_import_and_verification(self):
+        for child, parent in ((ROURKE[1], ROURKE[0]), (BCAR[1], BCAR[0]), (BCAR[2], BCAR[0])):
+            with self.subTest(table=child):
+                check = counts(o19etl.ident(child), o19etl.ident(parent), "form_id")
+                self.assertTrue(self.precheck(check))
+                _, bad = self.verify(check)
+                self.assertTrue(any(child in problem for problem in bad))
+
+    def test_invalid_page_or_empty_field_name_is_an_invalid_answer_link(self):
+        for table in BCAR[1:]:
+            with self.subTest(table=table):
+                query = counts(o19etl.ident(table), "page_no", "BETWEEN 0 AND 6", "TRIM")
+                self.assertTrue(self.precheck(query))
+        self.assertTrue(self.precheck(counts("form_name", "formRourke2017", "field_name", "TRIM")))
+
+    def test_different_text_key_collations_are_not_assumed_to_be_equivalent(self):
+        for table, key in ((ROURKE[1], "field_name"), (BCAR[1], "field")):
+            with self.subTest(table=table):
+                info = self.source[table][key]
+                original = info["collation"]
+                info["collation"] = "utf8mb3_bin"
+                self.assertTrue(self.precheck(mock.Mock(side_effect=AssertionError("unexpected query"))))
+                info["collation"] = original
+
+    def test_unsupported_flag_edition_needs_its_own_mapping(self):
+        result = self.precheck(counts("form_name", "WHERE NOT", "formRourke2017"))
+        self.assertTrue(any("edition mapping" in line for line in result))
+
+    def test_duplicate_revisions_and_answer_keys_block_import(self):
+        for table in self.family:
+            with self.subTest(table=table):
+                self.assertTrue(self.precheck(counts(o19etl.ident(table), "GROUP BY")))
+
+    def test_only_exact_matches_pass_for_all_revisions_and_children(self):
+        query = mock.Mock(return_value=[["0"]])
+        ok, bad = self.verify(query)
+        self.assertEqual(bad, [])
+        self.assertEqual(len(ok), len(self.family))
+        comparisons = [call.args[0] for call in query.call_args_list
+                       if o19etl.ident("src") in call.args[0] and o19etl.ident("dst") in call.args[0]]
+        for table in self.family:
+            with self.subTest(table=table):
+                matches = [sql for sql in comparisons if o19etl.ident(table) in sql]
+                self.assertEqual(len(matches), 1)
+                sql = matches[0]
+                self.assertIn("LEFT JOIN", sql)
+                self.assertIn("IS NULL", sql)
+                self.assertGreaterEqual(sql.count("<=>"), len(TYPES[table]))
+                # Recheck both sides of every text comparison independently of key collation.
+                text_columns = sum(bool(info["charset"]) for info in self.source[table].values())
+                self.assertGreaterEqual(sql.count("BINARY"), 2 * text_columns)
+                self.assertGreaterEqual(sql.count("utf8mb4"), 2 * text_columns)
+                for column in self.source[table]:
+                    self.assertGreaterEqual(sql.count(o19etl.ident(column)), 2)
+
+    def test_single_missing_or_changed_row_fails_verification(self):
+        for table in self.family:
+            with self.subTest(table=table):
+                query = counts(o19etl.ident("src"), o19etl.ident("dst"), o19etl.ident(table))
+                ok, bad = self.verify(query)
+                self.assertTrue(any(table in problem for problem in bad))
+                self.assertEqual(len(ok), len(self.family) - 1)
+
+    def test_content_acknowledgement_cannot_waive_a_changed_form_answer(self):
+        """The P4 and P7 review gates must retain independent form verification failures."""
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            for function in ("row_parity", "preserved_parity", "preserved_content_parity",
+                             "copy_content_parity", "merge_content_parity", "archived_column_parity"):
+                stack.enter_context(mock.patch.object(o19etl, function,
+                                                      side_effect=lambda *args, **kwargs: ([], [])))
+            stack.enter_context(mock.patch.object(o19etl, "introspect_columns", return_value={}))
+            mismatch = "formBCAR2020Text: 1 missing or changed native form rows"
+            stack.enter_context(mock.patch.object(o19forms, "verify", return_value=([], [mismatch])))
+            context = {"state_dir": directory, "query": mock.Mock(), "target_db": "dst",
+                       "province": "bc", "archive_schema": "archive", "accepted": {"content-migration"}}
+            for phase in ("P4", "P7"):
+                with self.subTest(phase=phase):
+                    _, bad = o19import._row_parity(context, phase=phase)
+                    self.assertIn(mismatch, bad)

@@ -1,3 +1,12 @@
+carlos-ctl (1.5.4) resolute; urgency=medium
+
+  * Read OSCAR 19 schema manifest format 7. Verify complete Rourke 2017
+    and BC-AR 2020 histories, patient links and every stored answer.
+  * Refuse incomplete and incompatible native form migrations before
+    copying. Preserve original dates, blank answers and SQL NULL values.
+
+ -- CARLOS EMR Maintainers <michael@maplecreekmedical.ca>  Sat, 19 Dec 2026 01:05:00 -0500
+
 carlos-ctl (1.5.3) resolute; urgency=medium
 
   * Add the import-o19 sign-off --accept missing-eform-assets for an

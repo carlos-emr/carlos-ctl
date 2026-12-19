@@ -1,0 +1,189 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 CARLOS Contributors
+"""Exercise native form import and verification on disposable MariaDB schemas."""
+import os
+import shutil
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import uuid
+
+from carlos_ctl import o19etl, o19forms, o19import
+from .test_o19_native_forms import BCAR, ROURKE, TYPES, entries, shape
+
+
+def table_ddl(table, source):
+    """Use Galaxy's short unique indexes on staging and full keys on the CARLOS side."""
+    charset = "utf8mb3" if source else "utf8mb4"
+    columns = []
+    for column, kind in TYPES[table].items():
+        nulls = "NULL" if shape(table, column, charset)["nullable"] else "NOT NULL"
+        default = " DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP" if kind == "timestamp" else ""
+        columns.append(f"`{column}` {kind} {nulls}{default}")
+    if table == ROURKE[0]:
+        columns.append("PRIMARY KEY (ID)")
+    elif table == ROURKE[1]:
+        columns.append("PRIMARY KEY (form_name, form_id, field_name)")
+    elif table == BCAR[0]:
+        columns.append("UNIQUE KEY id (id)")
+    else:
+        key = "`field`(20)" if source else "`field`"
+        columns.append(f"UNIQUE KEY form_data (form_id, page_no, {key})")
+    engine = "MyISAM" if source and table == ROURKE[0] else "InnoDB"
+    return (f"CREATE TABLE `{table}` ({', '.join(columns)}) ENGINE={engine} "
+            f"DEFAULT CHARSET={charset} COLLATE={charset}_general_ci")
+
+
+@unittest.skipUnless(os.environ.get("CARLOS_TEST_MARIADB_SOCKET") and shutil.which("mariadb"),
+                     "set CARLOS_TEST_MARIADB_SOCKET for native form import tests")
+class TestNativeFormsMariaDB(unittest.TestCase):
+    def setUp(self):
+        self.client = ["mariadb", "--no-defaults", "--user=root", "--protocol=socket",
+                       "--socket=" + os.environ["CARLOS_TEST_MARIADB_SOCKET"]]
+        prefix = "forms_test_" + uuid.uuid4().hex
+        self.src, self.dst = prefix + "_src", prefix + "_dst"
+        for db in (self.src, self.dst):
+            self.plain(f"CREATE DATABASE `{db}`")
+            self.addCleanup(self.plain, f"DROP DATABASE `{db}`")
+        self.writer = o19import.make_etl_query(self.client, statement_timeout=20)
+
+    def plain(self, sql):
+        result = subprocess.run(self.client + ["--batch", "--skip-column-names", "--default-character-set=utf8mb4"],
+                                input="SET time_zone='+00:00'; " + sql, text=True, capture_output=True,
+                                check=True, timeout=30)
+        return o19import.batch_rows(result.stdout)
+
+    def prepare(self, family):
+        self.rules = entries(family)
+        for db in (self.src, self.dst):
+            ddl = [f"USE `{db}`", "CREATE TABLE demographic (demographic_no INT PRIMARY KEY)",
+                   "INSERT INTO demographic VALUES (41),(42)"]
+            ddl.extend(table_ddl(table, db == self.src) for table in family)
+            self.plain("; ".join(ddl))
+        self.source = o19etl.introspect_columns(self.plain, self.src)
+        self.target = o19etl.introspect_columns(self.plain, self.dst)
+
+    def seed_rourke(self):
+        self.writer(f"""
+            USE `{self.src}`;
+            INSERT INTO formRourke2017
+                (ID, demographic_no, provider_no, formCreated, formEdited, c_birthDate,
+                 c_birthRemarks, c_riskFactors, c_APGAR1min, c_length)
+            VALUES (101,41,'000011','2019-05-05','2019-05-05 11:00:00','0000-00-00',
+                    NULL,'',-1,'001.0'),
+                   (102,41,'000012','2019-05-05','2019-05-06 11:01:02',NULL,
+                    'Examen d''été  ',NULL,0,'0');
+            INSERT INTO form_boolean_value (form_name,form_id,field_name,value)
+            VALUES ('formRourke2017',101,'a',NULL), ('formRourke2017',101,'b',0),
+                   ('formRourke2017',102,'a',1), ('formRourke2017',102,'c',2)
+        """)
+
+    def seed_bc(self):
+        self.writer(f"""
+            USE `{self.src}`;
+            INSERT INTO formBCAR2020 (id,demographic_no,provider_no,formCreated,formEdited)
+            VALUES (201,41,'000011','0000-00-00','2020-01-04 10:00:00'),
+                   (202,41,'000012',NULL,'2020-02-05 10:00:00');
+            INSERT INTO formBCAR2020Data (form_id,provider_no,page_no,field,val,field_edited)
+            VALUES (201,'000011',0,'example','', '2020-01-04 09:00:00'),
+                   (201,'000011',1,'example','001.00','2020-01-04 09:10:00'),
+                   (202,'000012',0,'example','0','2020-02-05 09:00:00');
+            INSERT INTO formBCAR2020Text (form_id,provider_no,page_no,field,val,field_edited)
+            VALUES (202,'000012',6,'notes',CONCAT('Résumé',CHAR(13,10),REPEAT('x',400)),
+                    '2020-02-05 09:00:00')
+        """)
+
+    def precheck(self, province):
+        return o19forms.precheck(self.plain, self.src, self.source, self.target, self.rules, province)
+
+    def verify(self, province):
+        return o19forms.verify(self.plain, self.src, self.dst, self.source, self.target, self.rules, province)
+
+    def raw(self, db, table):
+        # Keep SQL NULL distinct from empty text and compare textual keys independently of collation.
+        projection = ", ".join(f"IFNULL(HEX(CAST(`{c}` AS BINARY)), '-') " for c in TYPES[table])
+        return sorted(self.plain(f"SELECT {projection} FROM `{db}`.`{table}`"))
+
+    def copy(self, province):
+        self.assertEqual(self.precheck(province), [])
+        with tempfile.TemporaryDirectory() as state:
+            run = SimpleNamespace(query=self.writer, plain=self.plain, src=self.src, dst=self.dst,
+                                  arch=None, src_info=self.source, state_dir=state, progress={"tables": {}},
+                                  counts={"copy": 0}, seed_group=set(), admin_user=None, admin_pn=None)
+            for table, rule in self.rules.items():
+                before = self.raw(self.src, table)
+                progress = run.progress["tables"].setdefault(table, {})
+                o19etl.etl_copy_table(run, table, rule, progress, self.target[table], set())
+                self.assertTrue(progress["done"])
+                self.assertEqual(self.raw(self.src, table), before)
+                self.assertEqual(self.raw(self.dst, table), before)
+        with patch.object(o19etl.o19map_schema, "TABLES", self.rules):
+            checks = (o19etl.row_parity(self.plain, self.src, self.dst, dst_info=self.target),
+                      o19etl.copy_content_parity(self.plain, self.src, self.dst, self.source, self.target),
+                      self.verify(province))
+            for ok, bad in checks:
+                self.assertEqual(bad, [])
+                self.assertEqual(len(ok), len(self.rules))
+                self.assertNotIn("UNCHECKED", " ".join(ok))
+
+    def test_ontario_revisions_zero_date_and_flags_are_verbatim(self):
+        self.prepare(ROURKE)
+        self.seed_rourke()
+        self.copy("on")
+        self.assertEqual(self.precheck("bc"), [])
+        self.assertEqual(self.plain(f"SELECT c_birthDate FROM {self.dst}.formRourke2017 WHERE ID=101"),
+                         [["0000-00-00"]])
+        # Each mutation targets a different value. Restore it before testing the next change.
+        for column, wrong, original in (("c_birthRemarks", "''", "NULL"), ("c_riskFactors", "NULL", "''"),
+                                        ("demographic_no", "42", "41"), ("c_birthDate", "NULL", "'0000-00-00'")):
+            with self.subTest(column=column):
+                update = f"UPDATE {self.dst}.formRourke2017 SET formEdited=formEdited, {column}={{}} WHERE ID=101"
+                self.writer(update.format(wrong))
+                self.assertTrue(self.verify("on")[1])
+                self.writer(update.format(original))
+                self.assertEqual(self.verify("on")[1], [])
+        self.writer(f"UPDATE {self.dst}.form_boolean_value SET value=0 WHERE form_id=101 AND field_name='a'")
+        self.assertTrue(self.verify("on")[1])
+
+    def test_orphaned_parent_and_wrong_edition_stop_copy(self):
+        self.prepare(ROURKE)
+        self.seed_rourke()
+        self.writer(f"UPDATE {self.src}.formRourke2017 SET demographic_no=999 WHERE ID=101")
+        self.assertTrue(self.precheck("on"))
+        self.writer(f"UPDATE {self.src}.formRourke2017 SET demographic_no=41 WHERE ID=101")
+        self.assertEqual(self.precheck("on"), [])
+        self.writer(f"UPDATE {self.src}.form_boolean_value SET form_name='formrourke2017' WHERE form_id=101")
+        self.assertTrue(self.precheck("on"))
+        self.assertEqual(self.raw(self.dst, ROURKE[0]), [])
+
+    def test_bc_history_page_zero_case_sensitive_keys_and_long_text(self):
+        self.prepare(BCAR)
+        self.assertEqual(self.precheck("on"), [])
+        self.seed_bc()
+        self.assertTrue(self.precheck("on"))
+        self.copy("bc")
+        update = (f"UPDATE {self.dst}.formBCAR2020Data SET field_edited=field_edited, field='{{}}' "
+                  "WHERE form_id=201 AND page_no=0")
+        self.writer(update.format("EXAMPLE"))
+        self.assertTrue(self.verify("bc")[1])
+        self.writer(update.format("example"))
+        self.assertEqual(self.verify("bc")[1], [])
+        self.writer(f"UPDATE {self.dst}.formBCAR2020Text SET field_edited=field_edited, "
+                    "val=REPLACE(val,CHAR(13,10),CHAR(10)) WHERE form_id=202")
+        self.assertTrue(self.verify("bc")[1])
+
+    def test_invalid_bc_page_keys_and_orphaned_text_stop_copy(self):
+        self.prepare(BCAR)
+        self.seed_bc()
+        table = self.src + ".formBCAR2020Text"
+        self.writer(f"UPDATE {table} SET page_no=7")
+        self.assertTrue(self.precheck("bc"))
+        self.writer(f"UPDATE {table} SET page_no=6, form_id=999")
+        self.assertTrue(self.precheck("bc"))
+        self.writer(f"UPDATE {table} SET form_id=202")
+        self.assertEqual(self.precheck("bc"), [])
+        self.writer(f"ALTER TABLE {table} DROP INDEX form_data; INSERT INTO {table} SELECT * FROM {table}")
+        self.assertTrue(self.precheck("bc"))
+        self.assertEqual(self.raw(self.dst, BCAR[2]), [])
