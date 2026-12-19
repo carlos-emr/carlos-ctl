@@ -2112,7 +2112,8 @@ def run_p2(ctx) -> Dict:
                 "configured access may change after the import", "\n".join(access_changes),
                 accept=o19etl.ACCESS_CHANGES_ACCEPT))
     form_problems = o19forms.manifest_problems(o19map_schema.TABLES, staged_tables, ctx["province"])
-    form_problems.extend(o19forms.province_problems(query, STAGING_SCHEMA, staged_tables, ctx["province"]))
+    form_problems.extend(o19forms.province_problems(query, STAGING_SCHEMA, staged_tables,
+                                                     ctx["province"], o19map_schema.TABLES))
     for problem in form_problems:
         report["findings"].append(o19_preflight.finding(
             "native-form-package-contract", o19_preflight.BLOCKER,

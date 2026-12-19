@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 CARLOS Contributors
-"""Guard OSCAR Galaxy native form imports, including their complete history.
+"""Guard OSCAR 19 native form imports, including their complete history.
 
 The normal ETL allows column intersections, repairs and acknowledged
 differences. Clinical form revisions require an exact, linked copy. All
@@ -11,10 +11,11 @@ import re
 RULE = "verbatim-v1"
 ROURKE = ("formRourke2017", "form_boolean_value")
 BCAR = ("formBCAR2020", "formBCAR2020Data", "formBCAR2020Text")
-KEYS = {ROURKE[0]: ("ID",), ROURKE[1]: ("form_name", "form_id", "field_name"),
+INVOICE = ("formInvoice",)
+KEYS = {INVOICE[0]: ("ID",), ROURKE[0]: ("ID",), ROURKE[1]: ("form_name", "form_id", "field_name"),
         BCAR[0]: ("id",), BCAR[1]: ("form_id", "page_no", "field"),
         BCAR[2]: ("form_id", "page_no", "field")}
-SIZES = dict(zip(ROURKE + BCAR, (161, 4, 5, 6, 6)))
+SIZES = dict(zip(ROURKE + BCAR + INVOICE, (161, 4, 5, 6, 6, 21)))
 
 
 def _ident(value):
@@ -25,12 +26,17 @@ def _table(schema, name):
     return _ident(schema) + "." + _ident(name)
 
 
+def _legacy_ontario(tables, province):
+    """Older Ontario profiles have no clinical BC-AR destination."""
+    return province == "on" and not any(table in tables for table in BCAR)
+
+
 def manifest_problems(tables, source_tables, province):
     """P2 runs before the ETL normalizes restored table names."""
     names = {name.lower() for name in source_tables}
     problems = []
-    for family in (ROURKE, BCAR):
-        if family == BCAR and province != "bc":
+    for family in (ROURKE, BCAR, INVOICE):
+        if family == BCAR and _legacy_ontario(tables, province):
             # P4 checks whether these installations actually contain answers.
             continue
         if not any(table.lower() in names for table in family):
@@ -42,7 +48,7 @@ def manifest_problems(tables, source_tables, province):
             entry = tables.get(table, {})
             cols = entry.get("cols", [])
             if (entry.get("class") != "copy" or entry.get("native_form") != RULE
-                    or set(entry) - {"class", "cols", "native_form", "chunk_by", "charset_scan"}
+                    or set(entry) - {"class", "cols", "native_form", "charset_scan"}
                     or len(cols) != SIZES[table] or len(set(cols)) != len(cols)
                     or not set(KEYS[table]).issubset(cols)):
                 problems.append(table + ": incomplete native form copy rule. "
@@ -67,27 +73,37 @@ def _key_collation(info):
     return re.sub(r"^utf8(?:mb[34])?_", "utf8_", info.get("collation") or "")
 
 
-def province_problems(query, src, source_tables, province):
+def province_problems(query, src, source_tables, province, entries):
     """Never offer archive-only handling for populated antenatal records."""
-    if province == "bc":
+    if not _legacy_ontario(entries, province):
         return []
     problems = []
     for name in source_tables:
         if name.lower() in {t.lower() for t in BCAR}:
             if int(query("SELECT EXISTS(SELECT 1 FROM " + _table(src, name) + ")")[0][0]):
-                problems.append(name + ": populated BC antenatal table requires a BC destination")
+                problems.append(name + ": populated antenatal records require a clinical destination. "
+                                "Upgrade the package pair")
     return problems
 
 
 def _active(query, src, src_info, dst_info, entries, province):
     problems = manifest_problems(entries, src_info, province)
-    problems.extend(province_problems(query, src, src_info, province))
+    problems.extend(province_problems(query, src, src_info, province, entries))
+    # Galaxy BC carries a different edition with 288 columns that do not
+    # exist in CARLOS. An archive preserves bytes but cannot display them.
+    # Test the actual profile and presence of revisions, never the truth
+    # value of the responses. Empty stock tables need no conversion.
+    legacy = "formRourke2009"
+    unmapped = set(src_info.get(legacy, {})) - set(dst_info.get(legacy, {}))
+    if unmapped and int(query("SELECT EXISTS(SELECT 1 FROM " + _table(src, legacy) + ")")[0][0]):
+        problems.append(f"{legacy}: source columns without a clinical destination: {len(unmapped)}. "
+                        "Keep the source and use a reviewed Rourke 2009 profile")
     active = []
     for name in src_info:
         table = next((t for t in KEYS if t.lower() == name.lower()), None)
         if table is None:
             continue
-        if table in BCAR and province != "bc":
+        if table in BCAR and _legacy_ontario(entries, province):
             continue
         cols = entries.get(table, {}).get("cols", [])
         if (name != table or set(src_info[name]) != set(cols)
@@ -111,7 +127,7 @@ def _check_links(query, schema, info, active, *, source):
         key = ", ".join(_ident(c) for c in KEYS[table])
         if int(query(f"SELECT EXISTS(SELECT 1 FROM {relation} GROUP BY {key} HAVING COUNT(*) > 1)")[0][0]):
             problems.append(table + ": duplicate form revision or answer key")
-        if table in (ROURKE[0], BCAR[0]):
+        if table in (ROURKE[0], BCAR[0], INVOICE[0]):
             if "demographic_no" not in info.get("demographic", {}):
                 sql = f"SELECT COUNT(*) FROM {relation}"
             else:
@@ -158,6 +174,32 @@ def _equal(column, info):
     return f"({left} <=> {right})"
 
 
+def changed_rows(query, src, dst, table, columns):
+    """Count missing or changed source rows with every key and value compared."""
+    keys = KEYS[table]
+    join = " AND ".join(f"s.{_ident(c)}=d.{_ident(c)}" for c in keys)
+    same = " AND ".join(_equal(c, info) for c, info in columns.items())
+    sql = (f"SELECT COUNT(*) FROM {_table(src, table)} s LEFT JOIN {_table(dst, table)} d "
+           f"ON {join} WHERE d.{_ident(keys[0])} IS NULL OR NOT ({same})")
+    return int(query(sql)[0][0])
+
+
+def committed_copy(query, src, dst, table, columns, started):
+    """Recognize a single-statement copy committed before its checkpoint.
+
+    The source is frozen and its clinical keys were checked by precheck.
+    A destination with any other rows must never be cleared to retry.
+    """
+    present = int(query("SELECT COUNT(*) FROM " + _table(dst, table))[0][0])
+    if not present:
+        return False
+    if started is True and present == int(query("SELECT COUNT(*) FROM " + _table(src, table))[0][0]):
+        if not changed_rows(query, src, dst, table, columns):
+            return True
+    raise ValueError(table + ": native destination contains unconfirmed or conflicting history. "
+                     "Preserve both copies and reconcile before resuming")
+
+
 def verify(query, src, dst, src_info, dst_info, entries, province):
     """P4 and P7 compare raw values independently of the copy expressions.
 
@@ -171,12 +213,7 @@ def verify(query, src, dst, src_info, dst_info, entries, province):
         return ok, bad
     bad.extend(_check_links(query, dst, dst_info, active, source=False))
     for table in active:
-        keys = KEYS[table]
-        join = " AND ".join(f"s.{_ident(c)}=d.{_ident(c)}" for c in keys)
-        same = " AND ".join(_equal(c, info) for c, info in src_info[table].items())
-        sql = (f"SELECT COUNT(*) FROM {_table(src, table)} s LEFT JOIN {_table(dst, table)} d "
-               f"ON {join} WHERE d.{_ident(keys[0])} IS NULL OR NOT ({same})")
-        count = int(query(sql)[0][0])
+        count = changed_rows(query, src, dst, table, src_info[table])
         if count:
             bad.append(f"{table}: {count} missing or changed native form rows")
         else:

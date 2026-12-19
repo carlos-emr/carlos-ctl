@@ -4877,6 +4877,21 @@ def etl_copy_table(run: 'EtlRun', table: str, entry: dict, tstate: dict,
         return o19debug.operation(diagnostics, "P4", name, context if fields is None else fields,
                                   entry.get("chunk_by"), window, tstate.get("done_through"), scope=scope)
 
+    if entry.get("native_form") == o19forms.RULE:
+        # Precheck admits only an unfiltered, single-statement native copy.
+        # Never use the generic retry DELETE for clinical histories.
+        if not tstate.get("done"):
+            with operation("verify native target before checkpoint", fields=target, scope="whole table"):
+                try:
+                    committed = o19forms.committed_copy(
+                        plain, src, dst, table, run.src_info[table], tstate.get("started"))
+                except ValueError as exc:
+                    raise QueryError(str(exc)) from exc
+            if committed:
+                tstate["done"] = True
+                save_progress(state_dir, progress)
+                counts["copy"] += 1
+                return
     if not hasattr(run, "copy_primary_keys"):
         with operation("read target primary keys", fields={"target_schema": dst}, scope="schema metadata"):
             run.copy_primary_keys = primary_key_columns(plain, dst)
@@ -4982,7 +4997,7 @@ def etl_copy_table(run: 'EtlRun', table: str, entry: dict, tstate: dict,
                 with operation("clear replaceable target rows", fields=target):
                     query(seed_group_retry_delete(
                         table, dst, admin_user, admin_pn or "", dcols))
-            elif entry.get("replace_seed") or tstate.get("started"):
+            elif entry.get("native_form") != o19forms.RULE and (entry.get("replace_seed") or tstate.get("started")):
                 with operation("clear replaceable target rows", fields=target, scope="whole table"):
                     query("DELETE FROM `{0}`.`{1}`".format(dst, table))
             tstate["started"] = True

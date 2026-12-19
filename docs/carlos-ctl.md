@@ -387,18 +387,29 @@ has the complete recovery sequence.
 
 ### Native form history from OSCAR Galaxy 19
 
-Use the matching CARLOS schema manifest format 7 and carlos-ctl 1.5.4 for
-Rourke 2017 in Ontario or BC and BC-AR 2020 in BC. Form packages and their
-approved catalogue govern display. Import uses the ordinary `import-o19`
-workflow and needs no activation option. Older CLI versions refuse format 7.
+Use the matching CARLOS schema manifest format 8 and carlos-ctl 1.5.5 for
+Rourke 2017, BC-AR 2020 and the optional native Invoice in both Ontario
+and BC. Form packages and their approved catalogue govern display. Import
+uses the ordinary `import-o19` workflow and needs no activation option.
+Older CLI versions refuse format 8. If copying already started under an
+older mapping, finish with that package pair or restore the pre-import
+snapshot and assess the new pair from the beginning.
 
 A dump can omit an entire optional family. If present, include the Rourke
 parent and flag table together, or the BC-AR header and both child tables.
 Staging checks the mapping and destination province. Before copying, the
 importer checks complete columns, compatible types, answer keys, page
 numbers, exact flag ownership and the patient link for every version.
-A populated BC-AR source requires a target with the BC tables. A flag from
-a different edition requires its own reviewed parent mapping.
+Invoice uses the reviewed 21-column profile when the source table is
+present. A flag from a different edition requires its own reviewed parent
+mapping. Where the BC Rourke 2009 source has columns missing from the
+destination, any saved row blocks the copy. Preserve the full source,
+including rows with blank answers, for a compatible profile.
+
+On resume, an interrupted native copy can reuse a committed table only
+if the saved checkpoint records the start and the source and destination
+match on every row, key and value. Partial copies or conflicting history
+require reconciliation. The importer never clears these tables for retry.
 
 P4 and P7 check original values as well as counts. Blank text, absent
 answers, SQL NULL, zero dates, notes and author timestamps stay distinct.
@@ -411,7 +422,7 @@ If an older import put these tables in the archive, retain the archive and
 source backup. Assess the live rows against the original in isolation.
 Installing this version does not merge a previous archive into a live
 chart. Do not repeat a fresh import over a database with later edits.
-Follow the CARLOS [native form recovery guidance](https://github.com/carlos-emr/carlos/blob/feature/configurable-native-forms/docs/native-forms/import-validation.md).
+Follow the CARLOS [native form recovery guidance](https://github.com/carlos-emr/carlos/blob/feature/native-forms-2026.08/docs/native-forms/import-validation.md).
 
 ### Attachments absent from an OSCAR 19 backup
 

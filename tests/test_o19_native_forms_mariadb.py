@@ -11,7 +11,7 @@ from unittest.mock import patch
 import uuid
 
 from carlos_ctl import o19etl, o19forms, o19import
-from .test_o19_native_forms import BCAR, ROURKE, TYPES, entries, shape
+from .test_o19_native_forms import BCAR, INVOICE, ROURKE, TYPES, entries, shape
 
 
 def table_ddl(table, source):
@@ -21,8 +21,10 @@ def table_ddl(table, source):
     for column, kind in TYPES[table].items():
         nulls = "NULL" if shape(table, column, charset)["nullable"] else "NOT NULL"
         default = " DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP" if kind == "timestamp" else ""
+        if table == INVOICE[0] and kind == "timestamp":
+            default = " DEFAULT CURRENT_TIMESTAMP"
         columns.append(f"`{column}` {kind} {nulls}{default}")
-    if table == ROURKE[0]:
+    if table in (ROURKE[0], INVOICE[0]):
         columns.append("PRIMARY KEY (ID)")
     elif table == ROURKE[1]:
         columns.append("PRIMARY KEY (form_name, form_id, field_name)")
@@ -162,7 +164,7 @@ class TestNativeFormsMariaDB(unittest.TestCase):
         self.prepare(BCAR)
         self.assertEqual(self.precheck("on"), [])
         self.seed_bc()
-        self.assertTrue(self.precheck("on"))
+        self.assertEqual(self.precheck("on"), [])
         self.copy("bc")
         update = (f"UPDATE {self.dst}.formBCAR2020Data SET field_edited=field_edited, field='{{}}' "
                   "WHERE form_id=201 AND page_no=0")
@@ -173,6 +175,76 @@ class TestNativeFormsMariaDB(unittest.TestCase):
         self.writer(f"UPDATE {self.dst}.formBCAR2020Text SET field_edited=field_edited, "
                     "val=REPLACE(val,CHAR(13,10),CHAR(10)) WHERE form_id=202")
         self.assertTrue(self.verify("bc")[1])
+
+    def test_ontario_antenatal_history_and_missing_destination(self):
+        self.prepare(BCAR)
+        self.seed_bc()
+        with patch.dict(self.target, {BCAR[2]: {}}):
+            self.assertTrue(self.precheck("on"))
+        self.copy("on")
+        self.assertEqual(self.raw(self.src, BCAR[2]), self.raw(self.dst, BCAR[2]))
+
+    def seed_invoice(self):
+        self.writer(f"""
+            USE `{self.src}`;
+            INSERT INTO formInvoice
+                (ID, demographic_no, provider_no, formCreated, formEdited, patientName, c_phn,
+                 date_invoice, invoiceTo, invoiceRef, date_service, amountBilled, comments)
+            VALUES (31,41,711,NULL,'2020-02-05 09:00:00','Résumé','001023',
+                    '0000-00-00','','  ',NULL,'001.20',CONCAT('note',CHAR(13,10),'line 2')),
+                   (32,41,711,'2020-02-07','2020-02-07 11:10:00','Résumé','001023',
+                    NULL,'  ','',NULL,'0.00',NULL)
+        """)
+
+    def test_invoice_identifiers_whitespace_nulls_and_zero_dates(self):
+        self.prepare(INVOICE)
+        self.seed_invoice()
+        self.copy("on")
+        self.assertEqual(self.verify("bc")[1], [])
+        self.writer(f"UPDATE {self.dst}.formInvoice SET comments='',formEdited=formEdited WHERE ID=32")
+        self.assertTrue(self.verify("on")[1])
+
+    def test_native_copy_resume_preserves_existing_revisions_after_a_lost_checkpoint(self):
+        self.prepare(INVOICE)
+        self.seed_invoice()
+        self.assertEqual(self.precheck("bc"), [])
+        table = INVOICE[0]
+        self.writer(f"INSERT INTO {self.dst}.formInvoice SELECT * FROM {self.src}.formInvoice")
+        with tempfile.TemporaryDirectory() as state:
+            run = SimpleNamespace(query=self.writer, plain=self.plain, src=self.src, dst=self.dst,
+                                  arch=None, src_info=self.source, state_dir=state, progress={"tables": {}},
+                                  counts={"copy": 0}, seed_group=set(), admin_user=None, admin_pn=None)
+
+            def replay(progress):
+                run.progress["tables"][table] = progress
+                o19etl.etl_copy_table(run, table, self.rules[table], progress, self.target[table], set())
+
+            # Even identical rows must not be claimed without a checkpoint.
+            fresh = {}
+            with self.assertRaisesRegex(o19etl.QueryError, "conflicting history"):
+                replay(fresh)
+            self.assertEqual(fresh, {})
+            with self.assertRaisesRegex(o19etl.QueryError, "conflicting history"):
+                replay({"started": "false"})
+            # A matching post-COMMIT retry recognizes the full write without
+            # issuing a DELETE or another INSERT.
+            resume = {"started": True}
+            with patch.object(run, "query", side_effect=AssertionError("unexpected write")):
+                replay(resume)
+            self.assertTrue(resume["done"])
+            self.assertEqual(self.raw(self.src, table), self.raw(self.dst, table))
+            # Simulate a new clinical edit and retry the prior checkpoint.
+            self.writer(f"UPDATE {self.dst}.formInvoice SET comments='new' WHERE ID=31")
+            changed = self.raw(self.dst, table)
+            conflict = {"started": True}
+            with self.assertRaisesRegex(o19etl.QueryError, "conflicting history"):
+                replay(conflict)
+            self.assertNotIn("done", conflict)
+            self.assertEqual(self.raw(self.dst, table), changed)
+            self.writer(f"DELETE FROM {self.dst}.formInvoice WHERE ID=31")
+            with self.assertRaisesRegex(o19etl.QueryError, "conflicting history"):
+                replay(conflict)
+            self.assertEqual(len(self.raw(self.dst, table)), 1)
 
     def test_invalid_bc_page_keys_and_orphaned_text_stop_copy(self):
         self.prepare(BCAR)

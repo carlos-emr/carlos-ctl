@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 CARLOS Contributors
-"""Preservation checks for native OSCAR 19 Rourke and BC antenatal records."""
+"""Preservation checks for native OSCAR 19 Rourke, Invoice and BC antenatal records."""
 import contextlib
 import tempfile
 import unittest
@@ -11,7 +11,8 @@ from carlos_ctl import o19etl, o19forms, o19import, o19manifest
 
 ROURKE = ("formRourke2017", "form_boolean_value")
 BCAR = ("formBCAR2020", "formBCAR2020Data", "formBCAR2020Text")
-SUPPORTED = (("on", ROURKE), ("bc", ROURKE), ("bc", BCAR))
+INVOICE = ("formInvoice",)
+SUPPORTED = tuple((province, family) for province in ("on", "bc") for family in (ROURKE, BCAR, INVOICE))
 
 
 # OSCAR Galaxy 19.5036 schema with repeated well-child visits factored out.
@@ -52,8 +53,16 @@ TYPES = {
     ROURKE[1]: {"form_name": "varchar(50)", "form_id": "int(10)",
                 "field_name": "varchar(50)", "value": "tinyint(1)"},
     ROURKE[0]: rourke_types(),
+    INVOICE[0]: {"ID": "int(10)", "demographic_no": "int(10)", "provider_no": "int(10)",
+                 "formCreated": "date", "formEdited": "timestamp", "patientName": "varchar(80)",
+                 "c_address": "varchar(80)", "c_address2": "varchar(80)", "c_phone": "varchar(60)",
+                 "dateOfBirth": "varchar(10)", "patientSex": "varchar(6)", "c_phn": "varchar(20)",
+                 "date_invoice": "date", "invoiceTo": "varchar(80)", "invoiceRef": "varchar(80)",
+                 "date_service": "date", "serviceType": "varchar(80)", "amountBilled": "varchar(10)",
+                 "comments": "text", "signature": "varchar(60)", "date_signature": "date"},
 }
-NULLABLE = {BCAR[0]: {"formCreated"}, ROURKE[1]: {"value"}}
+NULLABLE = {BCAR[0]: {"formCreated"}, ROURKE[1]: {"value"},
+            INVOICE[0]: set(TYPES[INVOICE[0]]) - {"ID", "demographic_no", "formEdited"}}
 
 
 def entries(family):
@@ -90,7 +99,7 @@ def counts(*fragments):
 class TestNativeFormManifest(unittest.TestCase):
     def test_packaged_profiles_copy_every_supported_column(self):
         manifest = o19manifest.load("o19map-schema", include_format=True)
-        self.assertGreaterEqual(manifest["format"], 7)
+        self.assertGreaterEqual(manifest["format"], 8)
         for province, family in SUPPORTED:
             with self.subTest(province=province, tables=family):
                 profile = manifest if province == "on" else manifest["PROFILES"][province]
@@ -112,7 +121,7 @@ class TestNativeFormManifest(unittest.TestCase):
                                  ([], []))
 
     def test_each_supported_family_and_both_together(self):
-        for province, family in (*SUPPORTED, ("bc", ROURKE + BCAR)):
+        for province, family in (*SUPPORTED, ("bc", ROURKE + BCAR + INVOICE)):
             with self.subTest(province=province, tables=family):
                 self.assertEqual(o19forms.manifest_problems(entries(family), family, province), [])
 
@@ -121,7 +130,10 @@ class TestNativeFormManifest(unittest.TestCase):
             with self.subTest(province=province):
                 restored = [name.upper() for name in family]
                 self.assertEqual(o19forms.manifest_problems(entries(family), restored, province), [])
-                self.assertTrue(o19forms.manifest_problems(entries(family), restored[:-1], province))
+                if len(family) > 1:
+                    self.assertTrue(o19forms.manifest_problems(entries(family), restored[:-1], province))
+                else:
+                    self.assertTrue(o19forms.manifest_problems({}, restored, province))
 
     def test_omission_duplicate_and_key_substitution_in_copy_columns_are_refused(self):
         for table, key in ((ROURKE[0], "ID"), (ROURKE[1], "form_name"), (BCAR[0], "id"),
@@ -140,7 +152,8 @@ class TestNativeFormManifest(unittest.TestCase):
                 with self.subTest(province=province, missing=missing):
                     complete = entries(family)
                     incomplete = {t: e for t, e in complete.items() if t != missing}
-                    self.assertTrue(o19forms.manifest_problems(complete, list(incomplete), province))
+                    if incomplete:
+                        self.assertTrue(o19forms.manifest_problems(complete, list(incomplete), province))
                     self.assertTrue(o19forms.manifest_problems(incomplete, family, province))
 
     def test_ordinary_copy_rule_is_insufficient_for_native_forms(self):
@@ -157,7 +170,7 @@ class TestNativeFormManifest(unittest.TestCase):
                 original = entries(family)
                 field = original[table]["cols"][-1]
                 for change in ({"class": "archive"}, {"native_form": "unknown"},
-                               {"renames": {field: "other_column"}},
+                               {"renames": {field: "other_column"}}, {"chunk_by": field},
                                {"value_exprs": {field: "NULL"}}):
                     with self.subTest(province=province, table=table, change=change):
                         altered = {**original, table: {**original[table], **change}}
@@ -197,7 +210,20 @@ class TestNativeFormPrecheck(unittest.TestCase):
                     target[BCAR[2]]["val"]["charset"] = "latin1"
                 self.assertTrue(o19forms.precheck(query, "src", source, target, entries(BCAR), "bc"))
 
-    def test_only_an_empty_bc_family_can_be_skipped_in_ontario(self):
+    def test_mixed_rourke2009_layout_refuses_an_archive_only_answer(self):
+        # The incompatible BC edition has hundreds of source-only fields.
+        # Even a sparse record with every additional answer NULL is a record.
+        table = "formRourke2009"
+        src = {table: {"ID": {}, "source_only": {}}}
+        dst = {table: {"ID": {}, "other": {}}}
+        query = counts("SELECT EXISTS", table)
+        issues = o19forms.precheck(query, "stage", src, dst, {}, "bc")
+        self.assertTrue(any("source columns without a clinical destination: 1" in x for x in issues))
+        self.assertTrue(o19forms.verify(query, "stage", "live", src, dst, {}, "bc")[1])
+        self.assertEqual(o19forms.precheck(counts("absent"), "stage", src, dst, {}, "bc"), [])
+        self.assertEqual(o19forms.precheck(query, "stage", src, src, {}, "on"), [])
+
+    def test_only_an_empty_bc_family_can_be_skipped_in_legacy_ontario(self):
         source = schema(BCAR, "utf8mb3")
         empty = mock.Mock(return_value=[["0"]])
         self.assertEqual(o19forms.precheck(empty, "src", source, {}, {}, "on"), [])
@@ -228,7 +254,7 @@ class TestNativeFormPrecheck(unittest.TestCase):
 class TestNativeFormCopy(unittest.TestCase):
     def test_nullable_zero_dates_are_verbatim_in_copy_and_parity(self):
         """A zero date, an absent date and a real observation date remain distinct."""
-        for family in (ROURKE, BCAR):
+        for family in (ROURKE, BCAR, INVOICE):
             table = family[0]
             entry = entries(family)[table]
             columns = schema(family, "utf8mb4")[table]
@@ -254,7 +280,7 @@ class TestNativeFormCopy(unittest.TestCase):
 
 class TestNativeFormHistory(unittest.TestCase):
     def setUp(self):
-        self.family = ROURKE + BCAR
+        self.family = ROURKE + BCAR + INVOICE
         self.source = schema(self.family, "utf8mb3")
         self.target = schema(self.family, "utf8mb4")
         self.rules = entries(self.family)
@@ -272,7 +298,7 @@ class TestNativeFormHistory(unittest.TestCase):
                     operation(mock.Mock(side_effect=RuntimeError("query failed")))
 
     def test_missing_and_unmatched_demographics_block_import(self):
-        for parent in (ROURKE[0], BCAR[0]):
+        for parent in (ROURKE[0], BCAR[0], INVOICE[0]):
             with self.subTest(parent=parent):
                 query = counts(o19etl.ident(parent), o19etl.ident("demographic"))
                 self.assertTrue(self.precheck(query))

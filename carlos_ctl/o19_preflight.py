@@ -75,7 +75,7 @@ import subprocess
 import sys
 
 # === BEGIN GENERATED DATA (generate_manifests.py) ===
-SCHEMA_MAP_VERSION = 'o19map-11+a5155435'
+SCHEMA_MAP_VERSION = 'o19map-12+9b55a721'
 O19_PROFILE = 'on'
 SUPPORTED_PROVINCES = ['on', 'bc']
 REQUIRED_TABLES = [
@@ -417,6 +417,9 @@ KNOWN_TABLES = {
     'formAnnual': 'copy',
     'formAnnualV2': 'copy',
     'formBCAR2007': 'archive',
+    'formBCAR2020': 'copy',
+    'formBCAR2020Data': 'copy',
+    'formBCAR2020Text': 'copy',
     'formBCHP': 'copy',
     'formBPMH': 'copy',
     'formCESD': 'copy',
@@ -434,6 +437,7 @@ KNOWN_TABLES = {
     'formIntakeHx': 'archive',
     'formIntakeInfo': 'copy',
     'formInternetAccess': 'copy',
+    'formInvoice': 'copy',
     'formLabReq': 'copy',
     'formLabReq07': 'copy',
     'formLabReq10': 'copy',
@@ -984,7 +988,7 @@ APPOINTMENT_STATUS_RULES = {
     'carlos_added': ['f', 'h'],
 }
 PROFILE_BC = {
-    'SCHEMA_MAP_VERSION': 'o19map-11+f1d1a2f0',
+    'SCHEMA_MAP_VERSION': 'o19map-12+e0c38e8f',
     'O19_PROFILE': 'bc',
     'PATIENT_DATA_TABLES': [
         'DrugDispensing',
@@ -1339,6 +1343,7 @@ PROFILE_BC = {
         'formIntakeHx': 'archive',
         'formIntakeInfo': 'copy',
         'formInternetAccess': 'copy',
+        'formInvoice': 'copy',
         'formLabReq': 'copy',
         'formLabReq07': 'archive',
         'formLabReq10': 'archive',
