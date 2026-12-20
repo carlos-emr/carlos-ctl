@@ -787,6 +787,20 @@ report counts the references and
 .I documents-details.txt
 lists the forms and file names. This sign-off is separate from the one
 for chart attachments, and neither implies the other.
+A plain file at the top level of the documents archive, beside the
+context directory rather than inside it (for example a
+.I file list.txt
+added next to
+.IR oscar/ ),
+is refused, because no record can refer to it. With
+.BR "\-\-accept loose-document-files" ,
+the import names such files in
+.IR documents-details.txt ,
+warns, and leaves them out of the restore; the final report counts them.
+The sign-off never relaxes the single-context rule. A file inside the
+context directory, such as
+.IR "oscar/file list.txt" ,
+is restored with the tree and needs no sign-off.
 Unsafe paths, empty attachment files, missing HRM reports and an eForm
 reference that leaves
 .I eform/images
@@ -1034,6 +1048,9 @@ table after the clinic confirms which generation owns the surviving file),
 .B missing-eform-assets
 (carry an eForm whose image, script or stylesheet is absent from the
 OSCAR 19 backup and the packaged assets; no stand-in file is created),
+.B loose-document-files
+(leave out, with a warning, plain files at the top level of the
+documents archive beside its context directory),
 .B no-pre-backup
 (no pre-import restic snapshot; required when backups are not configured),
 .B unverified-bundle

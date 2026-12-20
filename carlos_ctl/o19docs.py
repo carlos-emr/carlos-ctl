@@ -44,6 +44,12 @@ MISSING_DOCUMENTS_ACCEPT = "missing-source-documents"
 # and gets a notice a reader can open; an eForm asset is part of a template
 # and gets no stand-in at all. Accepting one must never accept the other.
 MISSING_EFORM_ASSETS_ACCEPT = "missing-eform-assets"
+# Files at the top level of the documents archive, BESIDE the context
+# directory rather than inside it (a clinic's `file list.txt`, a checksum
+# list, a README). They are not part of any OSCAR document tree, so with
+# this sign-off they are named in the private details file, warned about
+# and left out of the restore; without it the archive is refused.
+LOOSE_ARCHIVE_FILES_ACCEPT = "loose-document-files"
 DOCUMENT_PREFLIGHT_DETAILS = "preflight-documents-details.txt"
 PLACEHOLDER_PREFIX = "o19-source-unavailable-"
 
@@ -93,11 +99,9 @@ def contained(root: str, relative: str) -> bool:
 # pure helpers
 # --------------------------------------------------------------------------
 
-def detect_context_dir(entries: List[Tuple[str, str]]) -> str:
-    """The single top-level directory of the documents tar, from
-    `(type_letter, member_name)` pairs as `o19bundle.read_tar_entries`
-    returns them; anything else is a hard error (two contexts or loose
-    files means the tar was not made per the documented command).
+def _top_level(entries: List[Tuple[str, str]]) -> Tuple[Set[str], List[str]]:
+    """(top-level directory names, loose top-level file names) of a
+    documents tar, from `(type_letter, member_name)` pairs.
 
     The type letter is what tells the context directory's OWN entry from
     a loose file. Python's `tarfile` strips the trailing slash from a
@@ -122,11 +126,39 @@ def detect_context_dir(entries: List[Tuple[str, str]]) -> str:
             tops.add(head)
         else:
             loose.append(name)
-    if loose:
+    return tops, loose
+
+
+def loose_top_level_files(entries: List[Tuple[str, str]]) -> List[str]:
+    """Plain files at the top level of a documents tar, beside its context
+    directory rather than inside it (`./file list.txt`, not
+    `oscar/file list.txt`), without any `./` prefix. Their names can carry
+    a patient's: they belong in a root-only details file, never in the
+    shareable report or on the console."""
+    return _top_level(entries)[1]
+
+
+def detect_context_dir(entries: List[Tuple[str, str]],
+                       allow_loose: bool = False) -> str:
+    """The single top-level directory of the documents tar, from
+    `(type_letter, member_name)` pairs as `o19bundle.read_tar_entries`
+    returns them; anything else is a hard error (two contexts, or loose
+    files, means the tar was not made per the documented command).
+
+    `allow_loose` is the `--accept loose-document-files` sign-off: loose
+    top-level files are then tolerated (the caller reports them and never
+    restores them). It never relaxes the one-context rule, and a loose
+    file that shares the context directory's name is still refused --
+    extraction could not hold both."""
+    tops, loose = _top_level(entries)
+    if loose and not allow_loose:
         raise ValueError(
-            "documents tar carries loose top-level file(s) {0} — expected "
+            "documents tar carries {0} loose top-level file(s) {1} — expected "
             "a single context directory (tar -C /var/lib/OscarDocument "
-            "-czf … <context-dir>)".format(loose[:5]))
+            "-czf … <context-dir>). Rebuild the tar from the context "
+            "directory, or sign off with --accept {2} to leave them out of "
+            "the restore".format(len(loose), loose[:5],
+                                 LOOSE_ARCHIVE_FILES_ACCEPT))
     if len(tops) != 1:
         raise ValueError(
             "documents tar must hold exactly ONE top-level context "
@@ -136,15 +168,31 @@ def detect_context_dir(entries: List[Tuple[str, str]]) -> str:
         raise ValueError(
             "context directory name {0!r} is not a plain directory name "
             "(letters, digits, '_', '.', '-' only)".format(ctx))
+    if ctx in loose:
+        raise ValueError(
+            "documents tar carries a top-level file and the context "
+            "directory under the same name {0!r}".format(ctx))
     return ctx
 
 
-def read_documents_archive(path: str) -> Tuple[List[Tuple[str, str, int]], str]:
-    """Read and validate the same archive inventory for assessment and restore."""
+def read_documents_archive(path: str, allow_loose: bool = False
+                           ) -> Tuple[List[Tuple[str, str, int]], str]:
+    """Read and validate the same archive inventory for assessment and restore.
+    `allow_loose`: see `detect_context_dir`."""
     entries = o19bundle.read_tar_entries(path, path.endswith(".gz"))
     typed = [(kind, name) for kind, name, _ in entries]
     o19bundle.validate_tar_members(typed, allow_dirs=True)
-    return entries, detect_context_dir(typed)
+    return entries, detect_context_dir(typed, allow_loose)
+
+
+def loose_files_allowed(ctx) -> bool:
+    """Whether this run carries the `--accept loose-document-files` sign-off."""
+    return LOOSE_ARCHIVE_FILES_ACCEPT in (ctx.get("accepted") or ())
+
+
+def loose_entry_files(entries: List[Tuple[str, str, int]]) -> List[str]:
+    """`loose_top_level_files` over `read_tar_entries` triples."""
+    return loose_top_level_files([(kind, name) for kind, name, _ in entries])
 
 
 HRM_INCOMING_DIR = "hrm"
@@ -1710,7 +1758,9 @@ def source_document_findings(ctx, schema: str, tables: Dict[str, str]) -> List[D
 
     details = os.path.join(ctx["state_dir"], DOCUMENT_PREFLIGHT_DETAILS)
     try:
-        entries, context = read_documents_archive(ctx["documents"])
+        # Loose top-level files are a finding of their own, below, with
+        # their sign-off: the rest of the archive is still assessed.
+        entries, context = read_documents_archive(ctx["documents"], allow_loose=True)
     except o19bundle.ARCHIVE_ERRORS as exc:
         o19import.write_private(details, "Cannot read the source documents archive: {0}\n".format(exc))
         return [o19_preflight.finding(
@@ -1760,6 +1810,19 @@ def source_document_findings(ctx, schema: str, tables: Dict[str, str]) -> List[D
         blocked.extend(escapes)
 
     findings = []
+    loose = loose_entry_files(entries)
+    if loose:
+        findings.append(o19_preflight.finding(
+            LOOSE_ARCHIVE_FILES_ACCEPT, o19_preflight.BLOCKER,
+            "{0} file(s) at the top level of the documents archive, outside the "
+            "context directory '{1}'".format(len(loose), context),
+            "See {0}. These files sit beside the OSCAR document tree, not in it, so "
+            "nothing in the clinic's records can refer to them. Rebuild the archive "
+            "from the context directory (tar -C /var/lib/OscarDocument -czf ... {1}), "
+            "or sign off with --accept {2}: the real import then lists them in "
+            "documents-details.txt, warns, and leaves them out of the restore."
+            .format(DOCUMENT_PREFLIGHT_DETAILS, context, LOOSE_ARCHIVE_FILES_ACCEPT),
+            accept=LOOSE_ARCHIVE_FILES_ACCEPT))
     if missing:
         findings.append(o19_preflight.finding(
             MISSING_DOCUMENTS_ACCEPT, o19_preflight.BLOCKER,
@@ -1783,8 +1846,12 @@ def source_document_findings(ctx, schema: str, tables: Dict[str, str]) -> List[D
             "source-document-problems", o19_preflight.BLOCKER,
             "{0} source document or asset problem(s) require correction".format(len(blocked)),
             "See {0} and correct the source data or archive.".format(DOCUMENT_PREFLIGHT_DETAILS)))
+    loose_lines = (["Files at the top level of the documents archive, outside "
+                    "the context directory (never restored):"]
+                   + ["  " + name for name in loose]) if loose else []
     o19import.write_private(
-        details, "\n".join(placeholder_lines(missing) + asset_gap_lines(asset_gaps) + blocked) + "\n"
+        details, "\n".join(loose_lines + placeholder_lines(missing)
+                           + asset_gap_lines(asset_gaps) + blocked) + "\n"
         if findings else "The source attachment and asset checks found no missing files.\n")
     return findings
 
@@ -2116,11 +2183,42 @@ def run_docs(ctx) -> None:
             .format(ctx_root, str(prev.get("tar_sha256"))[:12],
                     tar_sha[:12]))
 
+    allow_loose = loose_files_allowed(ctx)
     try:
-        entries, old_ctx = ctx.pop("document_archive", None) or read_documents_archive(tar_path)
+        # Read with loose files tolerated, as the assessment does, so the
+        # refusal below can name them and the sign-off; whatever the
+        # (possibly cached) inventory, the restore needs the sign-off itself.
+        entries, old_ctx = (ctx.pop("document_archive", None)
+                            or read_documents_archive(tar_path, allow_loose=True))
     except o19bundle.ARCHIVE_ERRORS as exc:
         private(["Cannot read the source documents tar: {0}".format(exc)])
         die("cannot read documents tar — see {0}".format(details_path))
+    loose = loose_entry_files(entries)
+    if loose and not allow_loose:
+        private(["Files at the top level of the documents tar, outside the "
+                 "context directory '{0}':".format(old_ctx)] + loose)
+        die("the documents tar carries {0} file(s) at its top level, outside "
+            "the context directory '{1}' (named in {2}) — rebuild the tar "
+            "from the context directory, or re-run with --accept {3} to "
+            "leave them out of the restore".format(
+                len(loose), old_ctx, details_path, LOOSE_ARCHIVE_FILES_ACCEPT))
+    if loose:
+        # Extraction below writes them into the scratch directory beside
+        # the context; only the context is merged and the scratch
+        # directory is removed, so they never reach the documents tree.
+        private(["Files at the top level of the documents tar, outside the "
+                 "context directory '{0}', left out of the restore under "
+                 "--accept {1}:".format(old_ctx, LOOSE_ARCHIVE_FILES_ACCEPT)]
+                + loose)
+        o19import.report_append(
+            state_dir, "P5 documents archive",
+            "{0} file(s) at the top level of the documents tar, outside the "
+            "context directory, left out under --accept {1} (named in "
+            "documents-details.txt)".format(len(loose), LOOSE_ARCHIVE_FILES_ACCEPT))
+        warn("{0} file(s) at the top level of the documents tar, outside the "
+             "context directory '{1}', are left out of the restore "
+             "(acknowledged; named in documents-details.txt)".format(
+                 len(loose), old_ctx))
 
     if not already_restored:
         incoming = os.path.join(documents_root, ".o19-incoming")
@@ -2274,7 +2372,8 @@ def run_docs(ctx) -> None:
                     o19import.rollback_hint(state), MISSING_DOCUMENTS_ACCEPT,
                     MISSING_EFORM_ASSETS_ACCEPT))
     o19import.mark_done(state_dir, state, "documents", tar_sha256=tar_sha,
-                        restored=True, placeholders=len(placeholders),
+                        restored=True, loose_archive_files=len(loose),
+                        placeholders=len(placeholders),
                         placeholders_sha256=placeholders_digest(placeholders) if placeholders else None,
                         missing_eform_assets=len(asset_gaps),
                         missing_eform_assets_sha256=asset_gaps_digest(asset_gaps) if asset_gaps else None)

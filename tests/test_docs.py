@@ -76,6 +76,41 @@ class TestDetectContextDir(unittest.TestCase):
         # the context directory's own entry is not what is refused
         self.assertNotIn("'oscar'", str(cm.exception))
 
+    def test_loose_files_name_the_sign_off_in_the_refusal(self):
+        with self.assertRaises(ValueError) as cm:
+            o19docs.detect_context_dir([("d", "oscar"), ("-", "oscar/a.pdf"),
+                                        ("-", "./file list.txt")])
+        self.assertIn("--accept " + o19docs.LOOSE_ARCHIVE_FILES_ACCEPT,
+                      str(cm.exception))
+
+    def test_loose_files_are_tolerated_under_the_sign_off(self):
+        entries = [("d", "."), ("d", "./oscar"), ("-", "./oscar/a.pdf"),
+                   ("-", "./file list.txt"), ("-", "SHA256SUMS")]
+        self.assertEqual(o19docs.detect_context_dir(entries, allow_loose=True),
+                         "oscar")
+        self.assertEqual(o19docs.loose_top_level_files(entries),
+                         ["file list.txt", "SHA256SUMS"])
+
+    def test_the_sign_off_does_not_relax_the_one_context_rule(self):
+        with self.assertRaises(ValueError) as cm:
+            o19docs.detect_context_dir([("d", "a"), ("-", "a/x.pdf"),
+                                        ("d", "b"), ("-", "b/y.pdf"),
+                                        ("-", "stray.txt")], allow_loose=True)
+        self.assertIn("exactly ONE", str(cm.exception))
+
+    def test_a_loose_file_named_like_the_context_is_refused_under_the_sign_off(self):
+        with self.assertRaises(ValueError):
+            o19docs.detect_context_dir([("-", "oscar"), ("-", "oscar/a.pdf")],
+                                       allow_loose=True)
+
+    def test_a_file_at_the_context_root_is_not_loose(self):
+        # `oscar/file list.txt` is inside the context: it is restored with
+        # the tree, needs no sign-off, and is not a top-level file
+        entries = [("d", "oscar"), ("-", "oscar/file list.txt"),
+                   ("-", "oscar/document/a.pdf")]
+        self.assertEqual(o19docs.detect_context_dir(entries), "oscar")
+        self.assertEqual(o19docs.loose_top_level_files(entries), [])
+
     def test_a_tar_built_by_the_documented_command_is_accepted(self):
         # regression: `tar -C /var/lib/OscarDocument -czf … oscar` writes
         # a directory entry for the context, which tarfile reads back as

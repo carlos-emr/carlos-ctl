@@ -77,6 +77,7 @@ ACCEPT_CLASSES = (
     "unverified-bundle", "carry-credentials", o19etl.ACCESS_CHANGES_ACCEPT,
     o19docs.MISSING_DOCUMENTS_ACCEPT,
     o19docs.MISSING_EFORM_ASSETS_ACCEPT,
+    o19docs.LOOSE_ARCHIVE_FILES_ACCEPT,
     o19_preflight.KEEP_UNREPAIRABLE_TEXT,
     o19_preflight.APPOINTMENT_STATUS_ACCEPT,
     o19_preflight.LOCKED_NOTES_ACCEPT,
@@ -3076,7 +3077,8 @@ def phase_report_rows(state: Dict, content: Optional[Dict]
             "documents (P5): SKIPPED ({0} acknowledged) — document rows "
             "reference files that are not there".format(docs["skipped"]))
     elif docs.get("status") == "done" and (docs.get("placeholders")
-                                           or docs.get("missing_eform_assets")):
+                                           or docs.get("missing_eform_assets")
+                                           or docs.get("loose_archive_files")):
         arrived.append("documents (P5): tree restored from tar {0}".format(docs["tar_sha256"][:12]))
         if docs.get("placeholders"):
             findings.append(o19report.finding(
@@ -3085,6 +3087,13 @@ def phase_report_rows(state: Dict, content: Optional[Dict]
                 ["Source-unavailable PDF notices were attached under --accept {0}. "
                  "See documents-details.txt for the affected chart documents."
                  .format(o19docs.MISSING_DOCUMENTS_ACCEPT)]))
+        if docs.get("loose_archive_files"):
+            findings.append(o19report.finding(
+                "advisory", "{0} file(s) at the top level of the documents archive left out".format(
+                    docs["loose_archive_files"]),
+                ["These files sat beside the OSCAR context directory, not in it, and were "
+                 "not restored under --accept {0}. See documents-details.txt for their names."
+                 .format(o19docs.LOOSE_ARCHIVE_FILES_ACCEPT)]))
         if docs.get("missing_eform_assets"):
             findings.append(o19report.finding(
                 "advisory", "{0} eForm asset reference(s) absent from the OSCAR 19 backup".format(
@@ -3458,7 +3467,8 @@ def run_p7(ctx) -> None:
                 tar_path = ctx.get("documents")
                 if not tar_path:
                     raise ValueError("no source documents tar is recorded")
-                entries, source_ctx = o19docs.read_documents_archive(tar_path)
+                entries, source_ctx = o19docs.read_documents_archive(
+                    tar_path, o19docs.loose_files_allowed(ctx))
                 source_assets = o19docs.source_eform_asset_names(entries, source_ctx)
                 packaged_assets = (o19docs.packaged_eform_asset_names()
                                    if not ctx.get("dev_target") else set())
@@ -4094,9 +4104,12 @@ def _parser(prog: str, import_mode: bool) -> argparse.ArgumentParser:
             "failure)."),
         epilog=(
             "Use --accept {0} to attach PDF notices for chart attachments "
-            "absent from the source backup, and --accept {1} to carry eForms "
-            "whose images, scripts or stylesheets are absent from it."
-            .format(o19docs.MISSING_DOCUMENTS_ACCEPT, o19docs.MISSING_EFORM_ASSETS_ACCEPT)
+            "absent from the source backup, --accept {1} to carry eForms "
+            "whose images, scripts or stylesheets are absent from it, and "
+            "--accept {2} to leave out files at the documents archive's top "
+            "level, beside its context directory."
+            .format(o19docs.MISSING_DOCUMENTS_ACCEPT, o19docs.MISSING_EFORM_ASSETS_ACCEPT,
+                    o19docs.LOOSE_ARCHIVE_FILES_ACCEPT)
             if import_mode else None))
     ap.add_argument("--bundle", metavar="FILE",
                     help="single handoff archive (.tar/.tar.gz/.tar.enc/"
@@ -4141,6 +4154,7 @@ def _parser(prog: str, import_mode: bool) -> argparse.ArgumentParser:
                   tuple(o19_preflight.ACCEPT_IDS)
                   + ("unverified-bundle", o19docs.MISSING_DOCUMENTS_ACCEPT,
                      o19docs.MISSING_EFORM_ASSETS_ACCEPT,
+                     o19docs.LOOSE_ARCHIVE_FILES_ACCEPT,
                      o19billing.LATEST_GENERATION_ACCEPT))
     ap.add_argument("--accept", action="append", default=[],
                     metavar="CLASS", choices=list(ACCEPT_CLASSES),
@@ -4395,7 +4409,7 @@ def _resolve_inputs(args, state_dir: str, accepted=None,
         # the run's own copy is taken by _make_ctx, AFTER the ledger
         # binding has vetted it: a candidate that is about to be refused
         # must not first overwrite what the run measured
-        return _prepare_input_sets(opened, state_dir, workdir_name)
+        return _prepare_input_sets(opened, state_dir, workdir_name, accepted)
     if args.bundle_pass or args.bundle_openssl_opt or args.bundle_sha256:
         die("--bundle-pass/--bundle-openssl-opt/--bundle-sha256 need "
             "--bundle")
@@ -4416,11 +4430,14 @@ def _resolve_inputs(args, state_dir: str, accepted=None,
             "documents": docs, "document_parts": documents,
             "properties": args.properties,
             "digests": supplied_digests,
-            "bundle_sha256": None}, state_dir, workdir_name)
+            "bundle_sha256": None}, state_dir, workdir_name, accepted)
 
 
-def _prepare_input_sets(inputs: Dict, state_dir: str, workdir_name: str) -> Dict:
-    """Normalize complete backup sets before the target or ledger changes."""
+def _prepare_input_sets(inputs: Dict, state_dir: str, workdir_name: str,
+                        accepted=()) -> Dict:
+    """Normalize complete backup sets before the target or ledger changes.
+    `accepted` is the merged sign-off set; only `loose-document-files`
+    shapes the combined documents tar."""
     dumps = inputs.get("dumps") or [inputs["dump"]]
     documents = inputs.get("document_parts") or ([inputs["documents"]] if inputs.get("documents") else [])
     try:
@@ -4457,7 +4474,8 @@ def _prepare_input_sets(inputs: Dict, state_dir: str, workdir_name: str) -> Dict
         sql = o19sources.prepare_dump_set(
             dumps, workdir, [item[1] for item in identities[:len(dumps)]])
         docs = o19sources.prepare_documents(
-            documents, workdir, [item[1] for item in identities[len(dumps):]])
+            documents, workdir, [item[1] for item in identities[len(dumps):]],
+            allow_loose=o19docs.LOOSE_ARCHIVE_FILES_ACCEPT in (accepted or ()))
         observed = [[part["name"], part["sha256"]] for part in sql["parts"] + docs["parts"]]
         if observed != identities:
             raise ValueError("an input changed while its private snapshot was prepared; obtain one stable backup set")

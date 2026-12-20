@@ -10,7 +10,7 @@ import unittest
 import contextlib
 from unittest import mock
 
-from carlos_ctl import o19_preflight, o19bundle, o19debug, o19import, o19sources
+from carlos_ctl import o19_preflight, o19bundle, o19debug, o19docs, o19import, o19sources
 
 from .test_preflight import FakeDb, base_tables, clean_props
 
@@ -338,6 +338,28 @@ class TestCompleteBackupSet(unittest.TestCase):
                     for name, content in expected.items():
                         with archive.extractfile(name) as member:
                             self.assertEqual(member.read(), content)
+
+    def test_loose_top_level_files_in_a_part_are_refused_without_the_sign_off(self):
+        full = self.documents("full.tar.gz", {"oscar/document/a.pdf": b"old"})
+        newer = self.documents("incremental.tar.gz", {"./document/a.pdf": b"new",
+                                                      "./file list.txt": b"listing"})
+        with self.assertRaisesRegex(ValueError, "loose-document-files"):
+            o19sources.prepare_documents([full, newer], self.work)
+
+    def test_loose_top_level_files_stay_outside_the_context_under_the_sign_off(self):
+        full = self.documents("full.tar.gz", {"oscar/document/a.pdf": b"old",
+                                              "SHA256SUMS": b"sums"})
+        newer = self.documents("incremental.tar.gz", {"./document/a.pdf": b"new",
+                                                      "./file list.txt": b"listing"})
+        result = o19sources.prepare_documents([full, newer], self.work, allow_loose=True)
+        with tarfile.open(result["documents"]) as archive:
+            self.assertCountEqual(archive.getnames(),
+                                  ["oscar/document/a.pdf", "SHA256SUMS", "file list.txt"])
+            self.assertEqual(archive.extractfile("oscar/document/a.pdf").read(), b"new")
+        # what P5 then reads: one context, the loose files tolerated and named
+        entries, context = o19docs.read_documents_archive(result["documents"], allow_loose=True)
+        self.assertEqual(context, "oscar")
+        self.assertCountEqual(o19docs.loose_entry_files(entries), ["SHA256SUMS", "file list.txt"])
 
     def test_pax_incremental_document_names_keep_the_full_context(self):
         full = self.documents("full.tar.gz", {"oscar/document/santé.pdf": b"old"})
