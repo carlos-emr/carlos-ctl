@@ -495,11 +495,13 @@ def _document_key(prefix, name, loose):
 def prepare_documents(paths, workdir, expected_digests=None, allow_loose=False):
     """Combine full plus incremental document archives in explicit input order.
 
-    `allow_loose` is the `--accept loose-document-files` sign-off: a plain
-    file at a part's top level, beside the document tree rather than in it,
-    is then kept at the top level of the combined tar (never moved into the
-    context, even for an incremental made from inside it), where P5 names it
-    and leaves it out of the restore. Without it such a part is refused.
+    `allow_loose`: a plain file at a part's top level, beside the document
+    tree rather than in it, is kept at the top level of the combined tar
+    (never moved into the context, even for an incremental made from inside
+    it). The import always passes True: the assessment then reports such
+    files and P5 refuses them without `--accept loose-document-files`, so
+    the combined tar never depends on that sign-off. Without it such a part
+    is refused here.
 
     The last occurrence of a path wins, as in OSCAR's documented restore.
     Emit one tar member per final path so P5's duplicate-path checks remain

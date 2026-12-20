@@ -4409,7 +4409,7 @@ def _resolve_inputs(args, state_dir: str, accepted=None,
         # the run's own copy is taken by _make_ctx, AFTER the ledger
         # binding has vetted it: a candidate that is about to be refused
         # must not first overwrite what the run measured
-        return _prepare_input_sets(opened, state_dir, workdir_name, accepted)
+        return _prepare_input_sets(opened, state_dir, workdir_name)
     if args.bundle_pass or args.bundle_openssl_opt or args.bundle_sha256:
         die("--bundle-pass/--bundle-openssl-opt/--bundle-sha256 need "
             "--bundle")
@@ -4430,14 +4430,11 @@ def _resolve_inputs(args, state_dir: str, accepted=None,
             "documents": docs, "document_parts": documents,
             "properties": args.properties,
             "digests": supplied_digests,
-            "bundle_sha256": None}, state_dir, workdir_name, accepted)
+            "bundle_sha256": None}, state_dir, workdir_name)
 
 
-def _prepare_input_sets(inputs: Dict, state_dir: str, workdir_name: str,
-                        accepted=()) -> Dict:
-    """Normalize complete backup sets before the target or ledger changes.
-    `accepted` is the merged sign-off set; only `loose-document-files`
-    shapes the combined documents tar."""
+def _prepare_input_sets(inputs: Dict, state_dir: str, workdir_name: str) -> Dict:
+    """Normalize complete backup sets before the target or ledger changes."""
     dumps = inputs.get("dumps") or [inputs["dump"]]
     documents = inputs.get("document_parts") or ([inputs["documents"]] if inputs.get("documents") else [])
     try:
@@ -4475,7 +4472,13 @@ def _prepare_input_sets(inputs: Dict, state_dir: str, workdir_name: str,
             dumps, workdir, [item[1] for item in identities[:len(dumps)]])
         docs = o19sources.prepare_documents(
             documents, workdir, [item[1] for item in identities[len(dumps):]],
-            allow_loose=o19docs.LOOSE_ARCHIVE_FILES_ACCEPT in (accepted or ()))
+            # Top-level files beside the context are kept at the top level
+            # of the combined tar whatever the sign-offs: the assessment
+            # reports them and asks for --accept loose-document-files, and
+            # P5 refuses them without it. Deciding here instead would stop
+            # a dry run before it can report anything, and would make the
+            # combined tar depend on a sign-off added on --resume.
+            allow_loose=True)
         observed = [[part["name"], part["sha256"]] for part in sql["parts"] + docs["parts"]]
         if observed != identities:
             raise ValueError("an input changed while its private snapshot was prepared; obtain one stable backup set")
