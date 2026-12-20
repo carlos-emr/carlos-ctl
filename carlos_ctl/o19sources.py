@@ -534,21 +534,30 @@ def prepare_documents(paths, workdir, expected_digests=None, allow_loose=False):
         entries = o19bundle.read_tar_entries(path, path.endswith(".gz"))
         typed = [(kind, name) for kind, name, _ in entries]
         o19bundle.validate_tar_members(typed, allow_dirs=True)
-        loose = ({os.path.normpath(name) for name in o19docs.loose_top_level_files(typed)}
-                 if allow_loose else set())
-        loose_sets.append(loose)
         # Native incremental backups are made from INSIDE oscar/, unlike
         # full document backups. Recognize their known context subdirectories.
         tops = {os.path.normpath(name).split("/")[0].lower() for kind, name, _ in entries
-                if kind == o19bundle.TAR_TYPE_FILE and os.path.normpath(name) not in loose}
+                if kind == o19bundle.TAR_TYPE_FILE}
+        loose = set()
         prefix = ""
         if context and tops and tops <= o19bundle._DOCUMENT_DIRECTORIES:
+            # every part this layout recognized before loose files were
+            # tolerated keeps exactly its old treatment, including a bare
+            # file named like a document directory (moved into the context)
             prefix = context
         else:
-            current = o19docs.detect_context_dir(typed, allow_loose)
-            if context and context != current:
-                raise ValueError("document backup parts use different context directories")
-            context = current
+            if allow_loose:
+                loose = {os.path.normpath(name) for name in o19docs.loose_top_level_files(typed)}
+            nested = {os.path.normpath(name).split("/")[0].lower() for kind, name, _ in entries
+                      if kind == o19bundle.TAR_TYPE_FILE and os.path.normpath(name) not in loose}
+            if context and loose and nested and nested <= o19bundle._DOCUMENT_DIRECTORIES:
+                prefix = context
+            else:
+                current = o19docs.detect_context_dir(typed, allow_loose)
+                if context and context != current:
+                    raise ValueError("document backup parts use different context directories")
+                context = current
+        loose_sets.append(loose)
         prefixes.append(prefix)
         for kind, name, size in entries:
             if kind == o19bundle.TAR_TYPE_FILE:

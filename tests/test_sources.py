@@ -362,6 +362,25 @@ class TestCompleteBackupSet(unittest.TestCase):
         self.assertEqual(context, "oscar")
         self.assertCountEqual(o19docs.loose_entry_files(entries), ["SHA256SUMS", "file list.txt"])
 
+    def test_a_bare_file_named_like_a_document_directory_keeps_its_old_place(self):
+        # an incremental the combiner recognized before loose files were
+        # tolerated is combined exactly as before: its bare top-level file
+        # named like a document directory goes into the context, whether or
+        # not other payload sits beside it
+        for index, extra in enumerate(({}, {"./eform/images/logo.png": b"png"})):
+            with self.subTest(extra=sorted(extra)):
+                full = self.documents("full-{0}.tar.gz".format(index), {"oscar/eform/x.html": b"x"})
+                newer = self.documents("incremental-{0}.tar.gz".format(index),
+                                       dict({"./templates": b"bare"}, **extra))
+                expected = {"oscar/eform/x.html", "oscar/templates"} | {
+                    "oscar/" + name[2:] for name in extra}
+                for allow in (False, True):
+                    result = o19sources.prepare_documents(
+                        [full, newer], str(self.root / "p-{0}-{1}".format(index, allow)),
+                        allow_loose=allow)
+                    with tarfile.open(result["documents"]) as archive:
+                        self.assertCountEqual(archive.getnames(), expected)
+
     def test_the_import_combines_parts_with_loose_files_without_the_sign_off(self):
         # the assessment, not the preparation, asks for the sign-off: a dry
         # run must get far enough to report the files, and a sign-off added
