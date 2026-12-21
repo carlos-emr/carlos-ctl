@@ -448,6 +448,37 @@ For a run that stopped at document reconciliation on a missing eForm asset,
 repeat the original command with the same inputs and add
 `--resume --accept missing-eform-assets`.
 
+### Files beside the context directory in a documents archive
+
+A documents archive holds one context directory, as
+`tar -C /var/lib/OscarDocument -czf o19-documents.tar.gz oscar` makes it. A
+plain file at the archive's top level, beside that directory rather than in it
+(a `file list.txt`, a checksum list or a README added to the archive), is
+not part of the
+clinic's document tree, and no record can refer to it. The dry run reports such
+files and lists their names in `preflight-documents-details.txt`; a real
+import refuses them.
+
+Rebuild the archive from the context directory, or add
+`--accept loose-document-files` to the real import. The import then:
+
+- lists the files in the private `documents-details.txt`, and gives the count
+  on the console, in the report of the document phase and in the final report;
+- leaves them out of the restore. They are extracted into the import's scratch
+  directory with the rest of the archive and removed with it; nothing reaches
+  the documents tree.
+
+The sign-off covers files at the archive's top level only. It never relaxes the
+rule of one context directory, and a top-level file named like the context
+directory is still refused. A file inside the context directory, such as
+`oscar/file list.txt`, is restored with the tree and needs no sign-off. With
+several document archives (a full backup and its incrementals), the sign-off
+covers the top-level files of each part, which stay outside the context in the
+combined archive.
+
+For a run that stopped on these files, repeat the original command with the
+same inputs and add `--resume --accept loose-document-files`.
+
 ## CDS import
 
 `carlos-ctl cds-import` runs the same CARLOS CDS import engine as the existing

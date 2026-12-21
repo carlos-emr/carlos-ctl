@@ -484,8 +484,24 @@ def prepared_document_member(member, name):
     return member
 
 
-def prepare_documents(paths, workdir, expected_digests=None):
+def _document_key(prefix, name, loose):
+    """A part member's path in the combined tar. A signed-off loose
+    top-level file keeps its top-level place: an incremental part's prefix
+    would otherwise move it into the document tree."""
+    clean = os.path.normpath(name)
+    return clean if clean in loose else os.path.join(prefix, clean)
+
+
+def prepare_documents(paths, workdir, expected_digests=None, allow_loose=False):
     """Combine full plus incremental document archives in explicit input order.
+
+    `allow_loose`: a plain file at a part's top level, beside the document
+    tree rather than in it, is kept at the top level of the combined tar
+    (never moved into the context, even for an incremental made from inside
+    it). The import always passes True: the assessment then reports such
+    files and P5 refuses them without `--accept loose-document-files`, so
+    the combined tar never depends on that sign-off. Without it such a part
+    is refused here.
 
     The last occurrence of a path wins, as in OSCAR's documented restore.
     Emit one tar member per final path so P5's duplicate-path checks remain
@@ -512,26 +528,42 @@ def prepare_documents(paths, workdir, expected_digests=None):
     owners = {}
     context = None
     prefixes = []
+    loose_sets = []
     required = 0
     for number, path in enumerate(paths):
         entries = o19bundle.read_tar_entries(path, path.endswith(".gz"))
-        o19bundle.validate_tar_members([(kind, name) for kind, name, _ in entries], allow_dirs=True)
+        typed = [(kind, name) for kind, name, _ in entries]
+        o19bundle.validate_tar_members(typed, allow_dirs=True)
         # Native incremental backups are made from INSIDE oscar/, unlike
         # full document backups. Recognize their known context subdirectories.
         tops = {os.path.normpath(name).split("/")[0].lower() for kind, name, _ in entries
                 if kind == o19bundle.TAR_TYPE_FILE}
+        loose = set()
         prefix = ""
         if context and tops and tops <= o19bundle._DOCUMENT_DIRECTORIES:
+            # every part this layout recognized before loose files were
+            # tolerated keeps exactly its old treatment, including a bare
+            # file named like a document directory (moved into the context)
             prefix = context
         else:
-            current = o19docs.detect_context_dir([(kind, name) for kind, name, _ in entries])
-            if context and context != current:
-                raise ValueError("document backup parts use different context directories")
-            context = current
+            if allow_loose:
+                loose = {os.path.normpath(name) for name in o19docs.loose_top_level_files(typed)}
+            nested = {os.path.normpath(name).split("/")[0].lower() for kind, name, _ in entries
+                      if kind == o19bundle.TAR_TYPE_FILE and os.path.normpath(name) not in loose}
+            if context and loose and nested and nested <= o19bundle._DOCUMENT_DIRECTORIES:
+                prefix = context
+            else:
+                current = o19docs.detect_context_dir(typed, allow_loose)
+                if context and context != current:
+                    raise ValueError("document backup parts use different context directories")
+                context = current
+        loose_sets.append(loose)
         prefixes.append(prefix)
         for kind, name, size in entries:
             if kind == o19bundle.TAR_TYPE_FILE:
-                owners[os.path.join(prefix, os.path.normpath(name))] = number, size
+                owners[_document_key(prefixes[number], name, loose)] = number, size
+    if context in {key for key in owners if "/" not in key}:
+        raise ValueError("a document backup part carries a top-level file named like the context directory")
     # PAX headers for Unicode/long paths or source metadata can exceed the
     # ordinary header allowance. Measure exactly what the writer will emit.
     required = 0
@@ -539,7 +571,7 @@ def prepare_documents(paths, workdir, expected_digests=None):
         for number, path in enumerate(paths):
             with tarfile.open(path, mode="r|*") as source:
                 for member in source:
-                    key = os.path.join(prefixes[number], os.path.normpath(member.name))
+                    key = _document_key(prefixes[number], member.name, loose_sets[number])
                     if member.isfile() and owners.get(key, (None,))[0] == number:
                         member = prepared_document_member(member, key)
                         required += len(member.tobuf(probe.format, probe.encoding, probe.errors))
@@ -557,7 +589,7 @@ def prepare_documents(paths, workdir, expected_digests=None):
             for number, path in enumerate(paths):
                 with tarfile.open(path, mode="r|*") as source:
                     for member in source:
-                        key = os.path.join(prefixes[number], os.path.normpath(member.name))
+                        key = _document_key(prefixes[number], member.name, loose_sets[number])
                         if member.isfile() and owners.get(key, (None,))[0] == number:
                             member = prepared_document_member(member, key)
                             with source.extractfile(member) as content:

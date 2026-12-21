@@ -3,6 +3,7 @@ import gzip
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import tarfile
 import tempfile
@@ -10,7 +11,7 @@ import unittest
 import contextlib
 from unittest import mock
 
-from carlos_ctl import o19_preflight, o19bundle, o19debug, o19import, o19sources
+from carlos_ctl import o19_preflight, o19bundle, o19debug, o19docs, o19import, o19sources
 
 from .test_preflight import FakeDb, base_tables, clean_props
 
@@ -338,6 +339,68 @@ class TestCompleteBackupSet(unittest.TestCase):
                     for name, content in expected.items():
                         with archive.extractfile(name) as member:
                             self.assertEqual(member.read(), content)
+
+    def test_loose_top_level_files_in_a_part_are_refused_without_the_sign_off(self):
+        full = self.documents("full.tar.gz", {"oscar/document/a.pdf": b"old"})
+        newer = self.documents("incremental.tar.gz", {"./document/a.pdf": b"new",
+                                                      "./file list.txt": b"listing"})
+        with self.assertRaisesRegex(ValueError, "loose-document-files"):
+            o19sources.prepare_documents([full, newer], self.work)
+
+    def test_loose_top_level_files_stay_outside_the_context_under_the_sign_off(self):
+        full = self.documents("full.tar.gz", {"oscar/document/a.pdf": b"old",
+                                              "SHA256SUMS": b"sums"})
+        newer = self.documents("incremental.tar.gz", {"./document/a.pdf": b"new",
+                                                      "./file list.txt": b"listing"})
+        result = o19sources.prepare_documents([full, newer], self.work, allow_loose=True)
+        with tarfile.open(result["documents"]) as archive:
+            self.assertCountEqual(archive.getnames(),
+                                  ["oscar/document/a.pdf", "SHA256SUMS", "file list.txt"])
+            self.assertEqual(archive.extractfile("oscar/document/a.pdf").read(), b"new")
+        # what P5 then reads: one context, the loose files tolerated and named
+        entries, context = o19docs.read_documents_archive(result["documents"], allow_loose=True)
+        self.assertEqual(context, "oscar")
+        self.assertCountEqual(o19docs.loose_entry_files(entries), ["SHA256SUMS", "file list.txt"])
+
+    def test_a_bare_file_named_like_a_document_directory_keeps_its_old_place(self):
+        # an incremental the combiner recognized before loose files were
+        # tolerated is combined exactly as before: its bare top-level file
+        # named like a document directory goes into the context, whether or
+        # not other payload sits beside it
+        for index, extra in enumerate(({}, {"./eform/images/logo.png": b"png"})):
+            with self.subTest(extra=sorted(extra)):
+                full = self.documents("full-{0}.tar.gz".format(index), {"oscar/eform/x.html": b"x"})
+                newer = self.documents("incremental-{0}.tar.gz".format(index),
+                                       dict({"./templates": b"bare"}, **extra))
+                expected = {"oscar/eform/x.html", "oscar/templates"} | {
+                    "oscar/" + name[2:] for name in extra}
+                for allow in (False, True):
+                    result = o19sources.prepare_documents(
+                        [full, newer], str(self.root / "p-{0}-{1}".format(index, allow)),
+                        allow_loose=allow)
+                    with tarfile.open(result["documents"]) as archive:
+                        self.assertCountEqual(archive.getnames(), expected)
+
+    def test_the_import_combines_parts_with_loose_files_without_the_sign_off(self):
+        # the assessment, not the preparation, asks for the sign-off: a dry
+        # run must get far enough to report the files, and a sign-off added
+        # on --resume must not change the combined tar
+        full = self.documents("full.tar.gz", {"oscar/document/a.pdf": b"old",
+                                              "SHA256SUMS": b"sums"})
+        newer = self.documents("incremental.tar.gz", {"./document/a.pdf": b"new"})
+        state_dir = str(self.root / "state")
+        os.makedirs(state_dir)
+        properties = self.root / "oscar.properties"
+        properties.write_text("x=1\n")
+        inputs = o19import._prepare_input_sets(
+            {"dump": self.dump("dump.sql"), "documents": None,
+             "document_parts": [full, newer], "properties": str(properties),
+             "digests": None, "bundle_sha256": None}, state_dir, "bundle")
+        entries, context = o19docs.read_documents_archive(inputs["documents"], allow_loose=True)
+        self.assertEqual(context, "oscar")
+        self.assertEqual(o19docs.loose_entry_files(entries), ["SHA256SUMS"])
+        with self.assertRaisesRegex(ValueError, "loose-document-files"):
+            o19docs.read_documents_archive(inputs["documents"])
 
     def test_pax_incremental_document_names_keep_the_full_context(self):
         full = self.documents("full.tar.gz", {"oscar/document/santé.pdf": b"old"})

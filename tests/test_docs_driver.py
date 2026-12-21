@@ -476,6 +476,128 @@ class TestDocumentAssessment(DocsDriverBase):
         self.assertEqual(self.assess(FakeDb())["exit_code"], 0)
 
 
+def add_loose_files(path, files):
+    """Rewrite a `make_tar` archive with plain files added at its top
+    level, beside the context directory (`tar -C … -czf … oscar 'file
+    list.txt'`)."""
+    with tarfile.open(path, "r:gz") as source:
+        members = [(m, source.extractfile(m).read() if m.isfile() else None)
+                   for m in source.getmembers()]
+    with tarfile.open(path, "w:gz") as out:
+        for member, body in members:
+            out.addfile(member, io.BytesIO(body) if body is not None else None)
+        for name, body in files.items():
+            info = tarfile.TarInfo(name)
+            data = body.encode("utf-8")
+            info.size = len(data)
+            out.addfile(info, io.BytesIO(data))
+    return path
+
+
+class TestLooseFilesBesideTheContext(DocsDriverBase):
+    """P5 under --accept loose-document-files: named privately, warned
+    about, never restored."""
+
+    FLAG = o19docs.LOOSE_ARCHIVE_FILES_ACCEPT
+    LOOSE = {"file list.txt": "FAKE listing", "./FAKE-SMITH-notes.txt": "x"}
+
+    def setUp(self):
+        super().setUp()
+        add_loose_files(self.tar, self.LOOSE)
+
+    def run_with(self, accepted, state=None):
+        db = FakeDb(documents=[["1", "a.pdf"], ["2", "b.pdf"]])
+        ctx = self.make_ctx(db, accepted=set(accepted),
+                            **({"state": state} if state is not None else {}))
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            try:
+                o19docs.run_docs(ctx)
+            except SystemExit:
+                return ctx, err.getvalue(), False
+        return ctx, err.getvalue(), True
+
+    def test_without_the_sign_off_nothing_is_restored_and_the_flag_is_named(self):
+        ctx, refused, done = self.run_with([])
+        self.assertFalse(done)
+        self.assertIn("--accept " + self.FLAG, refused)
+        self.assertNotIn("SMITH", refused)
+        self.assertIn("FAKE-SMITH-notes.txt", self.details())
+        self.assertEqual(os.listdir(self.ctx_root()), [])
+        self.assertNotIn("documents", ctx["state"]["phases"])
+
+    def test_with_the_sign_off_the_tree_is_restored_without_them(self):
+        ctx, warned, done = self.run_with([self.FLAG])
+        self.assertTrue(done, warned)
+        for rel in self.FILES:
+            self.assertTrue(os.path.exists(os.path.join(self.ctx_root(), rel)))
+        for name in ("file list.txt", "FAKE-SMITH-notes.txt"):
+            self.assertFalse(os.path.lexists(os.path.join(self.ctx_root(), name)))
+            self.assertFalse(os.path.lexists(os.path.join(self.docs_root, name)))
+        self.assertFalse(os.path.lexists(os.path.join(self.docs_root, ".o19-incoming")))
+        phase = ctx["state"]["phases"]["documents"]
+        self.assertEqual((phase["status"], phase["loose_archive_files"]), ("done", 2))
+        self.assertIn("2 file(s) at the top level of the documents tar", warned)
+        self.assertNotIn("SMITH", warned)
+
+    def test_the_report_counts_and_only_the_private_file_names(self):
+        self.run_with([self.FLAG])
+        self.assertIn("2 file(s) at the top level of the documents tar, outside the "
+                      "context directory, left out under --accept " + self.FLAG, self.report())
+        self.assertNotIn("SMITH", self.report())
+        self.assertIn("file list.txt", self.details())
+        self.assertIn("FAKE-SMITH-notes.txt", self.details())
+
+    def test_a_refused_run_resumes_with_the_sign_off(self):
+        ctx, _refused, done = self.run_with([])
+        self.assertFalse(done)
+        _ctx, _warned, done = self.run_with([self.FLAG], state=ctx["state"])
+        self.assertTrue(done)
+
+    def test_a_cached_assessment_inventory_does_not_skip_the_sign_off(self):
+        # the assessment reads the archive with loose files tolerated and
+        # leaves its inventory in the context for P5 to reuse
+        db = FakeDb(documents=[["1", "a.pdf"], ["2", "b.pdf"]])
+        ctx = self.make_ctx(db, document_archive=o19docs.read_documents_archive(
+            self.tar, allow_loose=True))
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            o19docs.run_docs(ctx)
+        self.assertEqual(os.listdir(self.ctx_root()), [])
+
+    def test_the_final_report_carries_an_advisory(self):
+        ctx, _warned, done = self.run_with([self.FLAG])
+        self.assertTrue(done)
+        arrived, _unchecked, findings = o19import.phase_report_rows(ctx["state"], None)
+        self.assertTrue([row for row in arrived if row.startswith("documents (P5)")])
+        self.assertIn("2 file(s) at the top level of the documents archive left out",
+                      [finding["title"] for finding in findings])
+        self.assertNotIn("SMITH", str(findings))
+
+
+class TestLooseFilesAssessment(TestDocumentAssessment):
+    """The dry run names the sign-off for loose top-level files and still
+    assesses the rest of the archive."""
+
+    def test_dry_run_requires_the_sign_off_and_names_the_files_privately(self):
+        add_loose_files(self.tar, {"FAKE-SMITH list.txt": "x"})
+        flag = o19docs.LOOSE_ARCHIVE_FILES_ACCEPT
+        db = FakeDb(documents=[["1", "a.pdf"], ["2", "b.pdf"]])
+        report = self.assess(db)
+        self.assertEqual((report["exit_code"], report["required_accepts"]), (1, [flag]))
+        report = self.assess(db, accepted=[flag])
+        self.assertEqual((report["exit_code"], report["acknowledged"]), (0, [flag]))
+        details = Path(self.state_dir, o19docs.DOCUMENT_PREFLIGHT_DETAILS).read_text()
+        self.assertIn("FAKE-SMITH list.txt", details)
+        self.assertNotIn("SMITH", Path(self.state_dir, "preflight.txt").read_text())
+
+    def test_other_document_findings_are_still_reported(self):
+        add_loose_files(self.tar, {"stray.txt": "x"})
+        db = FakeDb(documents=[["1", "a.pdf"], ["9", "gone.pdf"]])
+        report = self.assess(db)
+        self.assertEqual(sorted(report["required_accepts"]),
+                         sorted([o19docs.LOOSE_ARCHIVE_FILES_ACCEPT,
+                                 o19docs.MISSING_DOCUMENTS_ACCEPT]))
+
+
 class TestEformAssetsAbsentFromTheBackup(DocsDriverBase):
     """P5 under --accept missing-eform-assets: carried, counted, no file."""
 

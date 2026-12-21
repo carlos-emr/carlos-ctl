@@ -172,7 +172,8 @@ def archived_billing_files(ctx):
     archive = ctx.get("documents")
     if not archive:
         return None, {}
-    entries, context = ctx.get("document_archive") or o19docs.read_documents_archive(archive)
+    entries, context = (ctx.get("document_archive")
+                         or o19docs.read_documents_archive(archive, o19docs.loose_files_allowed(ctx)))
     directory = "billing/download"
     properties = ctx.get("properties")
     home = o19_preflight.parse_properties(properties).get("HOME_DIR") if properties else None
