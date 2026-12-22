@@ -22,7 +22,7 @@ from .formsjson import FormsError, matches
 RECORD_TABLES = ("native_form_ledger", "native_form_note", "native_form_release", "native_form_instance",
                  "native_form_revision", "native_form_answer", "native_form_draft", "native_form_delivery")
 SOURCE_TABLE = "native_form_source"
-_IDENTIFIER = "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+_IDENTIFIER = "^[A-Za-z0-9_]{1,64}$"  # some old form tables have columns such as 24UAValue
 _UPDATE_USER = "carlos-ctl"
 
 

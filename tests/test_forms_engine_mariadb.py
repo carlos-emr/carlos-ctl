@@ -21,7 +21,7 @@ _TABLE = """
         formCreated DATE, formEdited TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
         note TEXT COMMENT 'FAKE comment', old CHAR(5) CHARACTER SET latin1, height FLOAT, weight DOUBLE,
         price DECIMAL(9,3), flag TINYINT(1), kind ENUM('a','b'), bits BIT(3), raw BLOB,
-        hiddenOne INT INVISIBLE DEFAULT 7, WIDE,
+        hiddenOne INT INVISIBLE DEFAULT 7, 24hValue VARCHAR(5) DEFAULT 'FAKE', WIDE,
         PRIMARY KEY (ID), KEY chart (demographic_no, formEdited), KEY note (note(10)))
         ENGINE=MyISAM AUTO_INCREMENT=50 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='FAKE wide';
     INSERT INTO formFakeWide (ID, demographic_no, provider_no, formCreated, formEdited, note, old, height, weight,
