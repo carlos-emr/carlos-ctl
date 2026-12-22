@@ -63,6 +63,9 @@ def source(key="fakeHistory", table="formFakeHistory", **members):
             "relations": {"record": {"table": table, "id": "ID", "patient": "demographic_no"}}, **members}
 
 
+_WRITE_MODES = {"generic": None, "mapped": "append", "continued": "frozen"}
+
+
 class FakeApplication:
     """Answers like the application: every package is good unless `refuse` names it by id,
     or it claims something that the policy does not grant or the inventory does not describe."""
@@ -78,15 +81,20 @@ class FakeApplication:
             policy = json.load(fh)
         assert policy["generation"] == os.path.basename(generation)
         with open(os.path.join(generation, "inventory.json"), "rb") as fh:
-            described = {source["key"] for source in json.load(fh)["sources"]}
+            described = {source["key"]: source.get("write", "none") for source in json.load(fh)["sources"]}
         verdict = formsverifier.Verdict(problems=list(self.problems))
         for item in policy["packages"]:
             assert os.path.isfile(os.path.join(generation, item["path"], "manifest.json"))
             if any(set(claimed) - set(item.get(member, ())) for member, claimed in self._claims(generation, item).items()):
                 verdict.packages[item["manifest"]] = ("NOT_APPROVED", "The site has not granted something")
                 continue
-            if set(item.get("sources", ())) - described:
-                verdict.packages[item["manifest"]] = ("STORAGE_MISMATCH", "inventory.json does not describe a source")
+            if set(item.get("sources", ())) - described.keys():
+                verdict.packages[item["manifest"]] = (formsverifier.MISMATCH, "inventory.json does not describe a source")
+                continue
+            with open(os.path.join(generation, item["path"], "assets", "storage.json"), "rb") as fh:
+                storage = json.load(fh)
+            if item["state"] == "active" and described.get(storage.get("source")) != _WRITE_MODES[storage["backend"]]:
+                verdict.packages[item["manifest"]] = (formsverifier.MISMATCH, "inventory.json has another write mode")
                 continue
             key = next((key for key in (item["manifest"], item["id"]) if key in self.refuse), None)
             verdict.packages[item["manifest"]] = self.refuse[key] if key else (

@@ -18,6 +18,8 @@ from .formsjson import FormsError
 MAIN_CLASS = "io.github.carlos_emr.carlos.form.engine.catalog.VerifyFormsMain"
 SERVICE_USER = "carlos"
 GOOD = "AVAILABLE"
+#: The package and the inventory of the generation do not agree about a source.
+MISMATCH = "STORAGE_MISMATCH"
 _TIMEOUT = 900
 
 

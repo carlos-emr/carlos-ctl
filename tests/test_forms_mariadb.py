@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import unittest
 from unittest import mock
 
@@ -81,6 +82,35 @@ class FormsMariadbTest(FormsTestCase):
         self.assertEqual((stored.high_water, stored.next_id, stored.label), (9, 11, "FAKE new label"))
         self.assertEqual(self.forms("status", "--json"), 1)
         self.assertIn("1 rows were added to formFakeHistory after it was frozen", self.output)
+
+    def test_a_form_that_keeps_its_records_in_a_source_stops_when_it_becomes_frozen(self):
+        """The release that continues the source needs it frozen, so the form before it has to stop first."""
+        key = "formFakeHistory"
+        self.apply(source(key, write="append"))
+        self.ok("install", self.package(storage={"backend": "mapped", "source": key}), "--grant-source", key, "--yes")
+        without = source(key)
+        del without["write"]
+        self.assertIn("nothing to change", self.apply(without))
+        self.refused("inventory", "apply", self.inventory(source(key)), "--yes", says="fake-visit 1.0.0: STORAGE_MISMATCH")
+        output = self.apply(source(key, write="frozen"))
+        self.assertIn("fake-visit keeps its records there and stops working until a release that continues", output)
+        self.assertIn("CARLOS cannot use fake-visit 1.0.0: STORAGE_MISMATCH", output)
+        self.assertEqual(self.forms("status"), forms.PROBLEM)
+        self.apply(source(key, write="frozen", label="FAKE new label"))  # another change is still possible
+        continued = self.package(release="2.0.0", storage={"backend": "continued", "source": key})
+        self.ok("install", continued, "--yes")
+        self.ok("status")
+
+    def test_an_entry_may_leave_its_write_mode_out(self):
+        """CARLOS keeps the stored mode, but checks a generation without the database."""
+        key = "formFakeHistory"
+        self.apply(source(key, write="append"))
+        shutil.rmtree(self.path)
+        entry = source(key, label="FAKE new label")
+        del entry["write"]
+        self.apply(entry)
+        self.assertEqual(self.root.inventory(self.root.current())["sources"][0]["write"], "append")
+        self.ok("install", self.package(storage={"backend": "mapped", "source": key}), "--grant-source", key, "--yes")
 
     def test_what_does_not_match_the_database_is_refused(self):
         self.schema.sql("CREATE TABLE formFakeOld (ID INT PRIMARY KEY, demographic_no INT, who VARCHAR(9)) ENGINE=MyISAM;"

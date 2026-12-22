@@ -128,6 +128,8 @@ class Plan:
     unchecked: List[str] = field(default_factory=list)
     changed: bool = False
     content: Optional[str] = None
+    #: Digests of forms that the administrator stops with this change.
+    stopped: Set[str] = field(default_factory=set)
 
     def say(self, what: str, text: str, *details: str) -> None:
         self.lines.append(f"  {what:<10} {text}")
@@ -323,6 +325,14 @@ def misfits(packages: Sequence[Package], site: Site) -> List[Tuple[Package, str]
     return found
 
 
+def with_write_modes(inventory: dict, stored: Dict[str, Optional[str]]) -> dict:
+    """An entry may leave its write mode out, and the database keeps the stored one. CARLOS checks a
+    generation without the database and reads such an entry as 'none', so the generation names the mode."""
+    return {**inventory, "sources": [{**item, "write": stored[item["key"]]}
+                                     if "write" not in item and stored.get(item["key"]) else item
+                                     for item in inventory["sources"]]}
+
+
 def _check_sources(plan: Plan, packages: Sequence[Package], site: Site) -> None:
     """Every granted source must be known, and one source is written by one form."""
     known = {item["key"] for item in plan.inventory["sources"]}
@@ -340,6 +350,8 @@ def _check_sources(plan: Plan, packages: Sequence[Package], site: Site) -> None:
                 # The generation then describes everything that it grants.
                 plan.inventory = {**plan.inventory, "sources": [*plan.inventory["sources"], site.sources[key]]}
                 known.add(key)
+    plan.inventory = with_write_modes(plan.inventory, {key: source.get("write") for key, source in site.sources.items()})
+    for package in packages:
         if package.stores_in is None or plan.items[package.digest]["state"] != "active":
             continue
         source = site.sources[package.stores_in]

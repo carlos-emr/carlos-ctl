@@ -247,6 +247,33 @@ class SourceTest(FormsTestCase):
         self.install(self.mapped("1.1.0"))  # the grant stays with the form
         self.assertEqual(self.active(), {"fake-visit": "1.1.0"})
 
+    def test_a_package_is_verified_by_itself(self):
+        """CARLOS compares the source of a package last, so a package that does not fit has no fault of its own."""
+        remark = "does not fit this site yet: inventory.json has another write mode"
+        output = self.ok("verify", self.mapped())
+        self.assertIn("fake-visit 1.0.0  AVAILABLE", output)
+        self.assertIn("asks for the source fakeHistory, which this site does not know", output)
+        self.assertNotIn("does not fit", output)
+        self.known(write="none")
+        output = self.ok("verify", self.mapped())
+        self.assertIn("fake-visit 1.0.0  AVAILABLE", output)
+        self.assertIn(remark, output)
+        self.known(write="append")
+        self.assertNotIn("does not fit", self.ok("verify", self.mapped()))
+
+    def test_an_entry_without_a_write_mode_has_the_stored_one(self):
+        self.known(write="append")
+        self.ok("install", self.mapped(), "--grant-source", "fakeHistory", "--yes")
+        path = os.path.join(self.path, "generations", self.root.current(), "inventory.json")
+        with open(path, encoding="utf-8") as fh:
+            document = json.load(fh)
+        del document["sources"][0]["write"]
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(document, fh)
+        self.assertNotIn("does not fit", self.ok("verify", self.mapped("1.1.0")))
+        self.ok("install", self.mapped("1.1.0"), "--yes")
+        self.assertEqual(self.root.inventory(self.root.current())["sources"][0]["write"], "append")
+
     def test_a_source_must_exist_and_be_asked_for(self):
         self.refused("install", self.mapped(), "--grant-source", "fakeHistory", "--yes", says="this site does not have")
         self.refused("install", self.package("fake-plain"), "--grant-source", "fakeHistory", "--yes",

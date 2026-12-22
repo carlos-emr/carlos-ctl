@@ -71,8 +71,9 @@ def _judge(directory: str, plan: Plan, installed: Installed, root: formsroot.Roo
     """Refuse a generation that CARLOS would not use, or in which this change breaks a form.
 
     A form that CARLOS already refuses in the generation in use does not stop a
-    change to another one. `lenient` is for a rollback, the way out of a bad
-    state: only a generation that is unusable as a whole stops it.
+    change to another one, nor does one that this change stops with a warning.
+    `lenient` is for a rollback, the way out of a bad state: only a generation
+    that is unusable as a whole stops it.
     """
     try:
         verdict = formsverifier.verify(directory)
@@ -94,7 +95,8 @@ def _judge(directory: str, plan: Plan, installed: Installed, root: formsroot.Roo
     refused = []
     for item in bad:
         digest, text = item["manifest"], f"  {item['id']} {item['release']}: {verdict.explain(item['manifest'])}"
-        if not lenient and (digest not in known or earlier.state(digest) == formsverifier.GOOD):
+        stopped = digest in plan.stopped and verdict.state(digest) == formsverifier.MISMATCH
+        if not lenient and not stopped and (digest not in known or earlier.state(digest) == formsverifier.GOOD):
             refused.append(text)
         else:
             warn(f"CARLOS cannot use{text[1:]}")
@@ -301,10 +303,11 @@ def _verify(options) -> int:
         for file in files:
             log(file.heading(packages))
         inventory, items = _in_use(root)
-        known = {item["key"]: item for item in inventory["sources"]}
         database = _database()
-        if database is not None:
-            known = {**{key: source.item() for key, source in formsdb.sources(database).items()}, **known}
+        stored = formsdb.sources(database) if database is not None else {}
+        inventory = formsplan.with_write_modes(inventory, {key: source.write for key, source in stored.items()})
+        known = {**{key: source.item() for key, source in stored.items()},
+                 **{item["key"]: item for item in inventory["sources"]}}
         wanted = sorted({key for package in packages for key in package.sources})
         unknown = [key for key in wanted if key not in known]
         lacks = "which this site does not know"
@@ -323,10 +326,13 @@ def _verify(options) -> int:
             warn(text)
         good = not verdict.problems
         for package in packages:
-            state = verdict.explain(package.digest)
-            good = good and verdict.state(package.digest) == formsverifier.GOOD
-            print(f"{package.id} {package.release}  {state}")
+            # Only a package without a fault of its own gets as far as the comparison with a source.
+            misfit = verdict.state(package.digest) == formsverifier.MISMATCH
+            good = good and (misfit or verdict.state(package.digest) == formsverifier.GOOD)
+            print(f"{package.id} {package.release}  {formsverifier.GOOD if misfit else verdict.explain(package.digest)}")
             print(f"  sha256 {package.digest}")
+            if misfit and package.stores_in not in unknown:
+                print(f"  does not fit this site yet: {verdict.packages[package.digest][1]}")
             for grant in formsplan.GRANTS:
                 here = None if items is None else formsplan.granted(items, package, grant.member)
                 file = reviewed.get(package.digest, {}).get(grant.member, ()) if options.grants else None
@@ -479,8 +485,10 @@ def _apply_inventory(options) -> int:
         for source in change.frozen_now(known):
             plan.warnings.append(f"{source.key} becomes frozen for good: nothing is written to "
                                  f"{source.relations['record']['table']} again, later revisions go to CARLOS")
+            writers = _writers(installed, source.key)
+            plan.stopped |= {package.digest for package in writers}
             plan.warnings += [f"{package.id} keeps its records there and stops working until a release that "
-                              "continues the source is installed" for package in _writers(installed, source.key)]
+                              "continues the source is installed" for package in writers]
         plan.notes += formsdb.table_notes(database, [*known.values(), *change.new], database.tables())
         wrong = {key: right for key, right in
                  formsdb.plan_inventory(database, installed.inventory, province).renamed.items() if key not in known}
@@ -488,7 +496,9 @@ def _apply_inventory(options) -> int:
             plan.say("drop", key, f"the database has these records as {right}")
         for key, right in change.corrected.items():
             plan.say("correct", right, f"was registered as {key}, and nothing uses that key")
-        inventory = merged_inventory(installed.inventory, document, {*wrong, *change.corrected})
+        inventory = formsplan.with_write_modes(
+            merged_inventory(installed.inventory, document, {*wrong, *change.corrected}),
+            {source.key: source.write for source in [*known.values(), *change.new, *(item for item, _ in change.changed)]})
         writes = bool(change.new or change.changed)
         plan.changed = writes or inventory != installed.inventory
         plan.inventory = inventory
