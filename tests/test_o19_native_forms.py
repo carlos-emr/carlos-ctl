@@ -309,7 +309,8 @@ class TestNativeFormHistory(unittest.TestCase):
         for child, parent in ((ROURKE[1], ROURKE[0]), (BCAR[1], BCAR[0]), (BCAR[2], BCAR[0])):
             with self.subTest(table=child):
                 check = counts(o19etl.ident(child), o19etl.ident(parent), "form_id")
-                self.assertTrue(self.precheck(check))
+                # the shared answer table is sorted by the copy: what has no saved form is archived
+                self.assertEqual(bool(self.precheck(check)), child != ROURKE[1])
                 _, bad = self.verify(check)
                 self.assertTrue(any(child in problem for problem in bad))
 
@@ -318,7 +319,6 @@ class TestNativeFormHistory(unittest.TestCase):
             with self.subTest(table=table):
                 query = counts(o19etl.ident(table), "page_no", "BETWEEN 0 AND 6", "TRIM")
                 self.assertTrue(self.precheck(query))
-        self.assertTrue(self.precheck(counts("form_name", "formRourke2017", "field_name", "TRIM")))
 
     def test_different_text_key_collations_are_not_assumed_to_be_equivalent(self):
         for table, key in ((ROURKE[1], "field_name"), (BCAR[1], "field")):
@@ -329,9 +329,31 @@ class TestNativeFormHistory(unittest.TestCase):
                 self.assertTrue(self.precheck(mock.Mock(side_effect=AssertionError("unexpected query"))))
                 info["collation"] = original
 
-    def test_unsupported_flag_edition_needs_its_own_mapping(self):
-        result = self.precheck(counts("form_name", "WHERE NOT", "formRourke2017"))
-        self.assertTrue(any("edition mapping" in line for line in result))
+    def test_only_the_shared_answer_table_is_divided_between_copy_and_archive(self):
+        self.assertEqual([table for table in self.family if o19forms.copied_rows(table, self.rules[table], "src")],
+                         [ROURKE[1]])
+        # An older map archives the whole table, so there is nothing to divide.
+        self.assertIsNone(o19forms.copied_rows(ROURKE[1], {"class": "archive"}, "src"))
+        self.assertEqual(o19forms.other_answers(mock.Mock(side_effect=AssertionError), "src", {}), [])
+        owned = o19forms.copied_rows(ROURKE[1], self.rules[ROURKE[1]], "src")
+        columns = self.target[ROURKE[1]]
+        self.assertTrue(o19etl.copy_statement(ROURKE[1], self.rules[ROURKE[1]], "src", "dst", columns)
+                        .endswith(" WHERE " + owned))
+        self.assertIn(" AND " + owned, o19etl.copy_value_mismatch_sql(
+            ROURKE[1], self.rules[ROURKE[1]], "src", "dst", columns, ["form_name", "form_id", "field_name"]))
+        for sql in o19etl.preserve_statements(ROURKE[1], "src", "archive", "dst", "NOT " + owned):
+            if sql.startswith("INSERT"):
+                self.assertTrue(sql.endswith(" s WHERE NOT " + owned), sql)
+
+    def test_other_answers_are_counted_by_form_name_and_never_shown(self):
+        name = "FAKE Child, 2017-01-02"
+        rows = [["formRourke2020".encode().hex(), "0", "2"], ["formRourke2020".encode().hex(), "1", "1"],
+                ["formRourke2017".encode().hex(), "0", "4"], ["formRourke2017".encode().hex(), "1", "5"],
+                [name.encode().hex(), "0", "6"], ["ff", "0", "7"], ["", "0", "8"]]
+        found = o19forms.other_answers(mock.Mock(return_value=rows), "src", self.rules)
+        self.assertEqual(found, [(5, "under formRourke2017 without the name of a question"),
+                                 (4, "under formRourke2017 without their saved form"),
+                                 (21, "under something that is not a form name"), (3, "under the form name formRourke2020")])
 
     def test_duplicate_revisions_and_answer_keys_block_import(self):
         for table in self.family:
@@ -347,7 +369,7 @@ class TestNativeFormHistory(unittest.TestCase):
                        if o19etl.ident("src") in call.args[0] and o19etl.ident("dst") in call.args[0]]
         for table in self.family:
             with self.subTest(table=table):
-                matches = [sql for sql in comparisons if o19etl.ident(table) in sql]
+                matches = [sql for sql in comparisons if o19etl.ident(table) + " s LEFT JOIN" in sql]
                 self.assertEqual(len(matches), 1)
                 sql = matches[0]
                 self.assertIn("LEFT JOIN", sql)
@@ -363,7 +385,7 @@ class TestNativeFormHistory(unittest.TestCase):
     def test_single_missing_or_changed_row_fails_verification(self):
         for table in self.family:
             with self.subTest(table=table):
-                query = counts(o19etl.ident("src"), o19etl.ident("dst"), o19etl.ident(table))
+                query = counts(o19etl.ident("src"), o19etl.ident("dst"), o19etl.ident(table) + " s LEFT JOIN")
                 ok, bad = self.verify(query)
                 self.assertTrue(any(table in problem for problem in bad))
                 self.assertEqual(len(ok), len(self.family) - 1)
@@ -378,9 +400,14 @@ class TestNativeFormHistory(unittest.TestCase):
             stack.enter_context(mock.patch.object(o19etl, "introspect_columns", return_value={}))
             mismatch = "formBCAR2020Text: 1 missing or changed native form rows"
             stack.enter_context(mock.patch.object(o19forms, "verify", return_value=([], [mismatch])))
+            lost = "form_boolean_value: 1 answer(s) outside the copy, and no archive at o19_archive.form_boolean_value"
+            stack.enter_context(mock.patch.object(o19etl, "other_answers_parity", return_value=([], [lost])))
             context = {"state_dir": directory, "query": mock.Mock(), "target_db": "dst",
                        "province": "bc", "archive_schema": "archive", "accepted": {"content-migration"}}
             for phase in ("P4", "P7"):
                 with self.subTest(phase=phase):
                     _, bad = o19import._row_parity(context, phase=phase)
                     self.assertIn(mismatch, bad)
+                    self.assertIn(lost, bad)
+            with mock.patch.object(o19etl, "load_progress", return_value={}):
+                self.assertIn(lost, o19import._cleanup_home_parity(context)[1])

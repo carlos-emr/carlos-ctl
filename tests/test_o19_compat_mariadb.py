@@ -23,7 +23,7 @@ from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from carlos_ctl import o19_preflight as pf, o19debug, o19digest, o19docs, o19etl, o19host, o19import, o19roles, o19sources
+from carlos_ctl import o19_preflight as pf, o19debug, o19digest, o19docs, o19etl, o19forms, o19host, o19import, o19roles, o19sources
 from tests.test_docs_driver import make_tar
 
 
@@ -312,12 +312,12 @@ class TestO19Compatibility(unittest.TestCase):
             self.assertIn(line, saved)
             self.assertIn(line, errors.getvalue())
 
-    def rehearsal(self, accepted=(), rehearse=True, base=None):
+    def rehearsal(self, accepted=(), rehearse=True, base=None, province="bc"):
         """The preflight of a dry run over the tables of this test, which are no whole clinic."""
         base = base or self.base
         ctx = {"state_dir": self.temp.name, "state": {}, "target_db": self.dst, "query": o19import.make_query(base[1:]),
                "query_etl": o19import.make_etl_query(base), "dry_run": True, "rehearse": rehearse, "accepted": {"no-content-digests", *accepted},
-               "province": "bc", "deploy_properties": str(self.deployed_properties)}
+               "province": province, "deploy_properties": str(self.deployed_properties)}
         asked = {"schema_map_version": "test", "findings": [
             pf.finding("FAKE-sign-off", pf.BLOCKER, "a sign-off that is still missing", accept="dropped-columns")]}
         with patch.object(pf, "run_checks", return_value=asked), \
@@ -361,6 +361,44 @@ class TestO19Compatibility(unittest.TestCase):
         self.assertEqual(self.q("SELECT COUNT(*) FROM {0}.formRourke2009".format(self.dst)), [["0"]])
         self.assertNotIn("copy-checks", [f["id"] for f in silent["findings"]])
 
+    def test_a_dry_run_counts_the_answers_that_are_archived(self):
+        # Neither edition nor a lost form stops the import. The names of the tables are those of a clinic on Windows.
+        self.q("; ".join("CREATE TABLE {0}.demographic (demographic_no INT PRIMARY KEY); "
+                         "CREATE TABLE {0}.{1} (ID INT(10) PRIMARY KEY, demographic_no INT(10)); "
+                         "CREATE TABLE {0}.form_boolean_value (form_name VARCHAR(50), form_id INT(10), field_name VARCHAR(50), "
+                         "value TINYINT(1), PRIMARY KEY (form_name, form_id, field_name))".format(db, name)
+                         for db, name in ((self.src, "formrourke2017"), (self.dst, "formRourke2017")))
+               + "; INSERT INTO {0}.demographic VALUES (41); INSERT INTO {0}.formrourke2017 VALUES (1, 41); "
+                 "INSERT INTO {0}.form_boolean_value VALUES ('formRourke2017', 1, 'FAKE-a', 1), ('formRourke2017', 1, 'FAKE-b', 0)"
+                 .format(self.src))
+        entries = {"formRourke2017": {"class": "copy", "native_form": "verbatim-v1", "cols": ["ID", "demographic_no"]},
+                   "form_boolean_value": {"class": "copy", "native_form": "verbatim-v1",
+                                          "cols": ["form_name", "form_id", "field_name", "value"]}}
+        with patch.object(o19import.o19map_schema, "TABLES", entries), \
+                patch.dict(o19forms.SIZES, {"formRourke2017": 2}):
+            for province in ("on", "bc"):
+                with self.subTest(province=province):
+                    clean = self.rehearsal(province=province)
+                    self.assertEqual([f["id"] for f in clean["findings"]], ["FAKE-sign-off", "content-digests"])
+                    self.q("INSERT INTO {0}.form_boolean_value VALUES ('formRourke2020', 1, 'FAKE-a', 1), "
+                           "('formRourke2020', 2, 'FAKE-a', 1), ('formRourke2017', 9, 'FAKE-a', 1)".format(self.src))
+                    for rehearse in (True, False):
+                        report = self.rehearsal(rehearse=rehearse, province=province)
+                        self.assertNotIn("copy-checks", [f["id"] for f in report["findings"]])
+                        found, = [f for f in report["findings"] if f["id"] == "form-answers-archived"]
+                        self.assertEqual(found["severity"], "advisory")
+                        self.assertEqual(found["title"], "3 saved answer(s) belong to no form that the import copies")
+                        self.assertEqual(found["detail"].splitlines()[:2], [
+                            "form_boolean_value: 1 answer(s) under formRourke2017 without their saved form",
+                            "form_boolean_value: 2 answer(s) under the form name formRourke2020"])
+                        self.assertNotIn("FAKE-a", Path(self.temp.name, "preflight.txt").read_text(encoding="utf-8"))
+                    self.q("DELETE FROM {0}.form_boolean_value WHERE form_name <> 'formRourke2017' OR form_id = 9".format(self.src))
+            self.q("ALTER TABLE {0}.form_boolean_value DROP PRIMARY KEY, DROP COLUMN field_name".format(self.src))
+            report = self.rehearsal()
+        self.assertIn("could not be counted", [f for f in report["findings"] if f["id"] == "form-answers-archived"][0]["title"])
+        self.assertIn("form_boolean_value: source, manifest and destination columns must match exactly",
+                      [f for f in report["findings"] if f["id"] == "copy-checks"][0]["detail"])
+
     def test_a_dry_run_only_reads(self):
         # The account of this run can read the two databases and nothing else: no table, no temporary table,
         # no archive database, no rename. A clinic on Windows writes every table name in small letters.
@@ -379,11 +417,17 @@ class TestO19Compatibility(unittest.TestCase):
             o19import.make_etl_query(reader)("CREATE TEMPORARY TABLE {0}.t (id INT)".format(self.dst))
         entries = {"formRourke2009": {"class": "copy", "cols": ["ID"], "twin_exempt": "FAKE"},
                    "allergies": {"class": "copy", "cols": ["id", "note"], "src_only": ["gone"], "charset_scan": ["note"]}}
-        listed = "SELECT TABLE_SCHEMA, TABLE_NAME, CREATE_TIME, UPDATE_TIME FROM information_schema.TABLES ORDER BY 1, 2"
-        before = [row for row in self.q(listed) if self.src in row[0]]
+
+        def content():
+            # UPDATE_TIME would not do: it is empty again when the server drops a table from its cache
+            tables = self.q("SELECT CONCAT(TABLE_SCHEMA, '.', TABLE_NAME), CREATE_TIME FROM information_schema.TABLES "
+                            "WHERE TABLE_SCHEMA IN ('{0}', '{1}') ORDER BY 1".format(self.src, self.dst))
+            return tables, self.q("CHECKSUM TABLE " + ", ".join(name for name, _ in tables))
+        before = content()
+        self.assertEqual(len(before[1]), 4)
         with patch.object(o19import.o19map_schema, "TABLES", entries):
             report = self.rehearsal(base=reader)
-        self.assertEqual([row for row in self.q(listed) if self.src in row[0]], before)
+        self.assertEqual(content(), before)
         found, = [f for f in report["findings"] if f["id"] == "copy-checks"]
         self.assertRegex(found["detail"], "^formRourke2009: the source has 1 saved")
         self.assertEqual(len(found["detail"].splitlines()), 1, found["detail"])

@@ -26,6 +26,41 @@ def _table(schema, name):
     return _ident(schema) + "." + _ident(name)
 
 
+def copied_rows(table, entry, src):
+    """Which rows of a source table (alias s) the copy takes, or None for all of them.
+
+    Only the shared answer table has a choice. A row is copied when it names formRourke2017
+    exactly, that saved form is in the source, and the question has a name. OSCAR Pro keeps
+    the answers of formRourke2020 here too, and both programs can leave answers behind whose
+    form was never saved: they commit the answers first. The copy has no form for such rows, and
+    a form that CARLOS saves later can get the same number, so they are archived. The condition is never NULL: NOT gives exactly the other rows."""
+    if table != ROURKE[1] or entry.get("native_form") != RULE:
+        return None
+    return (f"(BINARY s.form_name <=> BINARY '{ROURKE[0]}' AND COALESCE(TRIM(s.field_name),'')<>'' "
+            f"AND EXISTS (SELECT 1 FROM {_table(src, ROURKE[0])} p WHERE p.ID=s.form_id))")
+
+
+def other_answers(query, src, entries):
+    """[(count, description)] of the answers that are archived and not copied, by form name."""
+    copied = copied_rows(ROURKE[1], entries.get(ROURKE[1], {}), src)
+    if copied is None:
+        return []
+    counts = {}
+    for name, unnamed, count in query(
+            f"SELECT HEX(BINARY s.form_name), COALESCE(TRIM(s.field_name),'')='', COUNT(*) "
+            f"FROM {_table(src, ROURKE[1])} s WHERE NOT {copied} GROUP BY 1, 2"):
+        name = bytes.fromhex(name).decode("utf-8", "replace")
+        if name == ROURKE[0]:
+            what = f"under {name} without the name of a question" if int(unnamed) else (
+                f"under {name} without their saved form")
+        elif re.fullmatch(r"[A-Za-z0-9_]{1,50}", name):
+            what = f"under the form name {name}"
+        else:
+            what = "under something that is not a form name"
+        counts[what] = counts.get(what, 0) + int(count)
+    return [(count, what) for what, count in sorted(counts.items())]
+
+
 def _legacy_ontario(tables, province):
     """Older Ontario profiles have no clinical BC-AR destination."""
     return province == "on" and not any(table in tables for table in BCAR)
@@ -142,14 +177,11 @@ def _check_links(query, schema, info, active, *, source):
         else:
             if table == ROURKE[1]:
                 # Other editions can have the same numeric id. Only attach a flag
-                # to the exact parent the source declared. Galaxy 19.5036 has
-                # no 2020 parent and this map cannot transfer another edition.
-                owner = "BINARY s.form_name <=> BINARY 'formRourke2017'"
+                # to the exact parent the source declared: copied_rows takes no
+                # other row, and what it leaves is archived.
                 if source:
-                    other = int(query(f"SELECT COUNT(*) FROM {relation} s WHERE NOT ({owner})")[0][0])
-                    if other:
-                        problems.append(f"{table}: {other} flags require a separate edition mapping. "
-                                        "Only the exact formRourke2017 owner is supported")
+                    continue
+                owner = "BINARY s.form_name <=> BINARY 'formRourke2017'"
                 parent = ROURKE[0]
                 criteria = f"({owner}) AND (p.ID IS NULL OR COALESCE(TRIM(s.field_name),'')='')"
             else:
@@ -178,17 +210,22 @@ def _equal(column, info):
     return f"({left} <=> {right})"
 
 
-def changed_rows(query, src, dst, table, columns):
-    """Count missing or changed source rows with every key and value compared."""
+def changed_rows(query, src, dst, table, columns, *, where=None, name=None):
+    """Count missing or changed source rows with every key and value compared.
+
+    `where` limits the source rows (alias s). `name` is the table on the other side, if it
+    differs."""
     keys = KEYS[table]
     join = " AND ".join(f"s.{_ident(c)}=d.{_ident(c)}" for c in keys)
     same = " AND ".join(_equal(c, info) for c, info in columns.items())
-    sql = (f"SELECT COUNT(*) FROM {_table(src, table)} s LEFT JOIN {_table(dst, table)} d "
-           f"ON {join} WHERE d.{_ident(keys[0])} IS NULL OR NOT ({same})")
+    sql = (f"SELECT COUNT(*) FROM {_table(src, table)} s LEFT JOIN {_table(dst, name or table)} d "
+           f"ON {join} WHERE (d.{_ident(keys[0])} IS NULL OR NOT ({same}))")
+    if where:
+        sql += " AND " + where
     return int(query(sql)[0][0])
 
 
-def committed_copy(query, src, dst, table, columns, started):
+def committed_copy(query, src, dst, table, columns, started, where=None):
     """Recognize a single-statement copy committed before its checkpoint.
 
     The source is frozen and its clinical keys were checked by precheck.
@@ -197,8 +234,9 @@ def committed_copy(query, src, dst, table, columns, started):
     present = int(query("SELECT COUNT(*) FROM " + _table(dst, table))[0][0])
     if not present:
         return False
-    if started is True and present == int(query("SELECT COUNT(*) FROM " + _table(src, table))[0][0]):
-        if not changed_rows(query, src, dst, table, columns):
+    source = f"SELECT COUNT(*) FROM {_table(src, table)} s" + (f" WHERE {where}" if where else "")
+    if started is True and present == int(query(source)[0][0]):
+        if not changed_rows(query, src, dst, table, columns, where=where):
             return True
     raise ValueError(table + ": native destination contains unconfirmed or conflicting history. "
                      "Preserve both copies and reconcile before resuming")
@@ -217,7 +255,8 @@ def verify(query, src, dst, src_info, dst_info, entries, province):
         return ok, bad
     bad.extend(_check_links(query, dst, dst_info, active, source=False))
     for table in active:
-        count = changed_rows(query, src, dst, table, src_info[table])
+        count = changed_rows(query, src, dst, table, src_info[table],
+                             where=copied_rows(table, entries[table], src))
         if count:
             bad.append(f"{table}: {count} missing or changed native form rows")
         else:

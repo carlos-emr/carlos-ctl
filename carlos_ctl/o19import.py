@@ -2045,6 +2045,29 @@ def write_adaptation_ledger(ctx, report: Dict) -> Optional[Dict]:
     return ledger
 
 
+def other_answer_findings(query, staged_names: Dict[str, str]) -> List[Dict]:
+    """The numbers of the Rourke answers that the import archives and does not copy."""
+    names = {table: staged_names.get(table.lower()) for table in o19forms.ROURKE}
+    if not all(names.values()):
+        return []
+    try:
+        others = o19forms.other_answers(o19etl.reader(query, STAGING_SCHEMA, names), STAGING_SCHEMA,
+                                        o19map_schema.TABLES)
+    except (RuntimeError, ValueError) as exc:
+        return [o19_preflight.finding(
+            "form-answers-archived", o19_preflight.ADVISORY, "the answers outside the copy could not be counted",
+            o19etl._query_reason(exc))]
+    if not others:
+        return []
+    return [o19_preflight.finding(
+        "form-answers-archived", o19_preflight.ADVISORY,
+        "{0} saved answer(s) belong to no form that the import copies".format(sum(n for n, _ in others)),
+        "\n".join("{0}: {1} answer(s) {2}".format(o19forms.ROURKE[1], n, what) for n, what in others)
+        + "\nThe import copies the answers of the saved formRourke2017 forms. It keeps these others with all "
+          "columns at {0}.{1} and in the CARLOS database as {2}, and CARLOS does not show them.".format(
+              ARCHIVE_SCHEMA, o19forms.ROURKE[1], o19etl.archived_table(o19forms.ROURKE[1])))]
+
+
 def copy_refusal_findings(ctx, findings: Sequence[Dict]) -> List[Dict]:
     """One blocker for everything that P4 would refuse before its first write.
 
@@ -2188,6 +2211,8 @@ def run_p2(ctx) -> Dict:
         report["findings"].append(o19_preflight.finding(
             "native-form-package-contract", o19_preflight.BLOCKER,
             "incompatible native form migration", problem))
+    if not form_problems:
+        report["findings"].extend(other_answer_findings(query, staged_names))
     billing_problems = o19billing.manifest_problems(
         o19map_schema.TABLES,
         [name for name in o19billing.TABLES
@@ -2621,8 +2646,10 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
     form_ok, form_bad = o19forms.verify(
         ctx["query"], STAGING_SCHEMA, ctx["target_db"], src_info, dst_info,
         o19map_schema.TABLES, ctx.get("province", "on"))
-    ok.extend(form_ok)
-    bad.extend(form_bad)
+    other_ok, other_bad = o19etl.other_answers_parity(
+        ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive)
+    ok.extend(form_ok + other_ok)
+    bad.extend(form_bad + other_bad)
     # the KEYS of every differing row, for the private details file. A
     # primary key joins straight back to a patient, an appointment or a
     # bill, so the report gets the count and this file gets the keys.
@@ -3305,6 +3332,7 @@ def import_report(ctx, progress: Dict, parity_ok: Sequence[str],
                  + _ledger_lines(progress, "merge")
                  + _ledger_lines(progress, "drop")
                  + _ledger_lines(progress, "unknown")
+                 + _ledger_lines(progress, "form_answers")
                  + _ledger_lines(progress, "archived_cols"))
     if problems:
         body = list(problems)[:REPORT_PROBLEM_LINES]
@@ -3917,7 +3945,10 @@ def _cleanup_home_parity(ctx) -> Tuple[List[str], List[str]]:
         o19etl.introspect_columns(ctx["query"], STAGING_SCHEMA),
         o19etl.introspect_columns(ctx["query"], ctx["target_db"]),
         o19map_schema.TABLES, live=False, generation_tables=generations)
-    return kept_ok + content_ok + billing_ok, kept_bad + content_bad + billing_bad
+    form_ok, form_bad = o19etl.other_answers_parity(
+        ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive)
+    return (kept_ok + content_ok + billing_ok + form_ok,
+            kept_bad + content_bad + billing_bad + form_bad)
 
 
 def cleanup_data_refusal(started: bool,

@@ -848,6 +848,9 @@ def copy_statement(table: str, entry: dict, src_schema: str,
     conditions = []
     if entry.get(o19billing.GENERATION_FILES):
         conditions.append(o19billing.retained_predicate(table, archive_schema))
+    copied = o19forms.copied_rows(table, entry, src_schema)
+    if copied:
+        conditions.append(copied)
     if window:
         chunk = entry["chunk_by"]
         conditions.append("s.`{0}` > {1} AND s.`{0}` <= {2}".format(chunk, *window))
@@ -2001,7 +2004,8 @@ def rebuild_statements(archive_schema: str, final: str,
 
 def archive_statements(table: str, src_schema: str,
                        archive_schema: str,
-                       dest_table: Optional[str] = None) -> List[str]:
+                       dest_table: Optional[str] = None,
+                       where: Optional[str] = None) -> List[str]:
     # unknown (unclassified) tables reach here under the dump's own
     # names: quoted, never trusted
     """DROP/CREATE/INSERT that copy one staging table verbatim into
@@ -2016,7 +2020,7 @@ def archive_statements(table: str, src_schema: str,
     Called twice per preserved table: once into `o19_archive` under the
     source name (the verification copy), once into the live schema under
     `import_archived_<table>` (the copy the clinic keeps and the nightly
-    backup dumps)."""
+    backup dumps). `where` limits the rows (alias s)."""
     src = ident(table)
     dest = dest_table or table
 
@@ -2026,13 +2030,14 @@ def archive_statements(table: str, src_schema: str,
             "CREATE TABLE `{0}`.{1} LIKE `{2}`.{3}".format(
                 archive_schema, name, src_schema, src),
             "INSERT INTO `{0}`.{1} SELECT * FROM `{2}`.{3}".format(
-                archive_schema, name, src_schema, src),
+                archive_schema, name, src_schema, src)
+            + (" s WHERE " + where if where else ""),
         ]
     return rebuild_statements(archive_schema, dest, build)
 
 
 def preserve_statements(table: str, src_schema: str, archive_schema: str,
-                        dst_schema: str) -> List[str]:
+                        dst_schema: str, where: Optional[str] = None) -> List[str]:
     """Both copies of one preserved table: `o19_archive`.`<table>` and
     `<target>`.`import_archived_<table>`.
 
@@ -2040,9 +2045,9 @@ def preserve_statements(table: str, src_schema: str, archive_schema: str,
     swap, so neither is ever absent while it is the only copy; running
     the archive half first means the live twin is built while a second
     copy already exists outside staging."""
-    return (archive_statements(table, src_schema, archive_schema)
+    return (archive_statements(table, src_schema, archive_schema, where=where)
             + archive_statements(table, src_schema, dst_schema,
-                                 archived_table(table)))
+                                 archived_table(table), where))
 
 
 def _context_cols(entry: dict) -> List[str]:
@@ -4886,6 +4891,21 @@ def write_merge_differences(state_dir: str,
     return path
 
 
+def etl_other_answers(run: 'EtlRun', table: str, copied: str, tstate: dict) -> None:
+    """Archive the answers that the copy leaves out, before the copy (o19forms.copied_rows)."""
+    if "archived_rows" in tstate:
+        return
+    others = o19forms.other_answers(run.plain, run.src, o19map_schema.TABLES)
+    if others:
+        for sql in preserve_statements(table, run.src, run.arch, run.dst, "NOT " + copied):
+            run.query(sql)
+        run.kept["form_answers"] = [
+            "{0}: {1} answer(s) {2}, preserved at {3}.{0} and {4}.{5}".format(
+                table, count, what, run.arch, run.dst, archived_table(table)) for count, what in others]
+    tstate["archived_rows"] = sum(count for count, _ in others)
+    save_progress(run.state_dir, run.progress)
+
+
 def etl_copy_table(run: 'EtlRun', table: str, entry: dict, tstate: dict,
                    dcols: Dict[str, dict], repaired) -> None:
     """Copy a table id-intact, in one statement or in id-range windows.
@@ -4918,11 +4938,15 @@ def etl_copy_table(run: 'EtlRun', table: str, entry: dict, tstate: dict,
     if entry.get("native_form") == o19forms.RULE:
         # Precheck admits only an unfiltered, single-statement native copy.
         # Never use the generic retry DELETE for clinical histories.
+        copied = o19forms.copied_rows(table, entry, src)
+        if copied:
+            with operation("archive answers outside the copy", fields=source, scope="whole table"):
+                etl_other_answers(run, table, copied, tstate)
         if not tstate.get("done"):
             with operation("verify native target before checkpoint", fields=target, scope="whole table"):
                 try:
                     committed = o19forms.committed_copy(
-                        plain, src, dst, table, run.src_info[table], tstate.get("started"))
+                        plain, src, dst, table, run.src_info[table], tstate.get("started"), copied)
                 except ValueError as exc:
                     raise QueryError(str(exc)) from exc
             if committed:
@@ -5419,6 +5443,10 @@ def report_etl_findings(run: 'EtlRun') -> None:
     if unknown_lines:
         report("unknown (unclassified) tables:\n  "
                + "\n  ".join(unknown_lines))
+    if run.kept.get("form_answers"):
+        report("saved answers that belong to no form of the copy. CARLOS does "
+               "not show them, and every column of them is preserved:\n  "
+               + "\n  ".join(run.kept["form_answers"]))
     if drop_lines:
         report("removed-module tables: no CARLOS home, nothing orphaned "
                "either — their rows are preserved, not deleted:\n  "
@@ -6263,6 +6291,9 @@ def copy_value_mismatch_sql(table: str, entry: dict, src_schema: str,
         predicate = "(d.{0} IS NULL OR {1})".format(ident(key[0]), predicate)
     if entry.get(o19billing.GENERATION_FILES):
         predicate += " AND " + o19billing.retained_predicate(table, archive_schema)
+    copied = o19forms.copied_rows(table, entry, src_schema)
+    if copied:
+        predicate += " AND " + copied
     predicate += window_filter(entry.get("chunk_by"), window)
     return ("SELECT {0} FROM `{1}`.`{2}` s {6}JOIN `{3}`.`{2}` d ON {4} "
             "WHERE {5}".format(select or "COUNT(*)", src_schema, table, dst_schema,
@@ -7333,6 +7364,37 @@ def preserved_parity(plain_query, src_schema: str, dst_schema: str,
     return ok, bad
 
 
+def other_answers_parity(plain_query, src_schema: str, dst_schema: str,
+                         archive_schema: str) -> Tuple[List[str], List[str]]:
+    """(ok_lines, mismatch_lines): both archives hold exactly the answers that the copy
+    left out (`etl_other_answers`), compared row by row and value by value."""
+    table = o19forms.ROURKE[1]
+    copied = o19forms.copied_rows(table, o19map_schema.TABLES.get(table, {}), src_schema)
+    if copied is None or not set(o19forms.ROURKE) <= set(schema_tables(plain_query, src_schema)):
+        return [], []
+    others = "NOT " + copied
+    expected = int(plain_query("SELECT COUNT(*) FROM `{0}`.`{1}` s WHERE {2}".format(
+        src_schema, table, others))[0][0])
+    if not expected:
+        return [], []
+    columns = introspect_columns(plain_query, src_schema)[table]
+    bad = []
+    for schema, name in ((archive_schema, table), (dst_schema, archived_table(table))):
+        place = "{0}.{1}".format(schema, name)
+        if name not in schema_tables(plain_query, schema):
+            bad.append("{0}: {1} answer(s) outside the copy, and no archive at {2}".format(table, expected, place))
+            continue
+        held = int(plain_query("SELECT COUNT(*) FROM `{0}`.`{1}`".format(schema, name))[0][0])
+        changed = o19forms.changed_rows(plain_query, src_schema, schema, table, columns, where=others, name=name)
+        if held != expected or changed:
+            bad.append("{0}: {1} answer(s) outside the copy, but {2} holds {3}, and {4} are missing or "
+                       "changed".format(table, expected, place, held, changed))
+    if bad:
+        return [], bad
+    return ["{0}: {1} answer(s) outside the copy -> {2}.{0}, {3}.{4}, every value matches".format(
+        table, expected, archive_schema, dst_schema, archived_table(table))], []
+
+
 def archived_column_exclusions(table: str,
                                pruned_property_prefixes: Sequence[str] = (),
                                pruned_property_keys: Sequence[str] = ()
@@ -7598,6 +7660,12 @@ def row_parity(plain_query, src_schema: str, dst_schema: str,
             expected = int(plain_query("SELECT COUNT(*) FROM {0}.{1}".format(
                 ident(archive_schema), ident(o19billing.helper(table))))[0][0])
             note = " ({0} source generation row(s) archive-only)".format(src_n - expected)
+        copied = o19forms.copied_rows(table, entry, src_schema) if staged else None
+        if copied:
+            expected = int(plain_query("SELECT COUNT(*) FROM `{0}`.`{1}` s WHERE {2}".format(
+                src_schema, table, copied))[0][0])
+            if expected != src_n:
+                note = " ({0} other answer(s) archived)".format(src_n - expected)
         if admin_user and admin_provider_no:
             sql = admin_row_count_sql(table, dst_schema, admin_user,
                                       admin_provider_no)

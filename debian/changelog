@@ -19,6 +19,10 @@ carlos-ctl (1.6.0) resolute; urgency=medium
     that CARLOS does not have. The dry run now also asks for --accept
     no-content-digests, counts consent records that need a privacy review,
     and names what it cannot check.
+  * Archive answers in form_boolean_value that belong to no saved Rourke
+    2017 form, for example those of Rourke 2020, and copy the others.
+    Such answers no longer stop the import. The dry run and the report
+    give their number for each form name.
 
  -- CARLOS EMR Maintainers <michael@maplecreekmedical.ca>  Tue, 22 Dec 2026 03:45:21 +0000
 

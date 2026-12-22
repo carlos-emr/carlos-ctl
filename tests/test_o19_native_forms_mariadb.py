@@ -45,8 +45,8 @@ class TestNativeFormsMariaDB(unittest.TestCase):
         self.client = ["mariadb", "--no-defaults", "--user=root", "--protocol=socket",
                        "--socket=" + os.environ["CARLOS_TEST_MARIADB_SOCKET"]]
         prefix = "forms_test_" + uuid.uuid4().hex
-        self.src, self.dst = prefix + "_src", prefix + "_dst"
-        for db in (self.src, self.dst):
+        self.src, self.dst, self.arch = prefix + "_src", prefix + "_dst", prefix + "_arch"
+        for db in (self.src, self.dst, self.arch):
             self.plain(f"CREATE DATABASE `{db}`")
             self.addCleanup(self.plain, f"DROP DATABASE `{db}`")
         self.writer = o19import.make_etl_query(self.client, statement_timeout=20)
@@ -149,15 +149,110 @@ class TestNativeFormsMariaDB(unittest.TestCase):
         self.writer(f"UPDATE {self.dst}.form_boolean_value SET value=0 WHERE form_id=101 AND field_name='a'")
         self.assertTrue(self.verify("on")[1])
 
-    def test_orphaned_parent_and_wrong_edition_stop_copy(self):
+    def run_copy(self, progress):
+        """The copy of the Rourke family as P4 makes it. `progress` is what a stopped run leaves."""
+        with tempfile.TemporaryDirectory() as state, patch.object(o19etl.o19map_schema, "TABLES", self.rules):
+            run = SimpleNamespace(query=self.writer, plain=self.plain, src=self.src, dst=self.dst,
+                                  arch=self.arch, src_info=self.source, state_dir=state, progress=progress,
+                                  counts={"copy": 0}, seed_group=set(), admin_user=None, admin_pn=None,
+                                  kept=progress.setdefault("report_lines", {}))
+            for table, rule in self.rules.items():
+                o19etl.etl_copy_table(run, table, rule, progress["tables"].setdefault(table, {}), self.target[table], set())
+
+    def check_copy(self, province):
+        """Every check that P4, P7 and --cleanup make of these tables."""
+        with patch.object(o19etl.o19map_schema, "TABLES", self.rules):
+            checks = (o19etl.row_parity(self.plain, self.src, self.dst, dst_info=self.target),
+                      o19etl.copy_content_parity(self.plain, self.src, self.dst, self.source, self.target),
+                      self.verify(province), o19etl.other_answers_parity(self.plain, self.src, self.dst, self.arch))
+        return [line for ok, _ in checks for line in ok], [line for _, bad in checks for line in bad]
+
+    def test_answers_without_a_saved_form_are_archived_and_the_others_copied(self):
+        # OSCAR Pro keeps the answers of Rourke 2020 in the same table. Both programs commit the answers
+        # before the form, so a failed save leaves answers alone. The ids of two editions can be equal.
+        others = ("('formRourke2020',101,'a',1),('formRourke2020',7,'FAKE-question',NULL),"
+                  "('formRourke2017',999,'a',1),('formRourke2017',999,'FAKE-question',0),"
+                  "('formrourke2017',102,'spelling',1),('formRourke2017',102,'',1)")
+        twin = "import_archived_form_boolean_value"
+        for province in ("on", "bc"):
+            with self.subTest(province=province):
+                self.setUp()
+                self.prepare(ROURKE)
+                self.seed_rourke()
+                owned = self.raw(self.src, ROURKE[1])
+                self.writer(f"INSERT INTO {self.src}.form_boolean_value (form_name,form_id,field_name,value) VALUES {others}")
+                everything = self.raw(self.src, ROURKE[1])
+                left = [row for row in everything if row not in owned]
+                self.assertEqual((len(owned), len(left)), (4, 6))
+                self.assertEqual(self.precheck(province), [])
+                progress = {"tables": {}}
+                self.run_copy(progress)
+                self.assertEqual(self.raw(self.dst, ROURKE[1]), owned)
+                self.assertEqual(self.raw(self.src, ROURKE[1]), everything)
+                self.assertEqual(progress["tables"][ROURKE[1]]["archived_rows"], 6)
+                named = [f"form_boolean_value: {count} answer(s) {what}, preserved at {self.arch}.form_boolean_value and "
+                         f"{self.dst}.{twin}" for count, what in (
+                             (1, "under formRourke2017 without the name of a question"),
+                             (2, "under formRourke2017 without their saved form"),
+                             (2, "under the form name formRourke2020"), (1, "under the form name formrourke2017"))]
+                self.assertEqual(progress["report_lines"]["form_answers"], named)
+                for db, table in ((self.arch, ROURKE[1]), (self.dst, twin)):
+                    projection = ", ".join(f"IFNULL(HEX(CAST(`{c}` AS BINARY)), '-') " for c in TYPES[ROURKE[1]])
+                    self.assertEqual(sorted(self.plain(f"SELECT {projection} FROM {db}.{table}")), left)
+                    self.assertEqual(self.plain(f"SELECT GROUP_CONCAT(column_name, column_type ORDER BY ordinal_position) FROM "
+                                                f"information_schema.columns WHERE table_schema='{db}' AND table_name='{table}'"),
+                                     self.plain(f"SELECT GROUP_CONCAT(column_name, column_type ORDER BY ordinal_position) FROM "
+                                                f"information_schema.columns WHERE table_schema='{self.src}' AND table_name='{ROURKE[1]}'"))
+                ok, bad = self.check_copy(province)
+                self.assertEqual(bad, [])
+                self.assertIn(f"form_boolean_value: 6 answer(s) outside the copy -> {self.arch}.form_boolean_value, "
+                              f"{self.dst}.{twin}, every value matches", ok)
+                self.assertTrue(any("(6 other answer(s) archived)" in line for line in ok), ok)
+
+                # A run that stopped after the write and before its checkpoint, at both steps.
+                del progress["tables"][ROURKE[1]]["done"]
+                self.run_copy(progress)
+                progress["tables"][ROURKE[1]] = {}
+                self.writer(f"DELETE FROM {self.dst}.form_boolean_value; DELETE FROM {self.arch}.form_boolean_value")
+                self.run_copy(progress)
+                self.assertEqual(progress["report_lines"]["form_answers"], named)
+                self.assertEqual(self.check_copy(province)[1], [])
+
+                # Each damage is found: a changed or lost archived row, a foreign row beside the copied
+                # ones, a lost archive.
+                for db, table in ((self.arch, ROURKE[1]), (self.dst, twin)):
+                    for damage, repair in (("UPDATE {0} SET value=0 WHERE form_id=101", "UPDATE {0} SET value=1 WHERE form_id=101"),
+                                           ("UPDATE {0} SET value=0 WHERE form_id=7", "UPDATE {0} SET value=NULL WHERE form_id=7"),
+                                           ("DELETE FROM {0} WHERE form_id=101", "INSERT INTO {0} VALUES ('formRourke2020',101,'a',1)"),
+                                           ("INSERT INTO {0} VALUES ('FAKE',1,'a',1)", "DELETE FROM {0} WHERE form_name='FAKE'"),
+                                           ("RENAME TABLE {0} TO {0}_gone", "RENAME TABLE {0}_gone TO {0}")):
+                        with self.subTest(table=f"{db}.{table}", damage=damage):
+                            self.writer(damage.format(f"{db}.{table}"))
+                            bad = self.check_copy(province)[1]
+                            self.assertEqual(len(bad), 1, bad)
+                            self.assertIn("6 answer(s) outside the copy", bad[0])
+                            self.writer(repair.format(f"{db}.{table}"))
+                self.writer(f"INSERT INTO {self.dst}.form_boolean_value VALUES ('formRourke2020',101,'a',1)")
+                self.assertTrue(any("form_boolean_value: staging" in line for line in self.check_copy(province)[1]))
+
+    def test_no_archive_is_made_when_every_answer_has_its_form(self):
+        self.prepare(ROURKE)
+        self.seed_rourke()
+        progress = {"tables": {}}
+        self.run_copy(progress)
+        self.assertEqual(progress["tables"][ROURKE[1]]["archived_rows"], 0)
+        self.assertEqual(self.check_copy("on")[1], [])
+        self.assertNotIn("form_answers", progress["report_lines"])
+        self.assertEqual(self.plain(f"SHOW TABLES FROM {self.arch}"), [])
+        self.assertEqual(self.plain(f"SHOW TABLES FROM {self.dst} LIKE 'import%'"), [])
+
+    def test_a_form_without_its_patient_stops_copy(self):
         self.prepare(ROURKE)
         self.seed_rourke()
         self.writer(f"UPDATE {self.src}.formRourke2017 SET demographic_no=999 WHERE ID=101")
         self.assertTrue(self.precheck("on"))
         self.writer(f"UPDATE {self.src}.formRourke2017 SET demographic_no=41 WHERE ID=101")
         self.assertEqual(self.precheck("on"), [])
-        self.writer(f"UPDATE {self.src}.form_boolean_value SET form_name='formrourke2017' WHERE form_id=101")
-        self.assertTrue(self.precheck("on"))
         self.assertEqual(self.raw(self.dst, ROURKE[0]), [])
 
     def test_bc_history_page_zero_case_sensitive_keys_and_long_text(self):

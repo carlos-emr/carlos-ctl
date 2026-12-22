@@ -647,13 +647,24 @@ A dump can omit an entire optional family. If present, include the Rourke
 parent and flag table together, or the BC-AR header and both child tables.
 Staging checks the mapping and destination province. Before copying, the
 importer checks complete columns, compatible types, answer keys, page
-numbers, exact flag ownership and the patient link for every version.
+numbers and the patient link for every version.
 Invoice uses the reviewed 21-column profile when the source table is
-present. A flag from a different edition requires its own reviewed parent
-mapping. Where the BC Rourke 2009 source has columns missing from the
+present. Where the BC Rourke 2009 source has columns missing from the
 destination, any saved row blocks the copy. Preserve the full source,
 including rows with blank answers, for a compatible profile. The dry run
 reports all of this.
+
+`form_boolean_value` holds the checkbox answers of several editions. The
+import copies an answer when it names `formRourke2017` exactly, that saved
+form is in the source, and the question has a name. Every other answer is
+archived with all its columns, at `o19_archive.form_boolean_value` and in the
+CARLOS database as `import_archived_form_boolean_value`. OSCAR Pro, for
+example, keeps the answers of Rourke 2020 in the same table. Both programs can
+also leave answers behind when saving a form fails, because they store the
+answers first. CARLOS does not show archived answers. They never stop the
+import and need no `--accept` option: the dry run and the report of the import
+give their number for each form name. P4, P7 and `--cleanup` compare both
+archives with the source, row by row. carlos-ctl 1.5.5 refused such a source.
 
 On resume, an interrupted native copy can reuse a committed table only
 if the saved checkpoint records the start and the source and destination
