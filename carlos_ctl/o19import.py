@@ -4180,7 +4180,7 @@ RUN_FILES = ("report.txt", "import-report.txt", "import-report.json", o19debug.F
              "roles-details.txt", "privilege-diff.txt",
              "verify-details.txt", "verify-documents-details.txt", PRISTINE_DETAILS,
              "documents-details.txt", o19docs.DOCUMENT_PREFLIGHT_DETAILS, "billing-files-details.txt",
-             CONTENT_DETAILS, VERIFY_PROBLEMS, "preflight.txt",
+             o19forms.UNLINKED, CONTENT_DETAILS, VERIFY_PROBLEMS, "preflight.txt",
              # the ledger, and what a P2 stopped while writing it leaves
              *LEDGER_FILES, *LEDGER_STAGING,
              o19etl.MERGE_DIFFERENCES_FILE, o19etl.CONSENT_REVIEW, o19etl.CONSENT_REVIEW + ".tmp",

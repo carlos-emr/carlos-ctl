@@ -18,7 +18,9 @@ carlos-ctl (1.6.0) resolute; urgency=medium
     import tested this, for example saved Rourke 2009 records with columns
     that CARLOS does not have. The dry run now also asks for --accept
     no-content-digests, counts consent records that need a privacy review,
-    and names what it cannot check.
+    and names what it cannot check. A new root-only file,
+    form-links-details.txt, names each saved form whose patient is not in
+    the source, with form number and patient number.
   * Archive answers in form_boolean_value that belong to no saved Rourke
     2017 form, for example those of Rourke 2020, and copy the others.
     Such answers no longer stop the import. The dry run and the report

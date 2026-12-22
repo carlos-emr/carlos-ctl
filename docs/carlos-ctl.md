@@ -652,7 +652,11 @@ Invoice uses the reviewed 21-column profile when the source table is
 present. Where the BC Rourke 2009 source has columns missing from the
 destination, any saved row blocks the copy. Preserve the full source,
 including rows with blank answers, for a compatible profile. The dry run
-reports all of this.
+reports all of this. A saved form whose patient is not in the source stops the
+import, and no `--accept` option changes that: the root-only
+`form-links-details.txt` in the import workspace names each one with its form,
+form number and patient number, after a dry run too. A person has to decide
+about it.
 
 `form_boolean_value` holds the checkbox answers of several editions. The
 import copies an answer when it names `formRourke2017` exactly, that saved

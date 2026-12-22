@@ -392,6 +392,26 @@ class TestO19Compatibility(unittest.TestCase):
                             "form_boolean_value: 1 answer(s) under formRourke2017 without their saved form",
                             "form_boolean_value: 2 answer(s) under the form name formRourke2020"])
                         self.assertNotIn("FAKE-a", Path(self.temp.name, "preflight.txt").read_text(encoding="utf-8"))
+                    details = Path(self.temp.name, o19forms.UNLINKED)
+                    self.assertEqual(details.read_text(encoding="utf-8"), "clean\n")
+
+                    # A saved form without its patient does stop it. The file for root names the record.
+                    self.q("INSERT INTO {0}.formrourke2017 VALUES (7, 990099)".format(self.src))
+                    report = self.rehearsal(province=province)
+                    self.assertEqual((report["verdict"], report["exit_code"]), ("no-go", 2))
+                    found, = [f for f in report["findings"] if f["id"] == "copy-checks"]
+                    self.assertNotIn("accept", found)
+                    lines = found["detail"].splitlines()
+                    self.assertEqual(len(lines), 2, lines)
+                    self.assertEqual(lines[0], "formRourke2017: 1 invalid form, patient or answer links")
+                    self.assertIn(str(details), lines[1])
+                    self.assertEqual(details.read_text(encoding="utf-8"),
+                                     "formRourke2017: form 7, patient number 990099: this patient is not in the source\n")
+                    self.assertEqual(details.stat().st_mode & 0o777, 0o600)
+                    for name in ("preflight.txt", "preflight.json", "report.txt"):
+                        self.assertNotIn("990099", Path(self.temp.name, name).read_text(encoding="utf-8"))
+                    self.assertNotIn("990099", " ".join(self.said))
+                    self.q("DELETE FROM {0}.formrourke2017 WHERE ID = 7".format(self.src))
                     self.q("DELETE FROM {0}.form_boolean_value WHERE form_name <> 'formRourke2017' OR form_id = 9".format(self.src))
             self.q("ALTER TABLE {0}.form_boolean_value DROP PRIMARY KEY, DROP COLUMN field_name".format(self.src))
             report = self.rehearsal()

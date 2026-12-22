@@ -4,7 +4,8 @@
 
 The normal ETL allows column intersections, repairs and acknowledged
 differences. Clinical form revisions require an exact, linked copy. All
-queries here are read-only and return counts, never chart data or keys.
+queries here are read-only and return counts, never chart data. Only
+`unlinked_records` returns keys, for a file that only root can read.
 """
 import re
 
@@ -12,6 +13,8 @@ RULE = "verbatim-v1"
 ROURKE = ("formRourke2017", "form_boolean_value")
 BCAR = ("formBCAR2020", "formBCAR2020Data", "formBCAR2020Text")
 INVOICE = ("formInvoice",)
+#: names the saved forms and answers that stopped an import, with their patient numbers
+UNLINKED = "form-links-details.txt"
 KEYS = {INVOICE[0]: ("ID",), ROURKE[0]: ("ID",), ROURKE[1]: ("form_name", "form_id", "field_name"),
         BCAR[0]: ("id",), BCAR[1]: ("form_id", "page_no", "field"),
         BCAR[2]: ("form_id", "page_no", "field")}
@@ -158,8 +161,10 @@ def _active(query, src, src_info, dst_info, entries, province):
     return active, problems
 
 
-def _check_links(query, schema, info, active, *, source):
-    """Validate all keys on their own side of the migration."""
+def _check_links(query, schema, info, active, *, source, records=None):
+    """Validate all keys on their own side of the migration.
+
+    `records` is a list that takes a line for each form or answer without its link."""
     problems = []
     for table in active:
         relation = _table(schema, table)
@@ -168,13 +173,15 @@ def _check_links(query, schema, info, active, *, source):
             problems.append(table + ": duplicate form revision or answer key")
         if table in (ROURKE[0], BCAR[0], INVOICE[0]):
             if "demographic_no" not in info.get("demographic", {}):
-                sql = f"SELECT COUNT(*) FROM {relation}"
+                rows, absent = f"{relation} s", "1"
             else:
+                absent = "p.demographic_no IS NULL"
                 patient = _table(schema, "demographic")
-                sql = (f"SELECT COUNT(*) FROM {relation} s LEFT JOIN {patient} p "
-                       f"ON s.demographic_no=p.demographic_no WHERE s.{key} IS NULL "
-                       f"OR s.{key} <= 0 OR s.demographic_no <= 0 OR p.demographic_no IS NULL")
+                rows = (f"{relation} s LEFT JOIN {patient} p "
+                        f"ON s.demographic_no=p.demographic_no WHERE s.{key} IS NULL "
+                        f"OR s.{key} <= 0 OR s.demographic_no <= 0 OR p.demographic_no IS NULL")
         else:
+            absent = ""
             if table == ROURKE[1]:
                 # Other editions can have the same numeric id. Only attach a flag
                 # to the exact parent the source declared: copied_rows takes no
@@ -188,18 +195,45 @@ def _check_links(query, schema, info, active, *, source):
                 parent = BCAR[0]
                 criteria = ("p.id IS NULL OR s.page_no IS NULL OR s.page_no NOT BETWEEN 0 AND 6 "
                             "OR COALESCE(TRIM(s.field),'')=''")
-            sql = (f"SELECT COUNT(*) FROM {relation} s LEFT JOIN {_table(schema, parent)} p "
-                   f"ON s.form_id=p.id WHERE {criteria}")
-        count = int(query(sql)[0][0])
+            rows = (f"{relation} s LEFT JOIN {_table(schema, parent)} p "
+                    f"ON s.form_id=p.id WHERE {criteria}")
+        count = int(query(f"SELECT COUNT(*) FROM {rows}")[0][0])
         if count:
             problems.append(f"{table}: {count} invalid form, patient or answer links")
+            if records is not None:
+                records.extend(unlinked_records(query, table, rows, absent))
     return problems
 
 
-def precheck(query, src, src_info, dst_info, entries, province):
-    """Refuse a partial or unowned form history before the first live write."""
+def unlinked_records(query, table, rows, absent):
+    """One line for each saved form in `rows`, or for each form number of the answers in it.
+
+    `absent` is the SQL condition for a form whose patient is not in the database.
+    The lines join a form to a patient number, so they go to UNLINKED and never to the
+    report, the terminal or a log."""
+    if "form_id" in KEYS[table]:
+        return [f"{table}: {count} answer(s) with the form number {form}: the saved form is missing, "
+                "or the page number or the name of the question is not valid"
+                for form, count in query(f"SELECT IFNULL(s.form_id,'NULL'), COUNT(*) FROM {rows} "
+                                         "GROUP BY s.form_id ORDER BY s.form_id")]
+    key = "s." + KEYS[table][0]
+    lines = []
+    reasons = ("the form number is not valid", "the form names no patient", "this patient is not in the source")
+    for form, patient, *found in query(
+            f"SELECT IFNULL({key},'NULL'), IFNULL(s.demographic_no,'NULL'), NOT IFNULL({key} > 0,0), "
+            f"NOT IFNULL(s.demographic_no > 0,0), IFNULL(s.demographic_no > 0,0) AND {absent} "
+            f"FROM {rows} ORDER BY {key}"):
+        lines.append(f"{table}: form {form}, patient number {patient}: "
+                     + ", and ".join(why for why, yes in zip(reasons, found) if int(yes)))
+    return lines
+
+
+def precheck(query, src, src_info, dst_info, entries, province, records=None):
+    """Refuse a partial or unowned form history before the first live write.
+
+    `records` is a list that takes a line for each form or answer without its link."""
     active, problems = _active(query, src, src_info, dst_info, entries, province)
-    return problems or _check_links(query, src, src_info, active, source=True)
+    return problems or _check_links(query, src, src_info, active, source=True, records=records)
 
 
 def _equal(column, info):

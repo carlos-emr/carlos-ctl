@@ -4260,8 +4260,17 @@ def etl_precheck_problems(ctx, plain, query, src_schema: str,
     log("checks before the copy: saved forms and billing files")
     problems.extend(o19billing.precheck(query, src, dst_info, src_info, effective,
                                       province=ctx.get("province", "on")))
+    unlinked = []
     problems.extend(o19forms.precheck(plain, src, src_info, dst_info, o19map_schema.TABLES,
-                                      ctx.get("province", "on")))
+                                      ctx.get("province", "on"), unlinked))
+    if ctx.get("state_dir"):
+        from . import o19import  # imports this module; resolved lazily
+        path = os.path.join(ctx["state_dir"], o19forms.UNLINKED)
+        o19import.write_private(path, "\n".join(unlinked or ["clean"]) + "\n")
+        if unlinked:
+            problems.append("The saved forms with these links are named, with form number and patient number, in "
+                            + path + ". A person has to decide about each of them before a new export: a form "
+                            "is not imported without its patient, and no --accept option changes this")
     for table in o19forms.KEYS:
         if repairs.get(table):
             problems.append(table + ": native form history cannot be rewritten by charset repair")

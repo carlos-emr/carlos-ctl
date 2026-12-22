@@ -255,6 +255,42 @@ class TestNativeFormsMariaDB(unittest.TestCase):
         self.assertEqual(self.precheck("on"), [])
         self.assertEqual(self.raw(self.dst, ROURKE[0]), [])
 
+    def refused(self, province):
+        records = []
+        problems = o19forms.precheck(self.plain, self.src, self.source, self.target, self.rules, province, records)
+        self.assertEqual(sorted(problems), sorted(self.precheck(province)))
+        return sorted(problems), sorted(records)
+
+    def test_the_details_name_each_form_with_its_missing_patient(self):
+        gone, none = "this patient is not in the source", "the form names no patient"
+        for family, seed in ((ROURKE, self.seed_rourke), (BCAR, self.seed_bc), (INVOICE, self.seed_invoice)):
+            table = family[0]
+            key = o19forms.KEYS[table][0]
+            for db in (self.src, self.dst):
+                self.plain(f"DROP DATABASE `{db}`; CREATE DATABASE `{db}`")
+            self.prepare(family)
+            seed()
+            one, two = [int(row[0]) for row in self.plain(f"SELECT {key} FROM {self.src}.{table} ORDER BY {key}")][:2]
+            for province in ("on", "bc"):
+                with self.subTest(table=table, province=province):
+                    self.assertEqual(self.refused(province), ([], []))
+                    self.writer(f"UPDATE {self.src}.{table} SET demographic_no=IF({key}={one},999,0) WHERE {key} IN ({one},{two})")
+                    self.assertEqual(self.refused(province), (
+                        [f"{table}: 2 invalid form, patient or answer links"],
+                        [f"{table}: form {one}, patient number 999: {gone}", f"{table}: form {two}, patient number 0: {none}"]))
+                    self.writer(f"UPDATE {self.src}.{table} SET demographic_no=41 WHERE {key} IN ({one},{two})")
+
+    def test_the_details_name_the_form_number_of_answers_without_their_form(self):
+        self.prepare(BCAR)
+        self.seed_bc()
+        self.writer(f"UPDATE {self.src}.formBCAR2020Data SET form_id=909 WHERE form_id=201; "
+                    f"UPDATE {self.src}.formBCAR2020Text SET page_no=9")
+        why = "the saved form is missing, or the page number or the name of the question is not valid"
+        self.assertEqual(self.refused("bc"), (
+            ["formBCAR2020Data: 2 invalid form, patient or answer links", "formBCAR2020Text: 1 invalid form, patient or answer links"],
+            [f"formBCAR2020Data: 2 answer(s) with the form number 909: {why}",
+             f"formBCAR2020Text: 1 answer(s) with the form number 202: {why}"]))
+
     def test_bc_history_page_zero_case_sensitive_keys_and_long_text(self):
         self.prepare(BCAR)
         self.assertEqual(self.precheck("on"), [])
