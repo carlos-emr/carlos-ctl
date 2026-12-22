@@ -1,0 +1,471 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 CARLOS Contributors
+"""`carlos-ctl forms` on a private root: what each command changes, keeps and refuses."""
+
+import json
+import os
+import shutil
+import tarfile
+import unittest
+from unittest import mock
+
+from carlos_ctl import forms, formsdb, formsroot, provision
+from tests.forms_support import FormsTestCase, digest_of, source, tree
+
+
+class InstallTest(FormsTestCase):
+
+    def test_first_install(self):
+        directory = self.package()
+        output = self.install(directory)
+        self.assertIn(f"sha256 {digest_of(directory)}", output)
+        self.assertIn("no restart is needed", output)
+        self.assertEqual(self.active(), {"fake-visit": "1.0.0"})
+        name = self.root.current()
+        self.assertEqual(self.application.asked, [self.root.generation(name)])
+        self.assertEqual(self.root.inventory(name), {"format": 1, "sources": []})
+        self.assertEqual(self.root.unprotected(name), [])
+        for path, (mode, *_) in tree(self.path).items():
+            self.assertIn(mode, ("0o40750", "0o100640"), path)
+        self.assertEqual(sorted(os.listdir(self.path)), ["CURRENT", "HISTORY", "generations"])
+
+    def test_an_archive_and_a_directory_together(self):
+        archive = os.path.join(self.temporary, "second.tar.gz")
+        with tarfile.open(archive, "w:gz") as bundle:
+            bundle.add(self.package("fake-second"), "fake-second")
+        self.install(self.package(), archive)
+        self.assertEqual(set(self.active()), {"fake-visit", "fake-second"})
+
+    def test_an_error_names_the_archive_and_not_a_temporary_place(self):
+        archive = os.path.join(self.temporary, "bad.tar")
+        with tarfile.open(archive, "w") as bundle:
+            bundle.add(self.package(manifest={"format": 9}), "fake")
+        output = self.refused("install", archive, "--yes", says=archive)
+        self.assertNotIn("/var/tmp", output)
+        self.assertEqual(self.root.names(), [])
+
+    def test_an_update_keeps_the_release_of_open_editors_and_records(self):
+        first = self.package()
+        self.install(first)
+        self.saved(first, records=12)
+        output = self.install(self.package(release="1.10.0"))
+        self.assertIn("fake-visit 1.0.0 -> 1.10.0", output)
+        self.assertIn("12 saved records of 1.0.0 keep that release", output)
+        self.assertEqual(self.states(), {("fake-visit", "1.0.0"): "history", ("fake-visit", "1.10.0"): "active"})
+        self.settle()
+        self.install(self.package(release="1.11.0"))
+        # 1.10.0 was active until now, so an open editor can still save with it.
+        self.assertEqual(self.states(), {("fake-visit", "1.0.0"): "history", ("fake-visit", "1.10.0"): "history",
+                                         ("fake-visit", "1.11.0"): "active"})
+        output = self.install(self.package(release="1.12.0"))
+        self.assertIn("no saved record refers to it", output)
+        self.assertEqual(set(self.states()), {("fake-visit", "1.0.0"), ("fake-visit", "1.11.0"),
+                                              ("fake-visit", "1.12.0")})
+
+    def test_an_unused_release_stays_for_a_day(self):
+        for release in ("1.0.0", "1.1.0", "1.2.0"):
+            self.install(self.package(release=release))
+        self.assertEqual(len(self.states()), 3)
+
+    def test_without_the_database_nothing_is_forgotten(self):
+        self.install(self.package())
+        self.install(self.package(release="1.1.0"))
+        self.settle()
+        self.references = None
+        output = self.install(self.package(release="1.2.0"))
+        self.assertIn("the database did not answer", output)
+        self.assertEqual(len(self.states()), 3)
+
+    def test_the_same_package_again_changes_nothing(self):
+        directory = self.package()
+        self.install(directory)
+        before = tree(self.path)
+        self.assertIn("nothing to change", self.install(directory))
+        self.assertEqual(tree(self.path), before)
+
+    def test_one_release_number_has_one_content(self):
+        self.install(self.package())
+        self.refused("install", self.package(title="FAKE other", name="other"), "--yes",
+                     says="A changed form needs a new release number")
+
+    def test_an_older_release_is_not_an_update(self):
+        self.install(self.package(release="1.10.0"))
+        older = self.package(release="1.9.0")
+        self.refused("install", older, "--yes", says="is older than the active release 1.10.0")
+        self.install_history(older)
+
+    def install_history(self, older):
+        self.ok("install", older, "--history", "--yes")
+        self.assertEqual(self.states(), {("fake-visit", "1.9.0"): "history", ("fake-visit", "1.10.0"): "active"})
+
+    def test_a_form_cannot_be_given_twice(self):
+        self.refused("install", self.package(), self.package(release="1.1.0"), "--yes", says="is given twice")
+
+    def test_operations_are_shown_and_new_ones_marked(self):
+        self.assertIn("may use the operation measurement.latest@1\n",
+                      self.install(self.package(operations=["measurement.latest@1"])))
+        output = self.install(self.package(release="1.1.0", operations=["measurement.latest@1", "measurement.append@1"]))
+        self.assertIn("may use the operation measurement.append@1 (NEW)", output)
+        self.assertNotIn("measurement.latest@1 (NEW)", output)
+
+    def test_dry_run_checks_everything_and_writes_nothing(self):
+        output = self.ok("install", self.package(), "--dry-run")
+        self.assertIn("nothing was changed", output)
+        self.assertEqual(len(self.application.asked), 1)
+        self.assertFalse(os.path.exists(self.path))
+        self.assertFalse(os.path.exists(self.application.asked[0]))
+
+    def test_nothing_happens_without_a_confirmation(self):
+        with mock.patch.object(provision, "_interactive", lambda: False):
+            self.assertEqual(self.forms("install", self.package()), forms.NOT_CONFIRMED)
+        self.assertIn("Add --yes", self.output)
+        for answer, status in ((False, forms.NOT_CONFIRMED), (True, 0)):
+            self.assertIsNone(self.root.current())
+            with mock.patch.object(provision, "_interactive", lambda: True), \
+                    mock.patch.object(provision, "_confirm", lambda question, answer=answer: answer):
+                self.assertEqual(self.forms("install", self.package(name="again")), status)
+        self.assertEqual(self.active(), {"fake-visit": "1.0.0"})
+
+    def test_required_stays_with_the_form(self):
+        self.ok("install", self.package(), "--required", "--yes")
+        self.install(self.package(release="1.1.0"))
+        self.refused("remove", "fake-visit", "--yes", says="--allow-required")
+        self.ok("remove", "fake-visit", "--allow-required", "--yes")
+
+    def test_a_second_change_at_the_same_time_is_refused(self):
+        with self.root.locked():
+            self.refused("install", self.package(), "--yes", says="another 'carlos-ctl forms' change is running")
+
+    def test_a_full_disk_is_noticed_first(self):
+        usage = shutil.disk_usage("/")._replace(free=1 << 20)
+        with mock.patch.object(formsroot.shutil, "disk_usage", lambda path: usage):
+            self.refused("install", self.package(), "--yes", says="MiB free")
+        self.assertEqual(self.root.names(), [])
+
+
+class ApplicationCheckTest(FormsTestCase):
+
+    def test_a_form_that_carlos_refuses_is_not_installed(self):
+        self.install(self.package())
+        before, current = tree(self.path), self.root.current()
+        self.application.refuse = {"fake-second": ("UNSUPPORTED", "operation x@9 is not known")}
+        self.refused("install", self.package("fake-second"), "--yes", says="fake-second 1.0.0: UNSUPPORTED: operation x@9")
+        self.assertEqual(tree(self.path), before)
+        self.assertEqual(self.root.current(), current)
+
+    def test_a_problem_of_the_whole_generation_refuses_it(self):
+        self.application.problems = ["policy.json: two forms use one address"]
+        self.refused("install", self.package(), "--yes", says="two forms use one address")
+        self.assertIsNone(self.root.current())
+
+    def test_an_already_refused_form_does_not_stop_another(self):
+        self.install(self.package("fake-old"))
+        self.application.refuse = {"fake-old": ("INVALID", "not valid for this version of CARLOS")}
+        output = self.install(self.package())
+        self.assertIn("CARLOS cannot use fake-old 1.0.0: INVALID", output)
+        self.assertEqual(set(self.active()), {"fake-old", "fake-visit"})
+
+    def test_a_change_that_breaks_another_form_is_refused(self):
+        old, new = self.package("fake-old"), self.package()
+        self.install(old)
+        application = self.application
+
+        def conflict(generation):
+            with open(os.path.join(generation, "policy.json"), encoding="utf-8") as fh:
+                both = len(json.load(fh)["packages"]) == 2
+            application.refuse = {"fake-old": ("INVALID", "shares an address")} if both else {}
+            return application(generation)
+
+        with mock.patch.object(forms.formsverifier, "verify", conflict):
+            self.refused("install", new, "--yes", says="fake-old 1.0.0: INVALID: shares an address")
+        self.assertEqual(set(self.active()), {"fake-old"})
+
+    def test_without_the_check_nothing_is_installed(self):
+        self.application.unavailable = "the installed carlos-emr has no native form engine"
+        self.refused("install", self.package(), "--yes", says="has no native form engine")
+        self.assertIsNone(self.root.current())
+
+
+class SourceTest(FormsTestCase):
+
+    def mapped(self, release="1.0.0", form="fake-visit", key="fakeHistory"):
+        return self.package(form, release, storage={"format": 1, "backend": "mapped", "source": key})
+
+    def known(self, **members):
+        item = source(**members)
+        self.sources[item["key"]] = formsdb.Source(
+            item["key"], item["label"], item["relations"], item["write"], "listed", "revisions", "carlos", item["names"])
+
+    def test_a_source_needs_a_grant(self):
+        self.known(write="append")
+        self.refused("install", self.mapped(), "--yes", says="--grant-source fakeHistory")
+        output = self.ok("install", self.mapped(), "--grant-source", "fakeHistory", "--yes")
+        self.assertIn("may read and use the source fakeHistory", output)
+        name = self.root.current()
+        self.assertEqual(self.root.policy(name)[0]["sources"], ["fakeHistory"])
+        # The generation describes the source it grants, also if only the database knew it.
+        self.assertEqual([item["key"] for item in self.root.inventory(name)["sources"]], ["fakeHistory"])
+        self.install(self.mapped("1.1.0"))  # the grant stays with the form
+        self.assertEqual(self.active(), {"fake-visit": "1.1.0"})
+
+    def test_a_source_must_exist_and_be_asked_for(self):
+        self.refused("install", self.mapped(), "--grant-source", "fakeHistory", "--yes", says="this site does not have")
+        self.refused("install", self.package("fake-plain"), "--grant-source", "fakeHistory", "--yes",
+                     says="no package of this command asks for")
+
+    def test_the_write_mode_must_fit(self):
+        self.known(write="none")
+        self.refused("install", self.mapped(), "--grant-source", "fakeHistory", "--yes", says="write mode 'append'")
+        continued = self.package("fake-continued", storage={"format": 1, "backend": "generic", "continues": "fakeHistory"})
+        self.refused("install", continued, "--grant-source", "fakeHistory", "--yes", says="write mode 'frozen'")
+        self.known(write="frozen")
+        self.ok("install", continued, "--grant-source", "fakeHistory", "--yes")
+
+    def test_two_forms_cannot_write_to_one_source(self):
+        self.known(write="append")
+        self.ok("install", self.mapped(), "--grant-source", "fakeHistory", "--yes")
+        self.refused("install", self.mapped(form="fake-second"), "--grant-source", "fakeHistory", "--yes",
+                     says="both want to keep their records")
+
+
+class OpensTest(FormsTestCase):
+
+    def test_reviewed_earlier_records(self):
+        self.references["a" * 64] = formsdb.Reference("a" * 64, "fake-visit", "0.9.0", "FAKE", 3)
+        self.refused("install", self.package(), self.package("fake-second"), "--opens", "a" * 64, "--yes",
+                     says="install that package alone")
+        self.assertIn("presents records of aaaaaaaaaaaa", self.ok("install", self.package(), "--opens", "a" * 64, "--yes"))
+        # The next release must have been reviewed for them too.
+        self.refused("install", self.package(release="1.1.0"), "--yes", says="repeat --opens")
+        self.ok("install", self.package(release="1.1.0"), "--opens", "a" * 64, "--yes")
+
+
+class RemoveTest(FormsTestCase):
+
+    def test_records_stay_readable(self):
+        directory = self.package()
+        self.install(directory)
+        self.saved(directory, 4)
+        output = self.ok("remove", "fake-visit", "--yes")
+        self.assertIn("4 records that were saved with it can still be opened", output)
+        self.assertEqual(self.states(), {("fake-visit", "1.0.0"): "history"})
+        self.refused("remove", "fake-visit", "--yes", says="is not an active form of this site")
+        self.install(directory)
+        self.assertEqual(self.active(), {"fake-visit": "1.0.0"})
+
+    def test_a_revoked_release_comes_back_only_on_purpose(self):
+        directory = self.package()
+        self.install(directory)
+        self.ok("remove", "fake-visit", "--revoke", "--yes")
+        self.assertEqual(self.states(), {("fake-visit", "1.0.0"): "revoked"})
+        self.refused("install", directory, "--yes", says="--unrevoke")
+        self.ok("rollback", "--yes")
+        self.assertEqual(self.states(), {("fake-visit", "1.0.0"): "revoked"})
+        self.ok("install", directory, "--unrevoke", "--yes")
+        self.assertEqual(self.active(), {"fake-visit": "1.0.0"})
+
+    def test_an_unknown_form(self):
+        self.refused("remove", "nothing", "--yes", says="nothing is not an active form")
+
+
+class RollbackTest(FormsTestCase):
+
+    def test_back_and_back_again(self):
+        self.install(self.package())
+        first = self.root.current()
+        self.install(self.package(release="1.1.0"))
+        second = self.root.current()
+        self.install(self.package(release="1.2.0"))
+        self.assertIn("fake-visit: 1.2.0 -> 1.1.0", self.ok("rollback", "--yes"))
+        self.assertEqual(self.root.current(), second)
+        self.ok("rollback", "--yes")
+        self.assertEqual(self.root.current(), first)
+        self.refused("rollback", "--yes", says="no earlier generation")
+
+    def test_records_saved_in_the_meantime_stay_readable(self):
+        self.install(self.package())
+        newer = self.package(release="1.1.0")
+        self.install(newer)
+        self.saved(newer, 2, release="1.1.0")
+        output = self.ok("rollback", "--yes")
+        self.assertIn("2 saved records refer to it", output)
+        self.assertEqual(self.states(), {("fake-visit", "1.0.0"): "active", ("fake-visit", "1.1.0"): "history"})
+        self.assertEqual(len(self.root.names()), 3)
+        self.refused("rollback", "--yes", says="no earlier generation")
+
+    def test_without_the_database_every_release_comes_along(self):
+        self.install(self.package())
+        self.install(self.package(release="1.1.0"))
+        self.references = None
+        self.ok("rollback", "--yes")
+        self.assertEqual(self.states(), {("fake-visit", "1.0.0"): "active", ("fake-visit", "1.1.0"): "history"})
+
+    def test_a_named_generation(self):
+        self.install(self.package())
+        first = self.root.current()
+        self.install(self.package(release="1.1.0"))
+        self.install(self.package(release="1.2.0"))
+        self.ok("rollback", first, "--yes")
+        self.assertEqual(self.root.current(), first)
+        self.refused("rollback", first, "--yes", says="already in use")
+        self.refused("rollback", "20200101000000-" + "0" * 12, "--yes", says="there is no generation")
+        self.refused("rollback", "../../etc", "--yes", says="there is no generation")
+
+    def test_the_way_out_of_a_damaged_generation(self):
+        self.install(self.package())
+        first = self.root.current()
+        self.install(self.package(release="1.1.0"))
+        broken = self.root.current()
+        with open(os.path.join(self.root.generation(broken), "policy.json"), "w", encoding="utf-8") as fh:
+            fh.write("{")
+        self.application.unavailable = "java is broken"
+        self.ok("rollback", "--yes")
+        self.assertEqual(self.root.current(), first)
+        for content in ("", "nonsense\n"):
+            with open(os.path.join(self.path, "CURRENT"), "w", encoding="utf-8") as fh:
+                fh.write(content)
+            self.ok("rollback", first, "--yes")
+            self.assertEqual(self.root.current(), first)
+
+    def test_dry_run(self):
+        self.install(self.package())
+        self.install(self.package(release="1.1.0"))
+        before = tree(self.path)
+        self.ok("rollback", "--dry-run")
+        self.assertEqual(tree(self.path), before)
+
+
+class DamageTest(FormsTestCase):
+
+    def damage(self, name, form="fake-visit"):
+        item = next(item for item in self.root.policy(name) if item["id"] == form)
+        with open(os.path.join(self.root.generation(name), item["path"], "LICENSE.md"), "ab") as fh:
+            fh.write(b"x")
+
+    def test_a_damaged_package_is_replaced_by_the_same_package(self):
+        directory = self.package()
+        self.install(directory)
+        self.damage(self.root.current())
+        self.refused("install", self.package("fake-second"), "--yes", says="Install the same package again")
+        self.assertIn("repair", self.install(directory))
+        self.assertEqual(self.root.current(), self.root.names()[-1])
+        self.install(self.package("fake-second"))
+
+    def test_an_intact_copy_of_another_generation_is_used(self):
+        self.install(self.package())
+        self.install(self.package("fake-second"))
+        self.damage(self.root.current())
+        self.assertIn("from another generation", self.install(self.package("fake-third")))
+        self.assertEqual(len(self.active()), 3)
+
+
+class PruneTest(FormsTestCase):
+
+    def test_needed_releases_stay(self):
+        first = self.package()
+        self.install(first)
+        needed = self.root.current()
+        self.install(self.package("fake-second"))
+        self.settle()
+        for release in ("1.1.0", "1.2.0", "1.3.0"):
+            self.install(self.package(release=release))
+        # Nothing referred to 1.0.0, so it was dropped. Now a restored database has a record of it.
+        self.saved(first, 1)
+        self.assertNotIn(("fake-visit", "1.0.0"), self.states())
+        output = self.ok("prune", "--keep", "1", "--yes")
+        self.assertIn("the only copy of 1 release", output)
+        self.assertEqual(len(self.root.names()), 2)
+        self.assertIsNotNone(self.root.find(digest_of(first)))
+        self.assertNotEqual(self.root.names(), [needed])
+
+    def test_only_a_confirmation_deletes(self):
+        for release in ("1.0.0", "1.1.0", "1.2.0"):
+            self.install(self.package(release=release))
+        before = tree(self.path)
+        self.ok("prune", "--keep", "1", "--dry-run")
+        with mock.patch.object(provision, "_interactive", lambda: False):
+            self.assertEqual(self.forms("prune", "--keep", "1"), forms.NOT_CONFIRMED)
+        self.assertEqual(tree(self.path), before)
+        self.assertIn("no generation to delete", self.ok("prune", "--yes"))
+        self.ok("prune", "--keep", "1", "--yes")
+        self.assertEqual(self.root.names(), [self.root.current()])
+
+    def test_the_generation_in_use_is_never_deleted(self):
+        self.install(self.package())
+        first = self.root.current()
+        self.install(self.package(release="1.1.0"))
+        self.ok("rollback", "--yes")
+        self.ok("prune", "--keep", "1", "--yes")
+        self.assertIn(first, self.root.names())
+        self.assertEqual(self.root.current(), first)
+
+
+class ReportTest(FormsTestCase):
+
+    def status(self, expected=0, *options):
+        with mock.patch.object(formsdb, "Database", lambda: FakeDatabase()):
+            self.assertEqual(self.forms("status", "--json", *options), expected, self.output)
+        return json.loads(self.output)
+
+    def test_an_empty_installation_is_in_order(self):
+        result = self.status()
+        self.assertIsNone(result["generation"])
+        self.assertEqual(result["problems"], [])
+
+    def test_counts_and_a_missing_release(self):
+        directory = self.package()
+        self.install(directory)
+        self.saved(directory, 7)
+        result = self.status()
+        self.assertEqual(result["records"], {"fake-visit": 7})
+        self.assertEqual([entry["health"] for entry in result["packages"]], ["ok"])
+        self.references["b" * 64] = formsdb.Reference("b" * 64, "fake-gone", "3.0.0", "FAKE", 2)
+        result = self.status(1)
+        self.assertEqual(result["missing"], [{"form": "fake-gone", "release": "3.0.0", "manifest": "b" * 64,
+                                              "records": 2, "drafts": 0}])
+
+    def test_an_unanswered_question_is_not_a_good_answer(self):
+        self.install(self.package())
+        self.references = None
+        self.assertEqual(self.status(forms.INCOMPLETE)["problems"], [])
+        self.references = {}
+        self.application.unavailable = "no Java"
+        self.assertEqual(self.status(forms.INCOMPLETE)["unknown"], ["no Java"])
+        self.status(0, "--quick")
+
+    def test_a_refused_and_an_unprotected_package_are_problems(self):
+        self.install(self.package())
+        self.application.refuse = {"fake-visit": ("INVALID", "too old")}
+        self.assertEqual(self.status(1)["packages"][0]["health"], "INVALID")
+        self.application.refuse = {}
+        os.chmod(os.path.join(self.path, "CURRENT"), 0o666)
+        self.assertIn("CURRENT", self.status(1)["problems"][0])
+
+    def test_the_text_for_people(self):
+        self.install(self.package())
+        with mock.patch.object(formsdb, "Database", lambda: FakeDatabase()):
+            self.assertIn("fake-visit 1.0.0  0 records", self.ok("status"))
+        output = self.ok("list-generations")
+        self.assertIn(f"* {self.root.current()}  install", output)
+        self.assertEqual(json.loads(self.ok("list-generations", "--json"))["generations"][0]["active"], 1)
+
+    def test_verify_does_not_need_an_installation(self):
+        output = self.ok("verify", self.package(operations=["measurement.latest@1"]))
+        self.assertIn("fake-visit 1.0.0  AVAILABLE", output)
+        self.assertIn("uses the operation measurement.latest@1", output)
+        self.assertFalse(os.path.exists(self.path))
+        self.application.refuse = {"fake-visit": ("INVALID", "question x is unknown")}
+        self.assertEqual(self.forms("verify", self.package(name="again")), 1)
+        self.assertIn("question x is unknown", self.output)
+
+
+class FakeDatabase:
+    def tables(self):
+        return {}
+
+    def read_columns(self, tables):
+        assert not list(tables)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,329 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 CARLOS Contributors
+"""What the database knows about native forms: which releases saved records
+refer to, how many records there are, and where historical records are.
+
+Only counts, names and keys are read. No query here returns an answer, a
+patient, a record identifier or an author, so nothing of the kind can reach the
+terminal, a log or a monitoring system. A table name never comes from a form
+package: it comes from the site inventory, must be the exact name of a base
+table of this schema, and is quoted only then.
+"""
+
+import json
+from dataclasses import dataclass, field
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from . import config, dbops, util
+from .formsjson import FormsError, matches
+
+#: Tables that hold clinical records of the engine. native_form_source is not one of them.
+RECORD_TABLES = ("native_form_ledger", "native_form_note", "native_form_release", "native_form_instance",
+                 "native_form_revision", "native_form_answer", "native_form_draft", "native_form_delivery")
+SOURCE_TABLE = "native_form_source"
+_IDENTIFIER = "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+_UPDATE_USER = "carlos-ctl"
+
+
+class Unreachable(FormsError):
+    """The database did not answer. What it would have said is unknown."""
+
+
+def quoted(name: str) -> str:
+    if not matches(_IDENTIFIER, name):
+        raise FormsError(f"{name[:80]!r} is not a plain table or column name")
+    return f"`{name}`"
+
+
+def literal(value: Any) -> str:
+    if value is None:
+        return "NULL"
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return f"'{util.sql_escape(str(value))}'"
+
+
+class Database:
+    """The clinical schema through the root socket, as every verb of this tool uses it."""
+
+    def __init__(self, schema: Optional[str] = None, client=None):
+        self.schema = schema or config.load().db_name
+        self._client = client or dbops.db_root
+        self._columns: Dict[str, Dict[str, dict]] = {}
+
+    def execute(self, sql: str) -> str:
+        cp = self._client(["-N", "-B", "--raw", "--default-character-set=utf8mb4", self.schema],
+                          input="SET SESSION time_zone='+00:00', sql_mode='STRICT_ALL_TABLES';\n" + sql,
+                          capture_output=True)
+        if cp.returncode != 0:
+            raise Unreachable(f"the database query failed: {util.mariadb_error(cp)}")
+        return cp.stdout or ""
+
+    def rows(self, columns: Sequence[str], rest: str) -> List[list]:
+        """Rows of `SELECT <columns> <rest>`. Each row travels as one JSON line, so no value can break it."""
+        text = self.execute(f"SELECT JSON_ARRAY({', '.join(columns)}) {rest}")
+        return [json.loads(line) for line in text.splitlines() if line]
+
+    def value(self, expression: str, rest: str = "") -> Any:
+        rows = self.rows([expression], rest)
+        return rows[0][0] if rows else None
+
+    def tables(self) -> Dict[str, str]:
+        """Base tables of the schema and their storage engine."""
+        return dict(self.rows(["TABLE_NAME", "ENGINE"], "FROM information_schema.TABLES "
+                              "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE'"))
+
+    def columns(self, table: str) -> Dict[str, dict]:
+        self.read_columns([table])
+        return self._columns[table]
+
+    def read_columns(self, tables: Iterable[str]) -> None:
+        """Read the columns of many tables with one query. They are read once for each run of the tool."""
+        wanted = sorted(set(tables) - self._columns.keys())
+        if not wanted:
+            return
+        self._columns.update({table: {} for table in wanted})
+        for table, name, kind in self.rows(
+                ["TABLE_NAME", "COLUMN_NAME", "DATA_TYPE"], "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = "
+                f"DATABASE() AND BINARY TABLE_NAME IN ({', '.join('BINARY ' + literal(table) for table in wanted)})"):
+            self._columns[table][name] = {"type": kind.lower()}
+
+
+# --- releases that saved records need ----------------------------------------
+
+@dataclass
+class Reference:
+    """One release that saved records refer to."""
+    digest: str
+    form: str
+    release: str = ""
+    label: str = ""
+    records: int = 0
+    drafts: int = 0
+
+
+def references(database: Database) -> Dict[str, Reference]:
+    """Every release that a saved record, a release row or an unsaved draft names, by manifest digest."""
+    tables = database.tables()
+    found: Dict[str, Reference] = {}
+
+    def reference(digest: str, form: str) -> Reference:
+        return found.setdefault(digest.lower(), Reference(digest.lower(), form))
+
+    if "native_form_release" in tables:
+        for digest, form, release, label in database.rows(
+                ["HEX(manifest_sha256)", "form_key", "form_release", "label"], "FROM native_form_release"):
+            entry = reference(digest, form)
+            entry.release, entry.label = release, label
+    for table, column in (("native_form_ledger", "records"), ("native_form_draft", "drafts")):
+        if table in tables:
+            for digest, form, count in database.rows(
+                    ["HEX(manifest_sha256)", "form_key", "COUNT(*)"],
+                    f"FROM {table} GROUP BY manifest_sha256, form_key"):
+                entry = reference(digest, form)
+                setattr(entry, column, getattr(entry, column) + int(count))
+    return found
+
+
+def referenced(database: Optional[Database]) -> Optional[Dict[str, Reference]]:
+    """`references`, or None when the database cannot be asked."""
+    if database is None:
+        return None
+    try:
+        return references(database)
+    except Unreachable:
+        return None
+
+
+# --- historical sources ------------------------------------------------------
+
+@dataclass
+class Source:
+    """A row of native_form_source: where historical records are."""
+    key: str
+    label: str
+    relations: Dict[str, dict]
+    write: str
+    listed: str
+    counts: str
+    origin: str
+    names: List[str] = field(default_factory=list)
+    access: Dict[str, Any] = field(default_factory=dict)
+    high_water: Optional[int] = None
+    next_id: Optional[int] = None
+
+    def item(self) -> dict:
+        """The same facts as an entry of an inventory file."""
+        return {"key": self.key, "label": self.label, "origin": self.origin, "names": self.names,
+                "relations": self.relations, "counts": self.counts, "access": self.access,
+                "listed": self.listed, "write": self.write}
+
+
+def sources(database: Database) -> Dict[str, Source]:
+    if SOURCE_TABLE not in database.tables():
+        return {}
+    result = {}
+    for key, label, names, origin, relations, access, counts, listed, write, high, following in database.rows(
+            ["source_key", "label", "form_names", "origin", "relations", "access_policy", "counts", "listed",
+             "write_mode", "high_water_id", "next_id"], f"FROM {SOURCE_TABLE} ORDER BY source_key"):
+        result[key] = Source(key, label, json.loads(relations), write, listed, counts, origin, json.loads(names),
+                             json.loads(access), high, following)
+    return result
+
+
+def relation_problems(database: Database, source: Source, tables: Dict[str, str]) -> List[str]:
+    """Compare the relations of a source with the live schema."""
+    problems = []
+    for role, relation in source.relations.items():
+        table = relation["table"]
+        if table not in tables:
+            problems.append(f"{source.key}: the table {table} ({role}) does not exist")
+            continue
+        columns = database.columns(table)
+        named = [relation[member] for member in ("id", "patient", "owner", "created", "edited", "author")
+                 if member in relation] + list(relation.get("match", {}))
+        problems += [f"{source.key}: {table} has no column {column}" for column in named if column not in columns]
+        for member in ("id", "patient") if role == "record" else ("owner",):
+            name = relation.get(member)
+            if name is None:
+                problems.append(f"{source.key}: {role} does not name its {member} column")
+            elif name in columns and not columns[name]["type"].endswith("int"):
+                problems.append(f"{source.key}: {table}.{name} is not an integer column")
+        if source.write == "append" and tables[table].lower() != "innodb":
+            problems.append(f"{source.key}: {table} uses the engine {tables[table]}, which cannot undo a failed "
+                            "save; use write mode frozen or none")
+    return problems
+
+
+def count_records(database: Database, source: Source) -> Tuple[int, int]:
+    """Rows of the record relation, and those written after the source was frozen. Never which rows."""
+    relation = source.relations["record"]
+    late = "0" if source.high_water is None else f"IFNULL(SUM({quoted(relation['id'])} > {source.high_water:d}), 0)"
+    conditions = [f"{quoted(column)} = {literal(value)}" for column, value in relation.get("match", {}).items()]
+    where = " WHERE " + " AND ".join(conditions) if conditions else ""
+    total, late = database.rows(["COUNT(*)", late], f"FROM {quoted(relation['table'])}{where}")[0]
+    return int(total), int(late)
+
+
+def _highest_identifier(record: dict) -> str:
+    """SQL for the highest identifier that a table ever gave out. AUTO_INCREMENT
+    also counts rows that no longer exist."""
+    return (f"GREATEST(0, IFNULL((SELECT MAX({quoted(record['id'])}) FROM {quoted(record['table'])}), 0), "
+            "IFNULL((SELECT AUTO_INCREMENT - 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() "
+            f"AND BINARY TABLE_NAME = BINARY {literal(record['table'])}), 0))")
+
+
+# --- the site inventory ------------------------------------------------------
+
+@dataclass
+class InventoryPlan:
+    new: List[Source] = field(default_factory=list)
+    changed: List[Tuple[Source, List[str]]] = field(default_factory=list)
+    unchanged: List[str] = field(default_factory=list)
+    skipped: List[str] = field(default_factory=list)
+    problems: List[str] = field(default_factory=list)
+
+    def frozen_now(self, known: Dict[str, Source]) -> List[Source]:
+        """Sources whose identifiers this plan fixes for good."""
+        return [source for source in [*self.new, *(item for item, _ in self.changed)]
+                if source.write == "frozen" and (source.key not in known or known[source.key].write != "frozen")]
+
+
+def plan_inventory(database: Database, document: dict, province: str) -> InventoryPlan:
+    """Compare a reviewed inventory with the live schema and the sources already known.
+
+    The rules are those of the application (SourceInventory): nothing is ever
+    deleted, a member that the file omits keeps its stored value, registered
+    names are added to, the record table of a known source never changes, and a
+    frozen source stays frozen.
+    """
+    tables = database.tables()
+    if SOURCE_TABLE not in tables:
+        raise FormsError(f"this database has no {SOURCE_TABLE} table; run 'carlos-ctl db-migrate' first")
+    known, plan = sources(database), InventoryPlan()
+    result, listed = dict(known), set()
+    for item in document["sources"]:
+        key = item["key"]
+        if key in listed:
+            plan.problems.append(f"{key} appears twice")
+            continue
+        listed.add(key)
+        if item.get("provinces") and province.upper() not in item["provinces"]:
+            plan.skipped.append(key)
+            continue
+        old = known.get(key)
+        new = Source(key=key, label=item["label"], relations=item["relations"],
+                     write=item.get("write", old.write if old else "none"),
+                     listed=item.get("listed", old.listed if old else "listed"),
+                     counts=item.get("counts", old.counts if old else "revisions"),
+                     origin=item.get("origin", old.origin if old else "carlos"),
+                     names=sorted({*(old.names if old else ()), *item.get("names", ())}),
+                     access=item.get("access", old.access if old else {}))
+        result[key] = new
+        problems = relation_problems(database, new, tables)
+        plan.problems.extend(problems)
+        if old is None:
+            plan.new.append(new)
+            continue
+        if new.relations["record"]["table"] != old.relations["record"]["table"]:
+            plan.problems.append(f"{key} is the history in {old.relations['record']['table']}; "
+                                 "a source never moves to another table, use a new key")
+        if old.write == "frozen" and new.write != "frozen":
+            plan.problems.append(f"{key} is frozen: its records continue in the engine, so it cannot "
+                                 f"become '{new.write}' again")
+        members = [name for name in ("label", "relations", "write", "listed", "counts", "origin", "access")
+                   if getattr(new, name) != getattr(old, name)]
+        if set(new.names) != set(old.names):
+            members.append("names")
+        if (old.write == new.write == "frozen" and old.next_id == old.high_water + 1 and not problems
+                and int(database.value(_highest_identifier(new.relations["record"]))) > old.high_water):
+            members.append("identifiers")  # an import added rows, and nothing was continued yet
+        if members:
+            plan.changed.append((new, members))
+        else:
+            plan.unchanged.append(key)
+    plan.problems.extend(_shared_relations(result, listed))
+    return plan
+
+
+def _shared_relations(all_sources: Dict[str, Source], listed: set) -> List[str]:
+    """Two sources with the same rows would show every record twice."""
+    seen: Dict[Tuple[str, str], str] = {}
+    problems = []
+    for key, source in sorted(all_sources.items()):
+        relation = source.relations["record"]
+        rows = (relation["table"], json.dumps(relation.get("match", {}), sort_keys=True))
+        other = seen.setdefault(rows, key)
+        if other != key and {other, key} & listed:
+            problems.append(f"{key} and {other} both describe the records in {relation['table']}; use one key")
+    return problems
+
+
+def apply_inventory(database: Database, plan: InventoryPlan) -> None:
+    """Write the plan in one transaction. A frozen source gets its identifiers here, once."""
+    statements = ["START TRANSACTION;"]
+    for source in [*plan.new, *(item for item, _ in plan.changed)]:
+        record = source.relations["record"]
+        high = _highest_identifier(record) if source.write == "frozen" else "NULL"
+        values = {
+            "source_key": literal(source.key), "label": literal(source.label),
+            "form_names": literal(json.dumps(source.names, ensure_ascii=False)), "origin": literal(source.origin),
+            "relations": literal(json.dumps(source.relations, ensure_ascii=False)),
+            "access_policy": literal(json.dumps(source.access, ensure_ascii=False)),
+            "counts": literal(source.counts), "listed": literal(source.listed), "write_mode": literal(source.write),
+            "high_water_id": "@high", "next_id": "@next", "lastUpdateUser": literal(_UPDATE_USER)}
+        statements += [
+            "SET @old_high = NULL, @old_next = NULL;",
+            f"SELECT high_water_id, next_id INTO @old_high, @old_next FROM {SOURCE_TABLE} "
+            f"WHERE source_key = {literal(source.key)} FOR UPDATE;",
+            f"SET @high = {high};",
+            # Identifiers that were given out for continued records never change again.
+            "SET @keep = @old_next IS NOT NULL AND NOT (@old_next = @old_high + 1 AND @high > @old_high);",
+            "SET @next = IF(@keep, @old_next, @high + 1);",
+            "SET @high = IF(@keep, @old_high, @high);",
+            f"INSERT INTO {SOURCE_TABLE} ({', '.join(values)}) VALUES ({', '.join(values.values())}) "
+            "ON DUPLICATE KEY UPDATE " + ", ".join(f"{name} = VALUES({name})" for name in values
+                                                   if name != "source_key") + ";",
+        ]
+    statements.append("COMMIT;")
+    database.execute("\n".join(statements))

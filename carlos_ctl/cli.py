@@ -285,6 +285,11 @@ def _cmd_cds_import(argv) -> int:
     return cdsimport.cmd_cds_import(argv)
 
 
+def _cmd_forms(argv) -> int:
+    from . import forms
+    return forms.cmd_forms(argv)
+
+
 def _cmd_cds_export(argv) -> int:
     from . import cdsexport
     return cdsexport.cmd_cds_export(argv)
@@ -308,6 +313,7 @@ _VERBS = {
     "phone-convert": phones.cmd_phone_convert,
     "cds-import": _cmd_cds_import,
     "cds-export": _cmd_cds_export,
+    "forms": _cmd_forms,
     "cert": _cmd_cert,
     "cert-renew": _cmd_cert_renew,
     "waf": waf.cmd_waf,
