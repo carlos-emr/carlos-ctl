@@ -51,7 +51,7 @@ class GrantsFileTest(FormsTestCase):
         output = self.ok("install", self.first, self.second, "--grants", path, "--yes")
         for text in (shown, output):
             self.assertIn(f"{path} (sha256 {digest}) grants to 2 packages: 1 source, 1 setting, 1 address, 2 names. "
-                          "Left out: 1 package that this command does not name\n", text)
+                          "Left out: 1 package of the file\n", text)
             for line in ("may read and use the source fakeHistory", "may read the setting site.setting.clinic_no",
                          "answers the address /form/formfake", "answers to the name FAKE visit",
                          "answers to the name Fake"):

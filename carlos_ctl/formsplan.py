@@ -126,6 +126,7 @@ class Plan:
     packages: Dict[str, Package] = field(default_factory=dict)
     lines: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
     unchecked: List[str] = field(default_factory=list)
     changed: bool = False
     content: Optional[str] = None

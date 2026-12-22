@@ -53,7 +53,7 @@ class GrantsFile:
         left = len(self.reviews) - len(used)
         return (f"{self.path} (sha256 {self.digest}) grants to {_count(len(used), 'package')}: "
                 + (", ".join(_count(count, grant.name) for grant, count in counts if count) or "nothing")
-                + (f". Left out: {_count(left, 'package')} that this command does not name" if left else ""))
+                + (f". Left out: {_count(left, 'package')} of the file" if left else ""))
 
 
 def _count(number: int, what: str) -> str:

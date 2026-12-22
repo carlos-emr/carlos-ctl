@@ -12,8 +12,8 @@ table of this schema, and is quoted only then.
 
 import itertools
 import json
-from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from dataclasses import dataclass, field, replace
+from typing import Any, Collection, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from . import config, dbops, util
 from .formsjson import FormsError, matches
@@ -22,6 +22,10 @@ from .formsjson import FormsError, matches
 RECORD_TABLES = ("native_form_ledger", "native_form_note", "native_form_release", "native_form_instance",
                  "native_form_revision", "native_form_answer", "native_form_draft", "native_form_delivery")
 SOURCE_TABLE = "native_form_source"
+#: Where a record or unsaved work names the source that it belongs to.
+_KEY_COLUMNS = (("native_form_instance", "source_key"), ("native_form_revision", "source_key"),
+                ("native_form_draft", "base_source"), ("native_form_delivery", "record_source"),
+                ("native_form_ledger", "native_table"))
 _IDENTIFIER = "^[A-Za-z0-9_]{1,64}$"  # some old form tables have columns such as 24UAValue
 _UPDATE_USER = "carlos-ctl"
 
@@ -305,6 +309,8 @@ class InventoryPlan:
     skipped: List[str] = field(default_factory=list)
     #: Entries that name a table by another key than the database does, and the key to use.
     renamed: Dict[str, str] = field(default_factory=dict)
+    #: Keys that were registered by mistake and used by nothing, and the name of their table that replaces each.
+    corrected: Dict[str, str] = field(default_factory=dict)
     problems: List[str] = field(default_factory=list)
 
     def frozen_now(self, known: Dict[str, Source]) -> List[Source]:
@@ -313,8 +319,10 @@ class InventoryPlan:
                 if source.write == "frozen" and (source.key not in known or known[source.key].write != "frozen")]
 
 
-def plan_inventory(database: Database, document: dict, province: str) -> InventoryPlan:
+def plan_inventory(database: Database, document: dict, province: str,
+                   cited: Optional[Collection[str]] = None) -> InventoryPlan:
     """Compare a reviewed inventory with the live schema and the sources already known.
+    `cited` are the keys that installed packages name. Without it no key in the database is corrected.
 
     The rules are those of the application (SourceInventory): nothing is ever
     deleted, a member that the file omits keeps its stored value, registered
@@ -326,6 +334,7 @@ def plan_inventory(database: Database, document: dict, province: str) -> Invento
         raise FormsError(f"this database has no {SOURCE_TABLE} table; run 'carlos-ctl db-migrate' first")
     known, plan = sources(database), InventoryPlan()
     result, listed = dict(known), set()
+    named = {*(cited or ()), *(item["key"] for item in document["sources"])}
     for item in document["sources"]:
         key = item["key"]
         if key in listed:
@@ -336,6 +345,11 @@ def plan_inventory(database: Database, document: dict, province: str) -> Invento
             plan.skipped.append(key)
             continue
         old = known.get(key)
+        mistaken = None if old or cited is None else _mistaken(database, known, item, named)
+        if mistaken is not None:
+            plan.corrected[mistaken.key] = key
+            del result[mistaken.key]
+            old = replace(mistaken, key=key)
         new = Source(key=key, label=item["label"], relations=_merged(database, old, item["relations"]),
                      write=item.get("write", old.write if old else "none"),
                      listed=item.get("listed", old.listed if old else "listed"),
@@ -357,6 +371,8 @@ def plan_inventory(database: Database, document: dict, province: str) -> Invento
                                  f"become '{new.write}' again")
         members = [name for name in ("label", "relations", "write", "listed", "counts", "origin", "access")
                    if getattr(new, name) != getattr(old, name)]
+        if mistaken is not None:
+            members.insert(0, "key")
         if set(new.names) != set(old.names):
             members.append("names")
         if (old.write == new.write == "frozen" and old.next_id == old.high_water + 1 and not problems
@@ -368,6 +384,23 @@ def plan_inventory(database: Database, document: dict, province: str) -> Invento
             plan.unchanged.append(key)
     _check_keys(plan, known, result, listed)
     return plan
+
+
+def _mistaken(database: Database, known: Dict[str, Source], item: dict, cited: Set[str]) -> Optional[Source]:
+    """The registered source with the rows of this entry, if someone gave it another key than the name of
+    its table and nothing used that key yet. Packages name an existing table by its own name, so the
+    mistake would lock them out for good."""
+    record, tables = item["relations"]["record"], database.tables()
+    if item["key"] != record["table"] or "match" in record:
+        return None
+    for source in known.values():
+        stored = source.relations["record"]
+        if stored["table"] == record["table"] and "match" not in stored and source.key not in cited \
+                and not any(int(database.value(f"EXISTS (SELECT 1 FROM {quoted(table)} WHERE {quoted(column)} = "
+                                               f"{literal(source.key)})"))
+                            for table, column in _KEY_COLUMNS if table in tables):
+            return source
+    return None
 
 
 def _merged(database: Database, old: Optional[Source], given: Dict[str, dict]) -> Dict[str, dict]:
@@ -415,7 +448,9 @@ def _are_apart(one: dict, other: dict) -> bool:
 
 def apply_inventory(database: Database, plan: InventoryPlan) -> None:
     """Write the plan in one transaction. A frozen source gets its identifiers here, once."""
-    statements = ["START TRANSACTION;"]
+    statements = ["START TRANSACTION;",
+                  *(f"UPDATE {SOURCE_TABLE} SET source_key = {literal(right)} WHERE source_key = {literal(wrong)};"
+                    for wrong, right in plan.corrected.items())]
     for source in [*plan.new, *(item for item, _ in plan.changed)]:
         record = source.relations["record"]
         high = _highest_identifier(record) if source.write == "frozen" else "NULL"

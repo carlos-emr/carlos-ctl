@@ -170,6 +170,37 @@ class FormsMariadbTest(FormsTestCase):
                          ["formFakeHistory"])
         self.install(self.package("fake-second"))
 
+    def test_a_wrong_key_in_the_database_can_be_corrected_while_nothing_uses_it(self):
+        """A table without a row in encounterForm is not registered by the migration, so the first inventory names it."""
+        self.schema.sql("CREATE TABLE formFakeLate LIKE formFakeHistory; CREATE TABLE formFakeMore LIKE formFakeHistory; "
+                        "INSERT INTO formFakeLate (demographic_no) VALUES (1)")
+        right = source("formFakeLate", "formFakeLate", write="frozen", names=["FAKE late"])
+        self.apply(source("lateFake", "formFakeLate", write="frozen", names=["FAKE earlier"]))
+        self.assertEqual(self.stored("lateFake").next_id, 2)
+        for statement in ("INSERT INTO native_form_ledger (native_table, demographic_no, record_id, form_key, edition, "
+                          "manifest_sha256, origin, security_no, provider_no, lastUpdateUser) VALUES "
+                          f"('lateFake', 1, 2, 'fake', '2026', UNHEX('{'d' * 64}'), 'CARLOS', 1, 'FAKE', 'FAKE')",
+                          "INSERT INTO native_form_instance (demographic_no, form_key, provider_no, security_no, created_at, "
+                          "source_key, lastUpdateUser) VALUES (1, 'fake', 'FAKE', 1, NOW(6), 'lateFake', 'FAKE')"):
+            self.schema.sql(statement)
+            self.refused("inventory", "apply", self.inventory(right), "--yes", says="use the key lateFake")
+            self.schema.sql("DELETE FROM " + statement.split()[2])
+        output = self.apply(right)
+        self.assertIn("correct    formFakeLate", output)
+        self.assertIn("was registered as lateFake, and nothing uses that key", output)
+        stored = self.stored("formFakeLate")
+        self.assertEqual((stored.high_water, stored.next_id, stored.names), (1, 2, ["FAKE earlier", "FAKE late"]))
+        self.assertNotIn("lateFake", formsdb.sources(self.schema.database()))
+        self.assertEqual([item["key"] for item in self.root.inventory(self.root.current())["sources"]], ["formFakeLate"])
+        self.assertIn("nothing to change", self.apply(right))
+        # A key that an installed package names stays, and so does one that is the name of the table.
+        self.apply(source("moreFake", "formFakeMore", write="frozen"))
+        self.install(self.package(storage={"backend": "continued", "source": "moreFake"}), "--grant-source", "moreFake")
+        self.refused("inventory", "apply", self.inventory(source("formFakeMore", "formFakeMore", write="frozen")), "--yes",
+                     says="use the key moreFake")
+        self.refused("inventory", "apply", self.inventory(source("lateFake", "formFakeLate", write="frozen")), "--yes",
+                     says="use the key formFakeLate")
+
     def test_a_form_table_without_an_index_on_the_patient_is_named(self):
         self.assertNotIn("ALTER TABLE", self.ok("status"))  # the migration has added it
         self.schema.sql("ALTER TABLE formFakeHistory DROP INDEX idx_native_form_patient, "

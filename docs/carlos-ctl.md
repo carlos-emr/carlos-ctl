@@ -297,8 +297,8 @@ sudo carlos-ctl forms install --grants grants.json --fitting packed/* --dry-run
 - An entry lists what the package asks for and nothing else. More than that stops
   the command, less is refused as without a file. An empty list can be left out.
 - The command names the file with its digest and the number of permissions, and the
-  plan shows every one of them before the question. Entries for packages that the
-  command does not name are left out, and the command says how many.
+  plan shows every one of them before the question. Entries for packages that this
+  command does not install or check are left out, and it says how many.
 - `--grants` can be repeated and combined with the `--grant` options.
   `forms verify --grants FILE` compares a file with packages and changes nothing.
 
@@ -322,6 +322,11 @@ the table that it had. Columns that the file leaves out keep their registered na
 Nothing is removed by leaving it out, except an installed entry with a wrong key for
 a table that the database has registered. A package only names the key of a source,
 never a table.
+
+The key of an existing table is the name of that table, and a key that is in use
+never changes. If a table was registered under another key by mistake, apply the
+corrected file: the key is replaced as long as no installed package, record or
+unsaved work names it. Otherwise the command refuses and says which key to use.
 
 Every opened chart asks all form tables for the patient. The database migrations
 give the tables that they find an index for that; an import can bring a table

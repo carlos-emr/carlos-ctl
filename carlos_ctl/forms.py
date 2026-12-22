@@ -142,6 +142,8 @@ def _show(plan: Plan, installed: Installed) -> None:
     kept = sum(item["state"] == "history" for item in plan.items.values())
     if kept:
         print(f"  {kept} earlier release{'s stay' if kept > 1 else ' stays'} installed for saved records")
+    for text in plan.notes:
+        log(f"note: {text}")
     for text in plan.warnings:
         warn(text)
 
@@ -246,7 +248,7 @@ def _compare_inventory(plan: Plan, database: Optional[formsdb.Database], site: S
                              + "\nCorrect them with 'carlos-ctl forms inventory apply FILE'. A package that names "
                              "another key needs a corrected release.")
     if database is not None and site.references is not None:
-        plan.warnings += formsdb.table_notes(database, formsdb.sources(database).values(), database.tables())
+        plan.notes += formsdb.table_notes(database, formsdb.sources(database).values(), database.tables())
 
 
 def _remove(options) -> int:
@@ -456,7 +458,9 @@ def _apply_inventory(options) -> int:
         if database is None:
             raise FormsError("an inventory is checked against the live database, and MariaDB did not answer")
         installed, province = Installed.load(root), config.load().schema_province
-        known, change = formsdb.sources(database), formsdb.plan_inventory(database, document, province)
+        cited = {key for item in installed.items.values() for key in item.get("sources", ())}
+        cited |= {key for package in installed.packages.values() for key in package.sources}
+        known, change = formsdb.sources(database), formsdb.plan_inventory(database, document, province, cited)
         if change.problems:
             raise FormsError("the inventory does not match this database:\n"
                              + "\n".join(f"  {text}" for text in change.problems))
@@ -477,12 +481,14 @@ def _apply_inventory(options) -> int:
                                  f"{source.relations['record']['table']} again, later revisions go to CARLOS")
             plan.warnings += [f"{package.id} keeps its records there and stops working until a release that "
                               "continues the source is installed" for package in _writers(installed, source.key)]
-        plan.warnings += formsdb.table_notes(database, [*known.values(), *change.new], database.tables())
+        plan.notes += formsdb.table_notes(database, [*known.values(), *change.new], database.tables())
         wrong = {key: right for key, right in
                  formsdb.plan_inventory(database, installed.inventory, province).renamed.items() if key not in known}
         for key, right in wrong.items():
             plan.say("drop", key, f"the database has these records as {right}")
-        inventory = merged_inventory(installed.inventory, document, wrong)
+        for key, right in change.corrected.items():
+            plan.say("correct", right, f"was registered as {key}, and nothing uses that key")
+        inventory = merged_inventory(installed.inventory, document, {*wrong, *change.corrected})
         writes = bool(change.new or change.changed)
         plan.changed = writes or inventory != installed.inventory
         plan.inventory = inventory
