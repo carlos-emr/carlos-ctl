@@ -118,7 +118,7 @@ def load(directory: str, schemas: formsjson.Schemas, expected: Optional[str] = N
     for name in names:
         if formsjson.printable(name) != name:
             raise FormsError(f"{directory}: the name {name!a} has a character that cannot be shown")
-    stores_in = _member(storage, "source", str) or _member(storage, "continues", str) or None
+    stores_in = _member(storage, "source", str) or None
     return Package(path=directory, id=manifest["id"], release=manifest["release"], edition=manifest["edition"],
                    title=formsjson.printable(manifest["title"]), language=manifest["language"], digest=digest,
                    operations=tuple(sorted(manifest["requires"]["operations"])),
@@ -139,7 +139,7 @@ def _sources(parts: Dict[str, object]) -> Tuple[str, ...]:
     beforehand which grants the package needs."""
     wanted = []
     for part in parts.values():
-        wanted += [_member(part, "source", str), _member(part, "continues", str)]
+        wanted.append(_member(part, "source", str))
         wanted += _member(_member(part, "history", dict), "sources", list)
         for use in _member(part, "operations", dict).values():
             if _member(use, "operation", str).startswith("form."):

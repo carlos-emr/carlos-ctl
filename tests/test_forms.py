@@ -255,7 +255,7 @@ class SourceTest(FormsTestCase):
     def test_the_write_mode_must_fit(self):
         self.known(write="none")
         self.refused("install", self.mapped(), "--grant-source", "fakeHistory", "--yes", says="write mode 'append'")
-        continued = self.package("fake-continued", storage={"format": 1, "backend": "generic", "continues": "fakeHistory"})
+        continued = self.package("fake-continued", storage={"format": 1, "backend": "continued", "source": "fakeHistory"})
         self.refused("install", continued, "--grant-source", "fakeHistory", "--yes", says="write mode 'frozen'")
         self.known(write="frozen")
         self.ok("install", continued, "--grant-source", "fakeHistory", "--yes")

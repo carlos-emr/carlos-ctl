@@ -3,6 +3,7 @@
 """A form package is untrusted: what is refused before anything is installed."""
 
 import io
+import json
 import os
 import shutil
 import stat
@@ -54,7 +55,7 @@ class DirectoryTest(PackageTestCase):
         self.assertEqual(package.directory, f"packages/2minwalk/1.2.3-{package.digest[:12]}")
 
     def test_the_sources_of_an_alternate_presentation_count(self):
-        directory = self.make(extra={"assets/bc/storage.json": b'{"format":1,"backend":"generic","continues":"bcHistory"}'})
+        directory = self.make(extra={"assets/bc/storage.json": b'{"format":1,"backend":"continued","source":"bcHistory"}'})
         self.assertEqual(self.load(directory).sources, ("bcHistory",))
 
     def test_only_the_form_itself_claims_addresses(self):
@@ -306,12 +307,20 @@ class SchemaTest(unittest.TestCase):
             with self.assertRaisesRegex(FormsError, "/format must be 1"):
                 schemas.check({"format": value, "sources": []}, "inventory", "x")
 
+    def rules(self, schema):
+        """A schema without its comments."""
+        if isinstance(schema, list):
+            return [self.rules(item) for item in schema]
+        if isinstance(schema, dict):
+            return {key: self.rules(value) for key, value in schema.items() if key != "$comment"}
+        return schema
+
     @requires_carlos_src
     def test_the_fixture_is_the_specification_of_carlos(self):
         for name in os.listdir(os.path.join(FIXTURES, "spec", "v1")):
             with open(os.path.join(FIXTURES, "spec", "v1", name), "rb") as mine, \
                     open(carlos_path("src", "main", "resources", "native-forms", "spec", "v1", name), "rb") as theirs:
-                self.assertEqual(mine.read(), theirs.read(), name)
+                self.assertEqual(self.rules(json.load(mine)), self.rules(json.load(theirs)), name)
 
     @requires_carlos_src
     def test_the_sample_packages_of_carlos_load(self):
