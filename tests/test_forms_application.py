@@ -58,8 +58,15 @@ class ApplicationTest(FormsTestCase):
         grants = self.named_options()
         self.refused("install", *self.samples(), *grants, "--yes", says="this site does not have")
         self.ok("inventory", "apply", inventory, "--yes")
-        self.ok("install", *self.samples(), *grants, "--yes")
-        self.assertEqual(len(self.active()), len(self.samples()))
+        # A sample can also read a table of CARLOS that this schema does not have.
+        with open(inventory, encoding="utf-8") as fh:
+            sources = {source["key"] for source in json.load(fh)["sources"]}
+        fitting = {os.path.basename(path) for path in self.samples()
+                   if sources.issuperset(json.loads(self.registration(path)).get("history", {}).get("sources", []))}
+        self.assertGreaterEqual(len(fitting), 2)
+        self.refused("install", *self.samples(), "--fitting", "--yes", says="fakeShapes")
+        self.ok("install", *self.samples(), *self.named_options(), "--fitting", "--yes")
+        self.assertEqual(set(self.active()), fitting)
         verdict = self.verify(os.path.join(self.path, "generations", self.root.current()))
         self.assertEqual({state for state, _ in verdict.packages.values()}, {formsverifier.GOOD}, verdict)
         self.assertEqual(verdict.problems, [])
