@@ -10,7 +10,7 @@ knows how that program is started and what it answers.
 
 import os
 from dataclasses import dataclass, field
-from typing import Dict, List, Tuple
+from typing import Dict, List, Set, Tuple
 
 from . import dbops, formsjson, util
 from .formsjson import FormsError
@@ -20,6 +20,7 @@ SERVICE_USER = "carlos"
 GOOD = "AVAILABLE"
 #: The package and the inventory of the generation do not agree about a source.
 MISMATCH = "STORAGE_MISMATCH"
+_REFUSED = {"INVALID", "UNSUPPORTED"}
 _TIMEOUT = 900
 
 
@@ -32,6 +33,8 @@ class Verdict:
     """State and explanation of each package by manifest digest, and what is wrong with the whole generation."""
     packages: Dict[str, Tuple[str, str]] = field(default_factory=dict)
     problems: List[str] = field(default_factory=list)
+    #: Packages whose own content the application does not accept. It opens no record with them.
+    refused: Set[str] = field(default_factory=set)
 
     def state(self, digest: str) -> str:
         return self.packages.get(digest, ("UNKNOWN", ""))[0]
@@ -93,6 +96,9 @@ def _read(text: str) -> Verdict:
             manifest = problem.get("manifest")
             if manifest in verdict.packages:
                 state, detail = verdict.packages[manifest]
+                # A fault of the policy, such as an address of two forms, leaves the saved records readable.
+                if state in _REFUSED and problem.get("file") != "policy.json":
+                    verdict.refused.add(manifest)
                 # The state of a package often repeats its problem.
                 if text not in detail:
                     verdict.packages[manifest] = state, f"{detail}; {message}" if detail else message

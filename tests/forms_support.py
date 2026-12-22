@@ -99,6 +99,8 @@ class FakeApplication:
             key = next((key for key in (item["manifest"], item["id"]) if key in self.refuse), None)
             verdict.packages[item["manifest"]] = self.refuse[key] if key else (
                 "REVOKED" if item["state"] == "revoked" else formsverifier.GOOD, "")
+            if key and self.refuse[key][0] in ("INVALID", "UNSUPPORTED"):
+                verdict.refused.add(item["manifest"])
         return verdict
 
     @staticmethod

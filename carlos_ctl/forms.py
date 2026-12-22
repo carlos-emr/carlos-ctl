@@ -13,8 +13,9 @@ import contextlib
 import json
 import os
 import re
+import shlex
 import tempfile
-from typing import Callable, Collection, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Callable, Collection, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 from . import (
     config, dbops, formsdb, formsgrants, formsjson, formspackage, formsplan, formsroot, formsverifier, provision, util,
@@ -67,13 +68,56 @@ def _opened(paths: Sequence[str], schemas: Schemas) -> Iterator[List[Package]]:
 
 # --- the application's check ---------------------------------------------------
 
-def _judge(directory: str, plan: Plan, installed: Installed, root: formsroot.Root, lenient: bool = False) -> None:
+def _refused_releases(items: Collection[dict], verdict: formsverifier.Verdict,
+                      references: Optional[Dict[str, formsdb.Reference]],
+                      directory: Optional[str] = None) -> Tuple[List[str], List[str], Set[str]]:
+    """What to do about installed releases that this version of CARLOS refuses, usually since it was updated.
+
+    Returns a text for each form whose saved records nothing opens, a text for each other form that has to be
+    replaced, and the earlier releases whose refusal does no harm. `directory` is the generation, if it stays.
+    """
+    closed = formsplan.closed_records(items, verdict.refused, references)
+    lost, idle, harmless = [], [], set()
+    active = {item["id"]: item for item in items if item["state"] == "active"}
+    for form, digests in closed.items():
+        names = {item["manifest"]: item["release"] for item in items if item["id"] == form}
+        releases = " and ".join(names.get(digest) or f"sha256 {digest[:12]}" for digest in digests)
+        path, new = "PACKAGE", active.get(form)
+        if new is not None and new["manifest"] not in verdict.refused:
+            what = f"Release {new['release']} is active and does not open them. If it was reviewed for them"
+            if directory:
+                path = shlex.quote(os.path.join(directory, new["path"]))
+        else:
+            what = "With a release that this CARLOS accepts and that was reviewed for them"
+        lost.append(
+            (f"saved records need {form} {releases}, which this CARLOS refuses" if references is not None else
+             f"this CARLOS refuses {form} {releases}, and the database did not answer whether saved records need it")
+            + ". Such records are unchanged in the database, but cannot be opened until a release that opens them is "
+            f"installed. {what}: sudo carlos-ctl forms install {path} "
+            + " ".join(f"--opens {digest}" for digest in digests))
+    needed = {digest for digests in closed.values() for digest in digests}
+    for item in items:
+        if item["manifest"] not in verdict.refused or item["state"] == "revoked" or item["manifest"] in needed:
+            continue
+        if item["state"] == "history":
+            harmless.add(item["manifest"])
+        elif item["id"] not in closed:
+            idle.append(f"this CARLOS refuses {item['id']} {item['release']}, so nobody can use the form"
+                        + (" or open the records of its historical sources with it" if item.get("sources") else "")
+                        + ". No saved record needs exactly this release. Install one that this CARLOS accepts: "
+                        "sudo carlos-ctl forms install PACKAGE")
+    return lost, idle, harmless
+
+
+def _judge(directory: str, plan: Plan, installed: Installed, root: formsroot.Root,
+           references: Optional[Dict[str, formsdb.Reference]], lenient: bool = False, stays: bool = True) -> List[str]:
     """Refuse a generation that CARLOS would not use, or in which this change breaks a form.
 
     A form that CARLOS already refuses in the generation in use does not stop a
     change to another one, nor does one that this change stops with a warning.
     `lenient` is for a rollback, the way out of a bad state: only a generation
-    that is unusable as a whole stops it.
+    that is unusable as a whole stops it. Returns what the administrator has to
+    know about installed releases that CARLOS refuses.
     """
     try:
         verdict = formsverifier.verify(directory)
@@ -81,13 +125,15 @@ def _judge(directory: str, plan: Plan, installed: Installed, root: formsroot.Roo
         if not lenient:
             raise
         warn(f"{exc}. Going back without this check.")
-        return
+        return []
     if verdict.problems:
         raise FormsError("CARLOS refuses this generation:\n" + "\n".join(f"  {text}" for text in verdict.problems))
     bad = [item for digest, item in plan.items.items()
            if item["state"] != "revoked" and verdict.state(digest) != formsverifier.GOOD]
     if not bad:
-        return
+        return []
+    lost, idle, harmless = _refused_releases(list(plan.items.values()), verdict, references,
+                                             directory if stays else None)
     known = {digest: item for digest, item in installed.items.items() if item["state"] != "revoked"}
     earlier = formsverifier.Verdict()
     if not lenient and any(item["manifest"] in known for item in bad):
@@ -98,10 +144,31 @@ def _judge(directory: str, plan: Plan, installed: Installed, root: formsroot.Roo
         stopped = digest in plan.stopped and verdict.state(digest) == formsverifier.MISMATCH
         if not lenient and not stopped and (digest not in known or earlier.state(digest) == formsverifier.GOOD):
             refused.append(text)
-        else:
+        elif digest not in harmless:
             warn(f"CARLOS cannot use{text[1:]}")
     if refused:
         raise FormsError("CARLOS refuses:\n" + "\n".join(refused))
+    return idle + lost
+
+
+def _check_again(root: formsroot.Root, installed: Installed, references: Optional[Dict[str, formsdb.Reference]],
+                 packages: Collection[Package]) -> int:
+    """Nothing has to be installed. CARLOS may have been updated since, and may refuse what is installed now."""
+    try:
+        verdict = formsverifier.verify(root.generation(installed.name))
+    except formsverifier.VerifierUnavailable as exc:
+        warn(f"not checked: {exc}")
+        return INCOMPLETE
+    items = list(installed.items.values())
+    lost, idle, harmless = _refused_releases(items, verdict, references, root.generation(installed.name))
+    bad = {item["manifest"] for item in items if item["state"] != "revoked" and item["manifest"] not in harmless
+           and verdict.state(item["manifest"]) != formsverifier.GOOD}
+    for item in items:
+        if item["manifest"] in bad:
+            warn(f"CARLOS cannot use {item['id']} {item['release']}: {verdict.explain(item['manifest'])}")
+    for text in verdict.problems + idle + lost:
+        warn(text)
+    return PROBLEM if verdict.problems or bad & {package.digest for package in packages} else 0
 
 
 # --- making a change -----------------------------------------------------------
@@ -151,7 +218,7 @@ def _show(plan: Plan, installed: Installed) -> None:
 
 
 def _carry_out(root: formsroot.Root, installed: Installed, plan: Plan, action: str, options,
-               between=lambda: None) -> int:
+               references: Optional[Dict[str, formsdb.Reference]], between=lambda: None) -> int:
     """Show, confirm, write, check, and only then use the new generation.
 
     `between` runs after the new generation was accepted and before it is used.
@@ -164,7 +231,9 @@ def _carry_out(root: formsroot.Root, installed: Installed, plan: Plan, action: s
     lenient = action == "rollback"
     if options.dry_run:
         with formsroot.candidate(pairs, plan.inventory, root.schemas) as directory:
-            _judge(directory, plan, installed, root, lenient)
+            advice = _judge(directory, plan, installed, root, references, lenient, stays=False)
+        for text in advice:
+            warn(text)
         if plan.unchecked:
             log("dry run: nothing was changed, and not everything was checked")
             return INCOMPLETE
@@ -174,20 +243,23 @@ def _carry_out(root: formsroot.Root, installed: Installed, plan: Plan, action: s
         return NOT_CONFIRMED
     name = root.create(pairs, plan.inventory)
     try:
-        _judge(root.generation(name), plan, installed, root, lenient)
+        advice = _judge(root.generation(name), plan, installed, root, references, lenient)
         between()
     except BaseException:
         with contextlib.suppress(FormsError):  # an unused generation does no harm, and prune removes it
             root.delete(name)
         raise
     root.use(name, action, plan.content)
-    _done(name)
+    _done(name, advice)
     return 0
 
 
-def _done(name: str) -> None:
+def _done(name: str, advice: Sequence[str]) -> None:
     log(f"generation {name} is in use. CARLOS notices it within a few seconds; no restart is needed.")
     log("'carlos-ctl forms rollback' goes back.")
+    # Last, so that it stays on the screen.
+    for text in advice:
+        warn(text)
 
 
 @contextlib.contextmanager
@@ -227,7 +299,8 @@ def _install(options) -> int:
             tuple(options.opens), options.required, options.history, options.unrevoke, reviewed)
         plan = formsplan.install(installed, request, site)
         _compare_inventory(plan, database, site)
-        return _carry_out(root, installed, plan, "install", options)
+        status = _carry_out(root, installed, plan, "install", options, site.references)
+        return status if plan.changed else _check_again(root, installed, site.references, packages)
 
 
 def _reviewed(paths: Sequence[str], packages: Sequence[Package],
@@ -256,9 +329,10 @@ def _compare_inventory(plan: Plan, database: Optional[formsdb.Database], site: S
 def _remove(options) -> int:
     with _change(options) as root:
         installed = Installed.load(root)
-        plan = formsplan.remove(installed, options.id, _site(installed, _database()), release=options.release,
+        site = _site(installed, _database())
+        plan = formsplan.remove(installed, options.id, site, release=options.release,
                                 revoke=options.revoke, allow_required=options.allow_required)
-        return _carry_out(root, installed, plan, "revoke" if options.revoke else "remove", options)
+        return _carry_out(root, installed, plan, "revoke" if options.revoke else "remove", options, site.references)
 
 
 def _rollback(options) -> int:
@@ -278,20 +352,23 @@ def _rollback(options) -> int:
         if target_name not in root.names():
             raise FormsError(f"there is no generation {target_name}; see 'carlos-ctl forms list-generations'")
         target = Installed.load(root, target_name)
-        plan = formsplan.rollback(installed, target, _site(installed, _database()), root.find)
+        site = _site(installed, _database())
+        plan = formsplan.rollback(installed, target, site, root.find)
         if plan.changed or target.damaged:
             plan.changed = True
-            return _carry_out(root, installed, plan, "rollback", options)
+            return _carry_out(root, installed, plan, "rollback", options, site.references)
         # Nothing has to come along: the earlier generation is used as it is.
         _show(plan, installed)
-        _judge(root.generation(target_name), plan, installed, root, lenient=True)
+        advice = _judge(root.generation(target_name), plan, installed, root, site.references, lenient=True)
         if options.dry_run:
+            for text in advice:
+                warn(text)
             log("dry run: nothing was changed")
             return 0
         if not _confirmed(options):
             return NOT_CONFIRMED
         root.use(target_name, "rollback")
-        _done(target_name)
+        _done(target_name, advice)
         return 0
 
 
@@ -346,7 +423,20 @@ def _verify(options) -> int:
                     print(f"  asks for the {grant.name} {value}{remark}")
             for value in package.operations:
                 print(f"  uses the operation {value}")
+        for text in _installed_too(root, items, {package.id for package in packages}, database):
+            warn(text)
         return 0 if good else PROBLEM
+
+
+def _installed_too(root: formsroot.Root, items: Optional[List[dict]], forms: Set[str],
+                   database: Optional[formsdb.Database]) -> List[str]:
+    """What these forms need that are installed already and that this version of CARLOS refuses."""
+    if not any(item["id"] in forms and item["state"] != "revoked" for item in items or ()):
+        return []
+    lost, idle, _ = _refused_releases([item for item in items if item["id"] in forms],
+                                      formsverifier.verify(root.generation(root.current())),
+                                      formsdb.referenced(database))
+    return idle + lost
 
 
 def _in_use(root: formsroot.Root) -> Tuple[dict, Optional[List[dict]]]:
@@ -508,7 +598,7 @@ def _apply_inventory(options) -> int:
                 formsdb.apply_inventory(database, change)
                 log(f"registered {len(change.new) + len(change.changed)} sources")
 
-        return _carry_out(root, installed, plan, "inventory", options, between=register)
+        return _carry_out(root, installed, plan, "inventory", options, formsdb.referenced(database), between=register)
 
 
 def _convert_engine(options) -> int:
@@ -537,6 +627,8 @@ def report(root: formsroot.Root, database: Optional[formsdb.Database], quick: bo
     if references is None:
         unknown.append("the database did not answer, so saved records and historical sources were not checked")
     verdict = _application(root, installed, quick, problems, unknown)
+    lost, idle, harmless = ([], [], set()) if verdict is None else _refused_releases(
+        list(installed.items.values()), verdict, references, root.generation(installed.name))
     for digest, item in sorted(installed.items.items(), key=lambda pair: (pair[1]["id"], pair[1]["state"])):
         entry = {"id": item["id"], "release": item["release"], "manifest": digest, "state": item["state"],
                  "required": bool(item.get("required")), "health": "ok", "detail": ""}
@@ -546,9 +638,14 @@ def report(root: formsroot.Root, database: Optional[formsdb.Database], quick: bo
             entry.update(health=verdict.state(digest), detail=verdict.explain(digest))
         if references is not None:
             entry["records"] = references[digest].records if digest in references else 0
-        if entry["health"] != "ok":
+        if digest in harmless:
+            result["notes"].append(f"this CARLOS refuses {item['id']} {item['release']}, which was kept for saved "
+                                   "records. None needs it now: there is none, or another release opens it")
+        elif entry["health"] != "ok":
             problems.append(f"{item['id']} {item['release']}: {entry['detail']}")
         result["packages"].append(entry)
+    problems += lost
+    result["notes"] += idle
     if database is not None and references is not None:
         try:
             _report_records(result, installed, references, _site(installed, database).sources)

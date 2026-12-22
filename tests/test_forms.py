@@ -10,7 +10,7 @@ import tarfile
 import unittest
 from unittest import mock
 
-from carlos_ctl import forms, formsdb, formsroot, provision
+from carlos_ctl import forms, formsdb, formsroot, formsverifier, provision
 from tests.forms_support import FormsTestCase, aliases, digest_of, source, tree
 
 
@@ -217,6 +217,57 @@ class ApplicationCheckTest(FormsTestCase):
         with mock.patch.object(forms.formsverifier, "verify", conflict):
             self.refused("install", new, "--yes", says="fake-old 1.0.0: INVALID: shares an address")
         self.assertEqual(set(self.active()), {"fake-old"})
+
+    def test_an_update_of_carlos_can_refuse_what_is_installed(self):
+        old = self.package()
+        self.install(old, self.package("fake-idle"))
+        digest = self.saved(old, 7)
+        self.application.refuse = {digest: ("INVALID", "COVERAGE too old"), "fake-idle": ("UNSUPPORTED", "too old")}
+        command = f"forms install PACKAGE --opens {digest}"
+        for argv in (("status",), ("install", old, "--yes"), ("install", old, "--dry-run")):
+            output = self.refused(*argv, says=command)
+            self.assertIn("saved records need fake-visit 1.0.0, which this CARLOS refuses", output)
+            self.assertIn("cannot be opened until a release that opens them is installed", output)
+            self.assertIn("this CARLOS refuses fake-idle 1.0.0, so nobody can use the form. No saved record", output)
+        self.assertIn(command, self.ok("install", self.package("fake-other"), "--yes"))
+        new = self.package(release="1.1.0")
+        self.assertIn(command, self.ok("verify", new))
+        self.assertIn("Release 1.1.0 is active and does not open them", self.ok("install", new, "--dry-run"))
+        # Without the decision about the earlier records the last line has the whole command.
+        last = self.install(new).splitlines()[-1]
+        self.assertIn("If it was reviewed for them: sudo carlos-ctl forms install ", last)
+        self.assertIn(last.partition("WARNING")[2], self.refused("status"))
+        argv = shlex.split(last.partition("sudo carlos-ctl forms ")[2])
+        self.assertEqual(argv[2:], ["--opens", digest])
+        output = self.ok(*argv, "--yes")
+        self.assertNotIn("--opens", output.partition("is in use")[2])
+        self.assertNotIn("cannot use fake-visit", output)
+        # The refused release stays for its records, which another release opens now.
+        output = self.refused("status", says="fake-idle 1.0.0: UNSUPPORTED")
+        self.assertNotIn("WARNING: fake-visit", output)
+        self.assertIn("this CARLOS refuses fake-visit 1.0.0, which was kept for saved records. None needs it", output)
+        self.ok("remove", "fake-idle", "--yes")
+        self.ok("status")
+
+    def test_without_the_database_every_refused_release_could_be_needed(self):
+        self.install(self.package())
+        self.application.refuse = {"fake-visit": ("INVALID", "COVERAGE too old")}
+        self.references = None
+        self.assertIn("the database did not answer whether saved records need it", self.refused("status"))
+
+    def test_a_conflict_of_the_policy_does_not_close_records(self):
+        old = self.package()
+        self.install(old)
+        digest = self.saved(old, 7)
+        verdict = formsverifier._read(json.dumps({"format": 1, "packages": [
+            {"id": "fake-visit", "release": "1.0.0", "manifest": digest, "state": "INVALID", "detail": "two forms"}],
+            "problems": [{"file": "policy.json", "pointer": "/packages/0", "rule": "INVALID", "message": "two forms",
+                          "id": "fake-visit", "manifest": digest}]}))
+        with mock.patch.object(formsverifier, "verify", lambda generation: verdict):
+            self.assertNotIn("--opens", self.refused("status", says="two forms"))
+        problem = {"file": "assets/storage.json", "pointer": "", "rule": "COVERAGE", "message": "x", "manifest": digest}
+        self.assertEqual(formsverifier._read(json.dumps({"format": 1, "problems": [problem], "packages": [
+            {"id": "fake-visit", "manifest": digest, "state": "INVALID", "detail": "x"}]})).refused, {digest})
 
     def test_without_the_check_nothing_is_installed(self):
         self.application.unavailable = "the installed carlos-emr has no native form engine"

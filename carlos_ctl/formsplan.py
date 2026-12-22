@@ -93,6 +93,22 @@ def openable(items: Iterable[dict]) -> Set[str]:
     return found
 
 
+def closed_records(items: Iterable[dict], refused: Set[str],
+                   references: Optional[Dict[str, Reference]]) -> Dict[str, List[str]]:
+    """Form and manifests whose saved records nothing opens, because CARLOS refuses the installed releases.
+    Without an answer from the database these are all manifests that could have records."""
+    items = [item for item in items if item["state"] != "revoked"]
+    usable = openable(item for item in items if item["manifest"] not in refused)
+    closed: Dict[str, Set[str]] = {}
+    for item in items:
+        if item["manifest"] in refused:
+            closed.setdefault(item["id"], set()).update(openable([item]) - usable)
+    if references is not None:
+        saved = {digest for digest, entry in references.items() if entry.records and not entry.earlier}
+        closed = {form: digests & saved for form, digests in closed.items()}
+    return {form: sorted(digests) for form, digests in sorted(closed.items()) if digests}
+
+
 def earlier_records(items: Iterable[dict], references: Dict[str, Reference],
                     sources: Dict[str, dict]) -> List[Tuple[Reference, List[str], str]]:
     """Records that an earlier test version of the forms wrote, the active forms that now stand for their table,
