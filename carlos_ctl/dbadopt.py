@@ -60,7 +60,7 @@ import re
 import sys
 import time
 
-from . import config, dbops, phones
+from . import config, dbops, formsdb, phones
 from .util import WEBAPP, die, log, need_root, sql_escape, warn
 
 # The migration set the DEPLOYED WAR carries, which is the only set whose
@@ -890,6 +890,26 @@ forward migrations, then stamp flyway_schema_history.
 """
 
 
+def refuse_saved_forms(dbops, db_name, schema) -> None:
+    """Refuse when the form engine already holds records.
+
+    An OSCAR 19 database has no such table. Rows mean that a dump was loaded
+    over a CARLOS database and left them behind, and their patient numbers are
+    those of the earlier database: adopted, they would show up in the charts of
+    other people."""
+    found = []
+    for table in formsdb.RECORD_TABLES:
+        if table in schema:
+            count = _count_or_die(dbops, db_name, "SELECT COUNT(*) FROM `{0}`".format(table),
+                                  "count the rows of `{0}`".format(table))
+            if count:
+                found.append("{0}: {1} row(s)".format(table, count))
+    if found:
+        die("`{0}` already holds saved CARLOS forms ({1}). They belong to the patients of another database. "
+            "Load the OSCAR 19 dump into an empty database and adopt that one. Nothing was changed."
+            .format(db_name, ", ".join(found)))
+
+
 def cmd_db_baseline(argv) -> int:
     dry_run = stamp_only = False
     for arg in argv:
@@ -948,6 +968,7 @@ def cmd_db_baseline(argv) -> int:
     _log("genesis: {0} table(s), {1} column(s) from {2}".format(
         len(tables), total_columns, ", ".join(os.path.basename(f) for f in files)))
 
+    refuse_saved_forms(dbops, db_name, schema)
     stale = _stale_history(dbops, db_name, tables, schema)
     # A stale history is renamed aside below, so nothing it records will be
     # honoured: every forward migration becomes pending again.

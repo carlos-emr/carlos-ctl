@@ -50,7 +50,7 @@ import time
 from typing import (Callable, Dict, Iterator, List, Optional,
                     Sequence, Set, Tuple)
 
-from . import (o19_preflight, o19billing, o19bundle, o19debug, o19digest, o19docs, o19forms,
+from . import (formsdb, o19_preflight, o19billing, o19bundle, o19debug, o19digest, o19docs, o19forms,
                o19etl, o19host, o19ledger, o19manifest, o19map_props, o19map_schema,
                o19report, o19sql, o19sources, phones, schema_contract)
 from .util import (die, genpw, genrandom, log, run, warn)
@@ -1089,6 +1089,7 @@ def prepare_pre_copy_upgrade(ctx, actual):
     counts = gather_copy_counts(query, target)
     startup = startup_row_counts(query, target)
     problems = pristine_violations(tolerate_startup_rows(counts, startup))
+    problems += formsdb.engine_records(query, target)
     users = query("SELECT user_name FROM `{0}`.security".format(target))
     if users != [[o19map_schema.SEED_USER_NAME]]:
         problems.append("the target no longer has only the seeded login")
@@ -1279,6 +1280,9 @@ def run_p0(ctx) -> None:
         getattr(o19map_schema, "PRISTINE_TOLERATED_TABLES", ())
         if counts.get(t)}
     violations = pristine_violations(tolerate_startup_rows(counts, startup))
+    # Not in the manifest, because OSCAR 19 has no such table and the copy
+    # would leave these rows behind under other patients.
+    violations += formsdb.engine_records(query, ctx["target_db"])
     identity_rows = query(
         "SELECT user_name FROM `{0}`.security".format(ctx["target_db"]))
     users = sorted(r[0] for r in identity_rows if r)
@@ -3550,6 +3554,11 @@ def run_p7(ctx) -> None:
                               reason + "\n")
                 problems.append("final document verification could not run — see "
                                 "verify-documents-details.txt")
+
+    form_problems = formsdb.import_problems(query, dst)
+    problems.extend(form_problems)
+    if not form_problems:
+        lines.append("no CARLOS form was saved during the import; every historical form source has its tables")
 
     ok, bad = _row_parity(ctx, placeholders, phase="P7")
     # three counts, never one: NOT CHECKED lines and acknowledged

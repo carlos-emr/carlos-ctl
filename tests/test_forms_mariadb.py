@@ -1,0 +1,264 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 CARLOS Contributors
+"""Site inventory, references of saved records and status against a real MariaDB."""
+
+import contextlib
+import io
+import json
+import os
+import unittest
+from unittest import mock
+
+from carlos_ctl import config, dbadopt, dbops, forms, formsdb
+from tests.carlos_src import carlos_path, requires_carlos_src
+from tests.forms_mariadb import Schema, needs_mariadb
+from tests.forms_support import FIXTURES, FormsTestCase, digest_of, source
+
+_HISTORY = """
+    CREATE TABLE formFakeHistory (ID INT NOT NULL AUTO_INCREMENT PRIMARY KEY, demographic_no INT NOT NULL,
+        provider_no VARCHAR(10), formCreated DATE, formEdited TIMESTAMP, form_class VARCHAR(20), note TEXT)
+        ENGINE=InnoDB;
+    INSERT INTO formFakeHistory (demographic_no, form_class) VALUES (1,'A'),(1,'A'),(2,'B');
+    INSERT INTO encounterForm VALUES ('FAKE history','../form/fake.jsp?demographic_no=','formFakeHistory',0);
+"""
+
+
+@needs_mariadb
+class FormsMariadbTest(FormsTestCase):
+
+    def database_patches(self):
+        self.schema = Schema(self)
+        self.schema.sql(_HISTORY)
+        self.schema.migrate()
+        settings = mock.Mock(schema_province="on", db_name=self.schema.name)
+        return [(dbops, "db_root_ok", lambda: True), (dbops, "db_root", self.schema.run),
+                (config, "load", lambda: settings), (dbops, "database_write", mock.MagicMock())]
+
+    def inventory(self, *sources):
+        path = os.path.join(self.temporary, "inventory.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"format": 1, "sources": list(sources)}, fh)
+        return path
+
+    def apply(self, *sources):
+        return self.ok("inventory", "apply", self.inventory(*sources), "--yes")
+
+    def stored(self, key):
+        return formsdb.sources(self.schema.database())[key]
+
+    # --- inventory ---------------------------------------------------------------
+
+    def test_the_migration_registers_history_that_the_inventory_refines(self):
+        seeded = self.stored("formFakeHistory")
+        self.assertEqual((seeded.write, seeded.names), ("none", ["FAKE history"]))
+        output = self.apply(source("formFakeHistory", write="append", names=["FAKE \"other\" name\\"],
+                                   access={"require": ["_fake"]}))
+        self.assertIn("changes label, relations, write, access, names", output)
+        stored = self.stored("formFakeHistory")
+        self.assertEqual((stored.write, stored.access), ("append", {"require": ["_fake"]}))
+        self.assertEqual(stored.names, ["FAKE \"other\" name\\", "FAKE history"])
+        name = self.root.current()
+        self.assertEqual(self.root.inventory(name)["sources"][0]["key"], "formFakeHistory")
+        self.assertIn("nothing to change", self.apply(source("formFakeHistory", write="append", names=[])))
+        self.assertEqual(self.root.current(), name)
+
+    def test_a_frozen_source_gets_its_identifiers_once(self):
+        self.schema.sql("DELETE FROM formFakeHistory WHERE ID = 3")
+        output = self.apply(source("formFakeHistory", write="frozen"))
+        self.assertIn("becomes frozen for good", output)
+        stored = self.stored("formFakeHistory")
+        self.assertEqual((stored.high_water, stored.next_id), (3, 4))  # 3 was used once, although its row is gone
+        self.refused("inventory", "apply", self.inventory(source("formFakeHistory", write="append")), "--yes",
+                     says="is frozen")
+        # An import adds rows before anything was continued: the mark follows.
+        self.schema.sql("INSERT INTO formFakeHistory (ID, demographic_no) VALUES (9, 1)")
+        self.assertIn("changes identifiers", self.apply(source("formFakeHistory", write="frozen")))
+        self.assertEqual(self.stored("formFakeHistory").next_id, 10)
+        # After the first continued record it never moves again.
+        self.schema.sql("UPDATE native_form_source SET next_id = 11; "
+                        "INSERT INTO formFakeHistory (ID, demographic_no) VALUES (20, 1)")
+        self.apply(source("formFakeHistory", write="frozen", label="FAKE new label"))
+        stored = self.stored("formFakeHistory")
+        self.assertEqual((stored.high_water, stored.next_id, stored.label), (9, 11, "FAKE new label"))
+        self.assertEqual(self.forms("status", "--json"), 1)
+        self.assertIn("1 rows were added to formFakeHistory after it was frozen", self.output)
+
+    def test_what_does_not_match_the_database_is_refused(self):
+        self.schema.sql("CREATE TABLE formFakeOld (ID INT PRIMARY KEY, demographic_no INT, who VARCHAR(9)) ENGINE=MyISAM;"
+                        "CREATE VIEW formFakeView AS SELECT * FROM formFakeOld")
+        relations = {"record": {"table": "formFakeHistory", "id": "ID", "patient": "demographic_no", "author": "who"}}
+        for item, text in (
+                (source("a", "formNowhere"), "the table formNowhere (record) does not exist"),
+                (source("a", "formfakehistory"), "the table formfakehistory (record) does not exist"),
+                (source("a", "formFakeView"), "the table formFakeView (record) does not exist"),
+                (source("a", relations=relations), "formFakeHistory has no column who"),
+                (source("a", relations={"record": {"table": "formFakeOld", "id": "ID", "patient": "who"}}),
+                 "formFakeOld.who is not an integer column"),
+                (source("a", relations={"record": {"table": "formFakeOld"}}), "does not name its id column"),
+                (source("a", "formFakeOld", write="append"), "uses the engine MyISAM, which cannot undo"),
+                (source("a", "formFakeHistory"), "both describe the records in formFakeHistory"),
+                (source("formFakeHistory", "formFakeOld"), "never moves to another table")):
+            with self.subTest(text):
+                self.refused("inventory", "apply", self.inventory(item), "--yes", says=text)
+        self.assertIsNone(self.root.current())
+        self.assertEqual(len(formsdb.sources(self.schema.database())), 1)
+
+    def test_hostile_names_never_reach_sql(self):
+        for relation in ({"table": "x`; DROP TABLE demographic; --", "id": "ID", "patient": "p"},
+                         {"table": "formFakeHistory", "id": "ID", "patient": "demographic_no",
+                          "match": {"note` OR 1=1 OR `note": "x"}}):
+            self.refused("inventory", "apply", self.inventory(source("a", relations={"record": relation})), "--yes",
+                         says="does not match")
+        self.apply(source("formFakeHistory", label="FAKE '; DROP TABLE demographic; -- \\", names=["O'FAKE\\"]))
+        self.assertEqual(self.stored("formFakeHistory").label, "FAKE '; DROP TABLE demographic; -- \\")
+        self.assertEqual(self.schema.sql("SELECT COUNT(*) FROM demographic"), [["0"]])
+
+    def test_one_table_can_hold_two_sources(self):
+        self.schema.sql("DELETE FROM native_form_source")
+
+        def part(key, value):
+            return source(key, relations={"record": {"table": "formFakeHistory", "id": "ID", "patient": "demographic_no",
+                                                     "match": {"form_class": value}}})
+
+        output = self.apply(part("fakeA", "A"), part("fakeB", "B"))
+        self.assertIn("table formFakeHistory, 2 rows", output)
+        self.assertIn("table formFakeHistory, 1 rows", output)
+
+    def test_a_source_of_another_province_is_left_out(self):
+        self.assertIn("not for ON", self.apply(source("elsewhere", "formNowhere", provinces=["BC"])))
+        self.assertNotIn("elsewhere", formsdb.sources(self.schema.database()))
+        self.assertEqual(self.root.inventory(self.root.current())["sources"][0]["provinces"], ["BC"])
+
+    def test_dry_run_and_a_refusal_by_carlos_write_nothing(self):
+        path = self.inventory(source("formFakeHistory", write="append"))
+        self.ok("inventory", "apply", path, "--dry-run")
+        self.assertEqual(self.stored("formFakeHistory").write, "none")
+        self.application.problems = ["inventory.json: refused"]
+        self.refused("inventory", "apply", path, "--yes", says="inventory.json: refused")
+        self.assertEqual(self.stored("formFakeHistory").write, "none")
+        self.assertEqual(self.root.names(), [])
+
+    def test_a_failed_statement_changes_nothing(self):
+        plan = formsdb.InventoryPlan(new=[
+            formsdb.Source("good", "FAKE", source()["relations"], "none", "listed", "revisions", "carlos"),
+            formsdb.Source("bad", "FAKE", source()["relations"], "sideways", "listed", "revisions", "carlos")])
+        with self.assertRaises(formsdb.Unreachable):
+            formsdb.apply_inventory(self.schema.database(), plan)
+        self.assertNotIn("good", formsdb.sources(self.schema.database()))
+
+    # --- records -------------------------------------------------------------------
+
+    def test_saved_records_keep_their_release(self):
+        first = self.package()
+        self.install(first)
+        self.schema.save(digest_of(first), 1)
+        self.schema.save(digest_of(first), 2)
+        self.install(self.package(release="1.1.0"))
+        self.settle()
+        self.assertIn("2 earlier releases stay", self.install(self.package(release="1.2.0")))
+        output = self.install(self.package(release="1.3.0"))
+        self.assertIn("drop       fake-visit 1.1.0", output)
+        self.assertIn(("fake-visit", "1.0.0"), self.states())
+        self.assertEqual(self.forms("status", "--json"), 0, self.output)
+        result = json.loads(self.output)
+        self.assertEqual(result["records"], {"fake-visit": 2})
+        self.assertEqual([(entry["key"], entry["rows"], entry["forms"]) for entry in result["sources"]],
+                         [("formFakeHistory", 3, [])])
+        self.assertIn('formFakeHistory  "FAKE history"  3 rows', self.ok("status"))
+
+    def test_a_draft_and_a_release_row_are_references_too(self):
+        self.schema.sql("""
+            INSERT INTO native_form_release (form_key, edition, form_release, specification, language_tag, label,
+                access_policy, manifest_sha256, lastUpdateUser)
+                VALUES ('fake-visit','2026','1.0.0','1.0.0','en','FAKE','{}',REPEAT(UNHEX('AA'),32),'FAKE');
+            INSERT INTO native_form_draft (security_no, demographic_no, form_key, provider_no, manifest_sha256,
+                opening_day, kept_at, patch, lastUpdateUser)
+                VALUES (1,1,'fake-visit','FAKE',REPEAT(UNHEX('BB'),32),'2026-01-01',NOW(6),'{}','FAKE')""")
+        found = formsdb.references(self.schema.database())
+        self.assertEqual({digest: (entry.release, entry.records, entry.drafts) for digest, entry in found.items()},
+                         {"aa" * 32: ("1.0.0", 0, 0), "bb" * 32: ("", 0, 1)})
+
+    def test_status_shows_no_clinical_data(self):
+        self.schema.sql("UPDATE formFakeHistory SET note = 'FAKE-SECRET', provider_no = 'FAKE-WHO'")
+        self.schema.save("cc" * 32, 987654)
+        self.assertEqual(self.forms("status", "--json"), forms.PROBLEM)
+        for text in ("FAKE-SECRET", "FAKE-WHO", "987654"):
+            self.assertNotIn(text, self.output)
+
+    def test_a_schema_without_the_engine_has_no_references(self):
+        self.schema.sql("DROP TABLE native_form_answer, native_form_revision, native_form_instance, "
+                        "native_form_release, native_form_draft, native_form_source, native_form_ledger")
+        self.assertEqual(formsdb.references(self.schema.database()), {})
+        self.refused("inventory", "apply", self.inventory(source()), "--yes", says="carlos-ctl db-migrate")
+
+    @requires_carlos_src
+    def test_the_fixture_is_the_migration_of_carlos(self):
+        for name in os.listdir(FIXTURES):
+            theirs = carlos_path("database", "mysql", "migration", "common", name)
+            if name.endswith(".sql") and os.path.isfile(theirs):
+                with open(os.path.join(FIXTURES, name), "rb") as mine, open(theirs, "rb") as other:
+                    self.assertEqual(mine.read(), other.read(), name)
+
+
+@needs_mariadb
+class AnotherClinicsRecordsTest(unittest.TestCase):
+    """An import or an adoption must not meet forms saved for the patients of another database."""
+
+    def setUp(self):
+        self.schema = Schema(self)
+        self.schema.sql(_HISTORY)
+
+    def query(self, sql):
+        return self.schema.sql(sql)
+
+    def adopt(self):
+        def client(dbops, db_name, arguments, **options):
+            return self.schema.run([db_name, *arguments], **options)
+
+        errors = io.StringIO()
+        with mock.patch.object(dbadopt, "_client", client), contextlib.redirect_stderr(errors):
+            try:
+                dbadopt.refuse_saved_forms(dbops, self.schema.name, dbadopt.live_schema(dbops, self.schema.name))
+            except SystemExit:
+                return errors.getvalue()
+        return ""
+
+    def test_a_database_without_the_engine(self):
+        self.assertEqual(formsdb.engine_records(self.query, self.schema.name), [])
+        self.assertEqual(formsdb.import_problems(self.query, self.schema.name), [])
+        self.assertEqual(self.adopt(), "")
+
+    def test_a_new_installation(self):
+        self.schema.migrate()
+        self.assertNotEqual(self.schema.sql("SELECT source_key FROM native_form_source"), [])
+        self.assertEqual(formsdb.engine_records(self.query, self.schema.name), [])
+        self.assertEqual(formsdb.import_problems(self.query, self.schema.name), [])
+        self.assertEqual(self.adopt(), "")
+
+    def test_saved_forms_are_refused(self):
+        self.schema.migrate()
+        self.schema.save("ab" * 32, 1)
+        self.schema.save("ab" * 32, 2)
+        expected = "native_form_ledger: 2 row(s), expected 0 (saved CARLOS forms)"
+        self.assertEqual(formsdb.engine_records(self.query, self.schema.name), [expected])
+        self.assertEqual(formsdb.import_problems(self.query, self.schema.name), [expected])
+        message = self.adopt()
+        self.assertIn("native_form_ledger: 2 row(s)", message)
+        self.assertIn("Load the OSCAR 19 dump into an empty database", message)
+
+    def test_every_table_with_records_is_known(self):
+        """A migration that adds a table must say here whether it holds records."""
+        self.schema.migrate()
+        tables = {name for name, in self.query("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = "
+                                               "DATABASE() AND TABLE_NAME LIKE 'native\\_form\\_%'")}
+        self.assertEqual(tables, {*formsdb.RECORD_TABLES, formsdb.SOURCE_TABLE})
+
+    def test_history_without_its_table(self):
+        self.schema.migrate()
+        self.schema.sql("DROP TABLE formFakeHistory")
+        self.assertEqual(formsdb.import_problems(self.query, self.schema.name),
+                         ["historical form source formFakeHistory names missing tables: formFakeHistory"])
+
+
+if __name__ == "__main__":
+    unittest.main()
