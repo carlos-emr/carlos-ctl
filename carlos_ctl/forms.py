@@ -576,7 +576,7 @@ def _report_records(result: dict, installed: Installed, references: Dict[str, fo
     for entry, forms, text in formsplan.earlier_records(installed.items.values(), references, sources):
         result["earlier"].append({"form": entry.form, "manifest": entry.digest, "records": entry.records,
                                   "tables": list(entry.earlier), "forms": forms})
-        result["problems" if forms else "notes"].append(text)
+        result["notes"].append(text)
 
 
 def _report_sources(result: dict, installed: Installed, database: formsdb.Database, quick: bool) -> None:

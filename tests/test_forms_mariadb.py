@@ -302,21 +302,23 @@ class FormsMariadbTest(FormsTestCase):
                          {"cc" * 32: (2, ("formFakeHistory",))})
         output = self.ok("status")
         self.assertIn("generation  none, no form is installed", output)
-        self.assertIn("note: 2 records in formFakeHistory were saved with the forms that CARLOS had before "
-                      f"(release {'cc' * 32})", output)
+        note = f"note: an earlier test version of the forms wrote 2 records in formFakeHistory (release {'cc' * 32})."
+        self.assertIn(note + " A form for that table can open them", output)
+        note += " They can be opened with fake-visit"
         self.assertIn("the native forms are in order", output)
-        # A package that takes over the table cannot open them before somebody reviewed it for that.
+        # A package that takes over the table reads them through its columns, whether or not it was reviewed for that release.
         self.apply(source("formFakeHistory", write="append"))
         package = self.package(storage={"backend": "mapped", "source": "formFakeHistory"})
-        warning = "and fake-visit cannot open them"
-        self.assertIn(warning, self.ok("install", package, "--grant-source", "formFakeHistory", "--yes"))
-        self.assertEqual(self.forms("status"), forms.PROBLEM)
-        self.assertIn(warning, self.output)
-        self.assertNotIn(warning, self.ok("install", package, "--opens", "cc" * 32, "--yes"))
-        self.assertNotIn("CARLOS had before", self.ok("status"))
-        # Then an update must not lose that.
+        output = self.ok("install", package, "--grant-source", "formFakeHistory", "--yes")
+        self.assertIn(note, output)
+        self.assertNotIn("WARNING", output)
+        self.assertIn(note, self.ok("status"))
+        self.assertNotIn(note, self.ok("install", package, "--opens", "cc" * 32, "--yes"))
+        self.assertNotIn(note, self.ok("status"))
+        # An update that does not repeat it loses nothing.
         update = self.package(storage={"backend": "mapped", "source": "formFakeHistory"}, release="1.1.0")
-        self.refused("install", update, "--yes", says="nothing could open the records of " + "cc" * 32)
+        self.assertIn(note, self.ok("install", update, "--yes"))
+        self.assertIn(note, self.ok("status"))
 
     def test_the_drill_of_a_site_that_never_installed_a_package(self):
         """The restored database has records of the forms before this engine, and nothing else."""

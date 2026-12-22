@@ -95,10 +95,9 @@ def openable(items: Iterable[dict]) -> Set[str]:
 
 def earlier_records(items: Iterable[dict], references: Dict[str, Reference],
                     sources: Dict[str, dict]) -> List[Tuple[Reference, List[str], str]]:
-    """Records of the forms that CARLOS had before this engine and that no release presents,
-    the active forms that now stand for their table, and a sentence about them.
-
-    Such a form lists the records in the chart, but opens them only if it was reviewed for that."""
+    """Records that an earlier test version of the forms wrote, the active forms that now stand for their table,
+    and a sentence about them. Such a form reads the record through the columns of its table, so the release
+    that wrote it is not needed."""
     items = list(items)
     forms: Dict[str, Set[str]] = {}
     for item in items:
@@ -109,12 +108,11 @@ def earlier_records(items: Iterable[dict], references: Dict[str, Reference],
     for digest, entry in sorted(references.items()):
         if entry.earlier and digest not in openable(items):
             names = sorted(set().union(*(forms.get(table.lower(), ()) for table in entry.earlier)))
-            text = (f"{entry.records} records in {', '.join(entry.earlier)} were saved with the forms that CARLOS had "
-                    f"before (release {digest})")
-            if names:
-                text += (f", and {', '.join(names)} cannot open them. If the form was reviewed for that, install it "
-                         "with --opens and that release")
-            found.append((entry, names, text))
+            found.append((entry, names, f"an earlier test version of the forms wrote {entry.records} "
+                                        f"record{'s' if entry.records > 1 else ''} in "
+                                        f"{', '.join(entry.earlier)} (release {digest}). "
+                                        + (f"They can be opened with {', '.join(names)}" if names else
+                                           "A form for that table can open them")))
     return found
 
 
@@ -189,8 +187,8 @@ def install(installed: Installed, request: Request, site: Site) -> Plan:
     if plan.changed:
         _drop_unused(plan, installed, site)
     _check_records(plan, installed, site)
-    plan.warnings += [text for _, forms, text in earlier_records(plan.items.values(), site.references or {},
-                                                                 site.sources) if forms]
+    plan.notes += [text for _, forms, text in earlier_records(plan.items.values(), site.references or {},
+                                                              site.sources) if forms]
     return plan
 
 
@@ -375,7 +373,8 @@ def _check_records(plan: Plan, installed: Installed, site: Site) -> None:
     """No record that can be opened now may become unreadable."""
     lost = installed.openable() - openable(plan.items.values())
     if site.references is not None:
-        lost &= site.references.keys()
+        # CARLOS reads what an earlier test version wrote without its release.
+        lost &= {digest for digest, entry in site.references.items() if not entry.earlier}
     if lost:
         raise FormsError("after this change nothing could open the records of "
                          + ", ".join(sorted(lost)) + ". The active release was allowed to present them; "

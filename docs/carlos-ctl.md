@@ -375,13 +375,12 @@ includes them in its file backup. `backup verify` fails when it does not and sav
 records need them. After a restore, `forms status` names every release that a
 restored record needs and that is not installed.
 
-CARLOS had native forms before these packages, and their records are in the same
-tables. Their files are not in a generation but in the directory that
+Earlier test versions of CARLOS had native forms before these packages, and their
+records are in the same tables. Their files are not in a generation but in the directory that
 `structured_forms_root` names and in `<that directory>.archive`. `backup verify`
 looks for them there, and does not blame a backup for a release that this host does
-not have. `forms status` counts such records in a note. If an active form took over
-their table, that is a problem instead: the form lists the records in the chart, but
-opens them only after it was reviewed for that and installed with `--opens`.
+not have. `forms status` counts such records in a note. A form that stands for their
+table opens them through its columns, so they need neither that release nor `--opens`.
 
 `import-o19` and `db-baseline` refuse a database that already holds saved native
 forms: their patient numbers belong to the patients of another database.
