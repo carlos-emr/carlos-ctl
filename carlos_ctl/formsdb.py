@@ -229,8 +229,10 @@ def slow_tables(database: Database, known: Iterable[Source], tables: Dict[str, s
     that it finds an index for that; an import can bring another one later."""
     wanted = {(source.relations["record"]["table"], source.relations["record"].get("patient")) for source in known}
     indexed = database.indexed()
-    return [f"the form table {table} has no index on {patient}, so every chart opens more slowly. To add one: ALTER TABLE "
-            f"{quoted(table)} ADD INDEX idx_native_form_patient ({quoted(patient)})" for table, patient in
+    # Some of these tables have a zero date as a default, which the usual mode of a server refuses in any ALTER.
+    return [f"the form table {table} has no index on {patient}, so every chart opens more slowly. To add one: "
+            f"SET STATEMENT sql_mode='ALLOW_INVALID_DATES' FOR ALTER TABLE {quoted(table)} "
+            f"ADD INDEX idx_native_form_patient ({quoted(patient)})" for table, patient in
             sorted((table, patient) for table, patient in wanted if patient and table in tables)
             if (table, patient.lower()) not in indexed]
 

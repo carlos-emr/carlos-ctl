@@ -176,6 +176,7 @@ class FormsMariadbTest(FormsTestCase):
         # Another order of the columns does not find the forms of a patient.
         self.schema.sql("ALTER TABLE formFakeHistory DROP INDEX fake, ADD INDEX fake (provider_no, Demographic_No), "
                         "MODIFY formCreated DATETIME; SET sql_mode=''; "
+                        "ALTER TABLE formFakeHistory MODIFY formEdited TIMESTAMP NOT NULL DEFAULT '0000-00-00 00:00:00'; "
                         "UPDATE formFakeHistory SET formCreated = '0000-00-00' WHERE ID = 1")
         output = self.ok("status")
         self.assertIn("note: the form table formFakeHistory has no index on demographic_no", output)
@@ -183,7 +184,7 @@ class FormsMariadbTest(FormsTestCase):
         self.assertEqual([kind for kind, _ in forms.check_lines()], ["ok", "note"])
         self.assertIn("formFakeHistory has no index", self.ok("install", self.package(), "--dry-run"))
         self.assertIn("formFakeHistory has no index", self.install(self.package()))
-        statement = output[output.index("ALTER TABLE"):].splitlines()[0]
+        statement = output[output.index("SET STATEMENT"):].splitlines()[0]
         self.schema.sql("SET sql_mode='STRICT_ALL_TABLES,NO_ZERO_DATE,NO_ZERO_IN_DATE'; " + statement)
         self.assertNotIn("ALTER TABLE", self.ok("status"))
 
