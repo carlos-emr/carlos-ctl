@@ -230,8 +230,8 @@ class Root:
                 if (info.st_gid, stat.S_IMODE(info.st_mode)) != (gid, _DIRECTORY):
                     os.chown(path, uid, gid)
                     os.chmod(path, _DIRECTORY)
-                    _sync_directory(path)
-                    _sync_directory(os.path.dirname(path))
+                    sync_directory(path)
+                    sync_directory(os.path.dirname(path))
             except OSError as exc:
                 raise FormsError(f"cannot prepare {path}: {exc.strerror}") from None
 
@@ -247,7 +247,7 @@ class Root:
         try:
             fill(staging, policy, inventory, packages, owner())
             os.rename(staging, self.generation(name))
-            _sync_directory(self._at("generations"))
+            sync_directory(self._at("generations"))
         except OSError as exc:
             shutil.rmtree(staging, ignore_errors=True)
             raise FormsError(f"cannot write the new generation: {exc.strerror}. "
@@ -297,7 +297,7 @@ class Root:
             os.unlink(temporary)
         _write(temporary, [data], owner())
         os.rename(temporary, self._at(file))
-        _sync_directory(self.path)
+        sync_directory(self.path)
 
     def delete(self, name: str) -> None:
         """Remove a generation that is not in use. Never leaves half of one under its name."""
@@ -306,7 +306,7 @@ class Root:
         hidden = self._at("generations", _DELETED + name)
         try:
             os.rename(self.generation(name), hidden)
-            _sync_directory(self._at("generations"))
+            sync_directory(self._at("generations"))
             shutil.rmtree(hidden)
         except OSError as exc:
             raise FormsError(f"cannot delete generation {name}: {exc.strerror}") from None
@@ -376,7 +376,7 @@ def fill(directory: str, policy: dict, inventory: dict, packages: Iterable[Tuple
     for parent in reversed(made):
         os.chown(parent, *owned_by)
         os.chmod(parent, _DIRECTORY)
-        _sync_directory(parent)
+        sync_directory(parent)
 
 
 def _write(path: str, blocks: Iterable[bytes], owned_by: Tuple[int, int]) -> None:
@@ -390,7 +390,7 @@ def _write(path: str, blocks: Iterable[bytes], owned_by: Tuple[int, int]) -> Non
         os.fsync(out.fileno())
 
 
-def _sync_directory(path: str) -> None:
+def sync_directory(path: str) -> None:
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         os.fsync(fd)

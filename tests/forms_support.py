@@ -79,39 +79,7 @@ class FakeApplication:
         return verdict
 
 
-class FormsTestCase(unittest.TestCase):
-    """Runs `carlos-ctl forms` on a private root as an ordinary user, without Java and without a database."""
-
-    def setUp(self):
-        self.temporary = tempfile.mkdtemp(prefix="forms-test-")
-        self.addCleanup(shutil.rmtree, self.temporary, True)
-        self.path = os.path.join(self.temporary, "native-forms")
-        self.schemas = formsjson.Schemas(SPECIFICATION)
-        self.application = FakeApplication()
-        self.references = {}
-        self.sources = {}
-        me = (os.geteuid(), os.getegid())
-        for target, name, value in (
-                (formsroot, "configured_root", lambda: self.path),
-                (formsroot, "owner", lambda: me),
-                (formsjson.Schemas, "__init__", _schemas_at(SPECIFICATION)),
-                (formsverifier, "verify", self.application),
-                (formsverifier, "available", lambda: True),
-                (forms, "need_root", lambda verb: None),
-                (dbops, "db_root_ok", lambda: self.references is not None),
-                (formsdb, "Database", lambda: object()),
-                (formsdb, "references", lambda database: self.references),
-                (formsdb, "sources", lambda database: self.sources)):
-            patch = mock.patch.object(target, name, value)
-            patch.start()
-            self.addCleanup(patch.stop)
-
-    @property
-    def root(self):
-        return formsroot.Root()
-
-    def package(self, *arguments, **options):
-        return make_package(self.temporary, *arguments, **options)
+class CommandTestCase(unittest.TestCase):
 
     def forms(self, *argv):
         """Run a command. Returns the exit status; the output is in self.output."""
@@ -135,7 +103,44 @@ class FormsTestCase(unittest.TestCase):
         self.assertIn(says, self.output)
         return self.output
 
-    def install(self, *packages, **_):
+
+class FormsTestCase(CommandTestCase):
+    """Runs `carlos-ctl forms` on a private root as an ordinary user, without Java and without a database."""
+
+    def setUp(self):
+        self.temporary = tempfile.mkdtemp(prefix="forms-test-")
+        self.addCleanup(shutil.rmtree, self.temporary, True)
+        self.path = os.path.join(self.temporary, "native-forms")
+        self.schemas = formsjson.Schemas(SPECIFICATION)
+        self.application = FakeApplication()
+        me = (os.geteuid(), os.getegid())
+        for target, name, value in (
+                (formsroot, "configured_root", lambda: self.path),
+                (formsroot, "owner", lambda: me),
+                (formsjson.Schemas, "__init__", _schemas_at(SPECIFICATION)),
+                (formsverifier, "verify", self.application),
+                (formsverifier, "available", lambda: True),
+                (forms, "need_root", lambda verb: None), *self.database_patches()):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def database_patches(self):
+        """Without MariaDB: a test sets what the database would answer. None means it does not answer."""
+        self.references, self.sources = {}, {}
+        return [(dbops, "db_root_ok", lambda: self.references is not None),
+                (formsdb, "Database", lambda: object()),
+                (formsdb, "references", lambda database: self.references),
+                (formsdb, "sources", lambda database: self.sources)]
+
+    @property
+    def root(self):
+        return formsroot.Root()
+
+    def package(self, *arguments, **options):
+        return make_package(self.temporary, *arguments, **options)
+
+    def install(self, *packages):
         return self.ok("install", *packages, "--yes")
 
     def saved(self, directory, records=1, form="fake-visit", release="1.0.0"):

@@ -12,7 +12,7 @@ table of this schema, and is quoted only then.
 
 import json
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from . import config, dbops, util
 from .formsjson import FormsError, matches
@@ -48,11 +48,11 @@ class Database:
 
     def __init__(self, schema: Optional[str] = None, client=None):
         self.schema = schema or config.load().db_name
-        self._client = client or dbops.db_root
+        self.client = client or dbops.db_root
         self._columns: Dict[str, Dict[str, dict]] = {}
 
     def execute(self, sql: str) -> str:
-        cp = self._client(["-N", "-B", "--raw", "--default-character-set=utf8mb4", self.schema],
+        cp = self.client(["-N", "-B", "--raw", "--default-character-set=utf8mb4", self.schema],
                           input="SET SESSION time_zone='+00:00', sql_mode='STRICT_ALL_TABLES';\n" + sql,
                           capture_output=True)
         if cp.returncode != 0:
@@ -169,6 +169,39 @@ def sources(database: Database) -> Dict[str, Source]:
         result[key] = Source(key, label, json.loads(relations), write, listed, counts, origin, json.loads(names),
                              json.loads(access), high, following)
     return result
+
+
+def engine_records(query, schema: str) -> List[str]:
+    """Rows of the form engine, for a command that is about to put another clinic's records here.
+
+    A saved form belongs to a patient number, and in the copied database that
+    number is another person. query is the caller's own: SQL in, rows out.
+    """
+    present = _present(query, schema)
+    found = []
+    for table in RECORD_TABLES:
+        count = int(query(f"SELECT COUNT(*) FROM {quoted(schema)}.{quoted(table)}")[0][0]) if table in present else 0
+        if count:
+            found.append(f"{table}: {count} row(s), expected 0 (saved CARLOS forms)")
+    return found
+
+
+def import_problems(query, schema: str) -> List[str]:
+    """After an import: nothing was saved meanwhile, and every historical source still has its tables."""
+    present = _present(query, schema)
+    problems = engine_records(query, schema)
+    if SOURCE_TABLE in present:
+        for key, tables in query("SELECT source_key, JSON_COMPACT(JSON_EXTRACT(relations, '$.*.table')) FROM "
+                                 f"{quoted(schema)}.{SOURCE_TABLE} ORDER BY source_key"):
+            missing = sorted(set(json.loads(tables)) - present)
+            if missing:
+                problems.append(f"historical form source {key} names missing tables: {', '.join(missing)}")
+    return problems
+
+
+def _present(query, schema: str) -> Set[str]:
+    return {row[0] for row in query("SELECT TABLE_NAME FROM information_schema.TABLES "
+                                    f"WHERE TABLE_SCHEMA = {literal(schema)}")}
 
 
 def relation_problems(database: Database, source: Source, tables: Dict[str, str]) -> List[str]:
