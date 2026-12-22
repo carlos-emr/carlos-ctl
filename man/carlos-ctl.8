@@ -317,14 +317,22 @@ and whether the installed CARLOS can use them.
 .TP
 .BR "forms install" " [\fIoptions\fR] \fIdirectory\fR|\fIarchive\fR..."
 Install or update forms. The release that is replaced stays installed for the
-records that were saved with it.
+records that were saved with it. A historical source that does not match the
+database stops the installation. If MariaDB does not answer, this is reported as
+not checked, and a dry run ends with exit status 3.
 .B \-\-grant\-source
 .I key
 lets the package read and use a historical source;
+.B \-\-grant\-setting
+.I name
+lets it read a setting of the site or of the user;
 .B \-\-grant\-address
 .I path
-lets it answer this address of CARLOS instead of the page that is there; without
-these two options the command names what the package asks for and stops;
+lets it answer this address of CARLOS instead of the page that is there;
+.B \-\-grant\-name
+.I name
+opens it for this original form name or form class; without these four options the
+command names what the package asks for and stops;
 .B \-\-required
 refuses a later removal;
 .B \-\-history

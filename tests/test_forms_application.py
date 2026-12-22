@@ -9,7 +9,7 @@ and CARLOS_TEST_JAVA to a java program of the version that it needs.
 import glob
 import json
 import os
-import re
+import shlex
 import shutil
 import unittest
 from unittest import mock
@@ -55,9 +55,7 @@ class ApplicationTest(FormsTestCase):
         self.assertIn("asks for the source fakeShapes, which this site does not know",
                       self.ok("verify", *self.samples()))
         self.refused("install", *self.samples(), "--yes", says="fakeShapes")
-        # The command names every option that it needs.
-        grants = re.findall(r"--grant-(?:source|address) \S+", self.output)
-        grants = [part for grant in grants for part in grant.split()]
+        grants = self.named_options()
         self.refused("install", *self.samples(), *grants, "--yes", says="this site does not have")
         self.ok("inventory", "apply", inventory, "--yes")
         self.ok("install", *self.samples(), *grants, "--yes")
@@ -71,8 +69,7 @@ class ApplicationTest(FormsTestCase):
         self.ok("inventory", "apply", os.path.join(SAMPLES, "inventory.json"), "--yes")
         sample = next(path for path in self.samples() if "\"aliases\"" in self.registration(path))
         self.refused("install", sample, "--yes", says="--grant-address")
-        grants = re.findall(r"--grant-(?:source|address) \S+", self.output)
-        self.ok("install", sample, *[part for grant in grants for part in grant.split()], "--yes")
+        self.ok("install", sample, *self.named_options(), "--yes")
         generation = os.path.join(self.path, "generations", self.root.current())
         policy = os.path.join(generation, "policy.json")
         with open(policy, encoding="utf-8") as fh:
@@ -84,6 +81,10 @@ class ApplicationTest(FormsTestCase):
         (state, detail), = verdict.packages.values()
         self.assertEqual(state, "NOT_APPROVED")
         self.assertIn(address, detail)
+
+    def named_options(self):
+        """The command ends its refusal with every option that it needs."""
+        return shlex.split(self.output.splitlines()[-1])
 
     @staticmethod
     def registration(sample):

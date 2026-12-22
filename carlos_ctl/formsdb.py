@@ -10,6 +10,7 @@ package: it comes from the site inventory, must be the exact name of a base
 table of this schema, and is quoted only then.
 """
 
+import itertools
 import json
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -90,10 +91,10 @@ class Database:
         if not wanted:
             return
         self._columns.update({table: {} for table in wanted})
-        for table, name, kind in self.rows(
-                ["TABLE_NAME", "COLUMN_NAME", "DATA_TYPE"], "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = "
+        for table, name, kind, extra in self.rows(
+                ["TABLE_NAME", "COLUMN_NAME", "DATA_TYPE", "EXTRA"], "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = "
                 f"DATABASE() AND BINARY TABLE_NAME IN ({', '.join('BINARY ' + literal(table) for table in wanted)})"):
-            self._columns[table][name] = {"type": kind.lower()}
+            self._columns[table][name] = {"type": kind.lower(), "automatic": "auto_increment" in extra.lower()}
 
 
 # --- releases that saved records need ----------------------------------------
@@ -199,7 +200,7 @@ def import_problems(query, schema: str) -> List[str]:
     problems = engine_records(query, schema)
     if SOURCE_TABLE in present:
         for key, tables in query("SELECT source_key, IFNULL(JSON_COMPACT(JSON_EXTRACT(relations, '$.*.table')), '[]') FROM "
-                                 f"{quoted(schema)}.{SOURCE_TABLE} ORDER BY source_key"):
+                                 f"{quoted(schema)}.{SOURCE_TABLE} WHERE listed <> 'suppressed' ORDER BY source_key"):
             missing = sorted(set(json.loads(tables)) - present)
             if missing:
                 problems.append(f"historical form source {key} names missing tables: {', '.join(missing)}")
@@ -209,6 +210,12 @@ def import_problems(query, schema: str) -> List[str]:
 def _present(query, schema: str) -> Set[str]:
     return {row[0] for row in query("SELECT TABLE_NAME FROM information_schema.TABLES "
                                     f"WHERE TABLE_SCHEMA = {literal(schema)}")}
+
+
+def is_reserved(source: Source, tables: Dict[str, str]) -> bool:
+    """A migration registers some removed forms before an import may bring their
+    table, so that the chart does not list them then. Without the table there is nothing to read."""
+    return source.listed == "suppressed" and source.relations["record"]["table"] not in tables
 
 
 def relation_problems(database: Database, source: Source, tables: Dict[str, str]) -> List[str]:
@@ -261,6 +268,8 @@ class InventoryPlan:
     changed: List[Tuple[Source, List[str]]] = field(default_factory=list)
     unchanged: List[str] = field(default_factory=list)
     skipped: List[str] = field(default_factory=list)
+    #: Entries that name a table by another key than the database does, and the key to use.
+    renamed: Dict[str, str] = field(default_factory=dict)
     problems: List[str] = field(default_factory=list)
 
     def frozen_now(self, known: Dict[str, Source]) -> List[Source]:
@@ -292,7 +301,7 @@ def plan_inventory(database: Database, document: dict, province: str) -> Invento
             plan.skipped.append(key)
             continue
         old = known.get(key)
-        new = Source(key=key, label=item["label"], relations=item["relations"],
+        new = Source(key=key, label=item["label"], relations=_merged(database, old, item["relations"]),
                      write=item.get("write", old.write if old else "none"),
                      listed=item.get("listed", old.listed if old else "listed"),
                      counts=item.get("counts", old.counts if old else "revisions"),
@@ -322,21 +331,51 @@ def plan_inventory(database: Database, document: dict, province: str) -> Invento
             plan.changed.append((new, members))
         else:
             plan.unchanged.append(key)
-    plan.problems.extend(_shared_relations(result, listed))
+    _check_keys(plan, known, result, listed)
     return plan
 
 
-def _shared_relations(all_sources: Dict[str, Source], listed: set) -> List[str]:
-    """Two sources with the same rows would show every record twice."""
-    seen: Dict[Tuple[str, str], str] = {}
-    problems = []
-    for key, source in sorted(all_sources.items()):
-        relation = source.relations["record"]
-        rows = (relation["table"], json.dumps(relation.get("match", {}), sort_keys=True))
-        other = seen.setdefault(rows, key)
-        if other != key and {other, key} & listed:
-            problems.append(f"{key} and {other} both describe the records in {relation['table']}; use one key")
-    return problems
+def _merged(database: Database, old: Optional[Source], given: Dict[str, dict]) -> Dict[str, dict]:
+    """A given role replaces the stored one. Columns of the records that the file
+    leaves out keep their stored name, or come from the table itself."""
+    relations = {role: dict(relation) for role, relation in (old.relations if old else {}).items()}
+    for role, relation in given.items():
+        relation = dict(relation)
+        if role == "record":
+            stored = relations.get(role, {})
+            relation = {**{name: value for name, value in stored.items() if name != "match"}, **relation}
+            for name, column in database.columns(relation["table"]).items():
+                if column["automatic"]:
+                    relation.setdefault("id", name)
+                if name.lower() == "demographic_no":
+                    relation.setdefault("patient", name)
+        relations[role] = relation
+    return relations
+
+
+def _check_keys(plan: InventoryPlan, known: Dict[str, Source], result: Dict[str, Source], listed: set) -> None:
+    """Two sources with the same rows would show every record twice, and CARLOS
+    refuses the second. The key of an existing table is the one that the database has, and that is its name."""
+    tables: Dict[str, List[Source]] = {}
+    for _, source in sorted(result.items()):
+        tables.setdefault(source.relations["record"]["table"], []).append(source)
+    for table, group in tables.items():
+        for pair in itertools.combinations(group, 2):
+            keys = {source.key for source in pair}
+            if not keys & listed or _are_apart(*(source.relations["record"].get("match", {}) for source in pair)):
+                continue
+            registered = keys & known.keys()
+            right = table if table in (registered or keys) or not registered else min(registered)
+            for key in sorted(keys - {right}):
+                plan.renamed[key] = right
+                plan.problems.append(f"{key}: the records in the table {table} "
+                                     + (f"are registered as {right}" if registered else "have two entries")
+                                     + f"; use the key {right}")
+
+
+def _are_apart(one: dict, other: dict) -> bool:
+    """Whether no row can have the fixed columns of both."""
+    return any(str(one[column]) != str(other[column]) for column in one.keys() & other.keys())
 
 
 def apply_inventory(database: Database, plan: InventoryPlan) -> None:

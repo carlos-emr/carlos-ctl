@@ -52,8 +52,11 @@ class Package:
     operations: Tuple[str, ...]
     #: Historical sources that the package asks for, and the one it stores records in or continues.
     sources: Tuple[str, ...]
-    #: Addresses of CARLOS that the form wants to answer instead of the page that is there.
+    #: What the form wants to take over: addresses of CARLOS, and names under which screens call a form.
     addresses: Tuple[str, ...]
+    names: Tuple[str, ...]
+    #: Settings of the site and of the signed-in user that it reads.
+    settings: Tuple[str, ...]
     stores_in: Optional[str]
     backend: str
     size: int
@@ -107,15 +110,20 @@ def load(directory: str, schemas: formsjson.Schemas, expected: Optional[str] = N
         if data is not None:
             parts[name] = formsjson.parse(data, name)
     storage = _member(parts.get("assets/storage.json"), "", dict)
-    sources, addresses = _sources(parts), _addresses(parts.get(_REGISTRATION))
+    aliases = _member(parts.get(_REGISTRATION), "aliases", dict)
+    sources, addresses, names = _sources(parts), _addresses(aliases), _names(aliases)
     for definition, values in (("id", sources), ("address", addresses)):
         for value in values:
             schemas.check(value, "common", f"{directory}: {value!a}", definition)
+    for name in names:
+        if formsjson.printable(name) != name:
+            raise FormsError(f"{directory}: the name {name!a} has a character that cannot be shown")
     stores_in = _member(storage, "source", str) or _member(storage, "continues", str) or None
     return Package(path=directory, id=manifest["id"], release=manifest["release"], edition=manifest["edition"],
                    title=formsjson.printable(manifest["title"]), language=manifest["language"], digest=digest,
                    operations=tuple(sorted(manifest["requires"]["operations"])),
-                   sources=sources, addresses=addresses, stores_in=stores_in,
+                   sources=sources, addresses=addresses, names=names,
+                   settings=tuple(sorted(manifest["requires"].get("settings", ()))), stores_in=stores_in,
                    backend=_member(storage, "backend", str), size=total, files={**listed, MANIFEST: digest})
 
 
@@ -139,10 +147,15 @@ def _sources(parts: Dict[str, object]) -> Tuple[str, ...]:
     return tuple(sorted({key for key in wanted if isinstance(key, str) and key}))
 
 
-def _addresses(registration) -> Tuple[str, ...]:
+def _addresses(aliases: dict) -> Tuple[str, ...]:
     """The original addresses of the form. An alternate presentation answers none of its own."""
-    paths = _member(_member(registration, "aliases", dict), "paths", list)
-    return tuple(sorted({_member(alias, "path", str) for alias in paths} - {""}))
+    return tuple(sorted({_member(alias, "path", str) for alias in _member(aliases, "paths", list)} - {""}))
+
+
+def _names(aliases: dict) -> Tuple[str, ...]:
+    """The original names of the form and its form classes."""
+    names = _member(aliases, "names", list) + _member(aliases, "classes", list)
+    return tuple(sorted({name for name in names if isinstance(name, str) and name}))
 
 
 def _member(value, key: str, kind: type):

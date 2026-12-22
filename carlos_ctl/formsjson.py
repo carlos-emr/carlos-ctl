@@ -207,6 +207,10 @@ class Schemas:
             for index, item in enumerate(value):
                 yield from self._faults(item, rule, document, f"{at}/{index}")
 
+    def _minItems(self, value, rule, rules, document, at):
+        if isinstance(value, list) and len(value) < rule:
+            yield at, f"has fewer than {rule} entries"
+
     def _maxItems(self, value, rule, rules, document, at):
         if isinstance(value, list) and len(value) > rule:
             yield at, f"has more than {rule} entries"

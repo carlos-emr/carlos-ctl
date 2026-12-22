@@ -14,7 +14,7 @@ import json
 import os
 import re
 import tempfile
-from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Callable, Collection, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from . import config, dbops, formsdb, formspackage, formsplan, formsroot, formsverifier, provision, util
 from .formsjson import FormsError, Schemas, matches, parse
@@ -135,6 +135,8 @@ def _show(plan: Plan, installed: Installed) -> None:
     log(f"generation in use: {installed.name or 'none'}")
     for line in plan.lines:
         print(line)
+    for text in plan.unchecked:
+        warn(f"not checked: {text}")
     kept = sum(item["state"] == "history" for item in plan.items.values())
     if kept:
         print(f"  {kept} earlier release{'s stay' if kept > 1 else ' stays'} installed for saved records")
@@ -157,6 +159,9 @@ def _carry_out(root: formsroot.Root, installed: Installed, plan: Plan, action: s
     if options.dry_run:
         with formsroot.candidate(pairs, plan.inventory, root.schemas) as directory:
             _judge(directory, plan, installed, root, lenient)
+        if plan.unchecked:
+            log("dry run: nothing was changed, and not everything was checked")
+            return INCOMPLETE
         log("dry run: the change passed every check and nothing was changed")
         return 0
     if not _confirmed(options):
@@ -195,10 +200,28 @@ def _change(options) -> Iterator[formsroot.Root]:
 def _install(options) -> int:
     with _change(options) as root, _opened(options.package, root.schemas) as packages:
         installed = Installed.load(root)
-        request = formsplan.Request(packages, set(options.grant_source), set(options.grant_address), tuple(options.opens),
-                                    options.required, options.history, options.unrevoke)
-        plan = formsplan.install(installed, request, _site(installed, _database()))
+        request = formsplan.Request(
+            packages, {grant.member: set(getattr(options, grant.member)) for grant in formsplan.GRANTS},
+            tuple(options.opens), options.required, options.history, options.unrevoke)
+        database = _database()
+        site = _site(installed, database)
+        plan = formsplan.install(installed, request, site)
+        _compare_inventory(plan, database, site)
         return _carry_out(root, installed, plan, "install", options)
+
+
+def _compare_inventory(plan: Plan, database: Optional[formsdb.Database], site: Site) -> None:
+    """Refuse a generation whose inventory CARLOS would refuse. The form of such
+    a source would answer with an error as soon as a clinician opens it."""
+    if database is None or site.references is None:
+        plan.unchecked.append("whether the historical sources match the database, because it did not answer")
+    elif plan.inventory["sources"]:
+        problems = formsdb.plan_inventory(database, plan.inventory, site.province).problems
+        if problems:
+            raise FormsError("the historical sources of this site do not match the database:\n"
+                             + "\n".join(f"  {text}" for text in problems)
+                             + "\nCorrect them with 'carlos-ctl forms inventory apply FILE'. A package that names "
+                             "another key needs a corrected release.")
 
 
 def _remove(options) -> int:
@@ -253,12 +276,16 @@ def _verify(options) -> int:
         if database is not None:
             known |= set(formsdb.sources(database))
         unknown = sorted({key for package in packages for key in package.sources} - known)
+        lacks = "which this site does not know"
+        if database is None:
+            lacks = "not checked, because the database did not answer"
         # A package is judged by itself. That this site lacks a source is said beside the source.
         inventory = {**inventory, "sources": [*inventory["sources"], *(
             {"key": key, "label": key, "relations": {"record": {"table": "unknown"}}} for key in unknown)]}
         pairs = [({"id": package.id, "release": package.release, "manifest": package.digest, "path": package.directory,
-                   "state": "active", "sources": list(package.sources), "addresses": list(package.addresses),
-                   "operations": list(package.operations)}, package) for package in packages]
+                   "state": "active", "operations": list(package.operations),
+                   **{grant.member: list(getattr(package, grant.member)) for grant in formsplan.GRANTS}}, package)
+                 for package in packages]
         with formsroot.candidate(pairs, inventory, root.schemas) as directory:
             verdict = formsverifier.verify(directory)
         for text in verdict.problems:
@@ -272,9 +299,9 @@ def _verify(options) -> int:
             for grant in formsplan.GRANTS:
                 here = None if items is None else formsplan.granted(items, package, grant.member)
                 for value in getattr(package, grant.member):
-                    remark = (", which this site does not know" if grant.member == "sources" and value in unknown else
-                              f", not granted here yet ({grant.option} {value})" if here is not None and value not in here
-                              else "")
+                    remark = (f", {lacks}" if grant.member == "sources" and value in unknown else
+                              f", not granted here yet ({grant.argument(value)})"
+                              if here is not None and value not in here else "")
                     print(f"  asks for the {grant.name} {value}{remark}")
             for value in package.operations:
                 print(f"  uses the operation {value}")
@@ -379,9 +406,9 @@ def _read_inventory(path: str, schemas: Schemas) -> dict:
     return document
 
 
-def merged_inventory(old: dict, new: dict) -> dict:
-    """The installed inventory with the entries of a file. Nothing disappears from it."""
-    items = {item["key"]: item for item in old["sources"]}
+def merged_inventory(old: dict, new: dict, wrong: Collection[str] = ()) -> dict:
+    """The installed inventory with the entries of a file. Only entries with a `wrong` key disappear from it."""
+    items = {item["key"]: item for item in old["sources"] if item["key"] not in wrong}
     for item in new["sources"]:
         known = items.get(item["key"], {})
         items[item["key"]] = {**known, **item}
@@ -424,7 +451,11 @@ def _apply_inventory(options) -> int:
                                  f"{source.relations['record']['table']} again, later revisions go to CARLOS")
             plan.warnings += [f"{package.id} keeps its records there and stops working until a release that "
                               "continues the source is installed" for package in _writers(installed, source.key)]
-        inventory = merged_inventory(installed.inventory, document)
+        wrong = {key: right for key, right in
+                 formsdb.plan_inventory(database, installed.inventory, province).renamed.items() if key not in known}
+        for key, right in wrong.items():
+            plan.say("drop", key, f"the database has these records as {right}")
+        inventory = merged_inventory(installed.inventory, document, wrong)
         writes = bool(change.new or change.changed)
         plan.changed = writes or inventory != installed.inventory
         plan.inventory = inventory
@@ -519,6 +550,8 @@ def _report_sources(result: dict, installed: Installed, database: formsdb.Databa
             for key in item.get("sources", ()):
                 users.setdefault(key, []).append(item["id"])
     for key, source in sources.items():
+        if formsdb.is_reserved(source, tables):
+            continue
         faults = formsdb.relation_problems(database, source, tables)
         entry = {"key": key, "label": source.label, "write": source.write, "listed": source.listed,
                  "forms": sorted(users.get(key, ())), "problems": faults}
@@ -529,6 +562,9 @@ def _report_sources(result: dict, installed: Installed, database: formsdb.Databa
                               f"{source.relations['record']['table']} after it was frozen")
         result["problems"] += faults
         result["sources"].append(entry)
+    if installed.inventory["sources"] and formsdb.SOURCE_TABLE in tables:
+        found = formsdb.plan_inventory(database, installed.inventory, config.load().schema_province).problems
+        result["problems"] += [text for text in found if text not in result["problems"]]
 
 
 def _status(options) -> int:
@@ -651,10 +687,9 @@ def _parser() -> argparse.ArgumentParser:
     verify.add_argument("package", nargs="+", metavar="DIR|ARCHIVE")
     install = command(commands, "install", _install, "install or update forms in a new generation", changes=True)
     install.add_argument("package", nargs="+", metavar="DIR|ARCHIVE")
-    install.add_argument("--grant-source", action="append", default=[], metavar="KEY",
-                         help="let the package read and use this historical source; repeat for more")
-    install.add_argument("--grant-address", action="append", default=[], metavar="PATH",
-                         help="let the package answer this address of CARLOS; repeat for more")
+    for grant in formsplan.GRANTS:
+        install.add_argument(grant.option, action="append", default=[], dest=grant.member, metavar=grant.name.upper(),
+                             help=f"{grant.help}; repeat for more")
     install.add_argument("--required", action="store_true", help="refuse a later removal")
     install.add_argument("--history", action="store_true", help="only for records that were saved with this release")
     install.add_argument("--opens", action="append", default=[], type=_digest, metavar="SHA256",

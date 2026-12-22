@@ -22,7 +22,7 @@ if not os.path.isdir(SPECIFICATION):
 
 
 def make_package(parent, form="fake-visit", release="1.0.0", *, title="FAKE visit", storage=None, behaviour=None,
-                 registration=None, operations=(), extra=None, name=None, manifest=None):
+                 registration=None, operations=(), settings=(), extra=None, name=None, manifest=None):
     """Write a small package and return its directory. `manifest` replaces members of the manifest."""
     directory = os.path.join(parent, name or f"{form}-{release}")
     files = {"LICENSE.md": b"FAKE licence\n",
@@ -35,7 +35,8 @@ def make_package(parent, form="fake-visit", release="1.0.0", *, title="FAKE visi
     files.update(extra or {})
     content = {"format": 1, "specification": "1.0.0", "id": form, "edition": "2026", "release": release,
                "title": title, "language": "en", "region": "CA", "license": "FAKE",
-               "questionnaire": "assets/questionnaire.json", "requires": {"operations": sorted(operations)},
+               "questionnaire": "assets/questionnaire.json",
+               "requires": {"operations": sorted(operations), **({"settings": sorted(settings)} if settings else {})},
                "sha256": {path: hashlib.sha256(data).hexdigest() for path, data in files.items()}}
     content.update(manifest or {})
     files["manifest.json"] = formsjson.dump(content)
@@ -52,9 +53,9 @@ def digest_of(directory):
         return hashlib.sha256(fh.read()).hexdigest()
 
 
-def addresses(*paths):
-    """A registration that claims these addresses."""
-    return {"format": 1, "aliases": {"paths": [{"path": path} for path in paths]}}
+def aliases(*paths, **members):
+    """A registration that claims these addresses, and names or classes."""
+    return {"format": 1, "aliases": {"paths": [{"path": path} for path in paths], **members}}
 
 
 def source(key="fakeHistory", table="formFakeHistory", **members):
@@ -64,7 +65,7 @@ def source(key="fakeHistory", table="formFakeHistory", **members):
 
 class FakeApplication:
     """Answers like the application: every package is good unless `refuse` names it by id,
-    or it claims an address that the policy does not grant."""
+    or it claims something that the policy does not grant."""
 
     def __init__(self):
         self.refuse, self.problems, self.asked, self.unavailable = {}, [], [], None
@@ -79,8 +80,8 @@ class FakeApplication:
         verdict = formsverifier.Verdict(problems=list(self.problems))
         for item in policy["packages"]:
             assert os.path.isfile(os.path.join(generation, item["path"], "manifest.json"))
-            if item["state"] != "revoked" and set(self._claimed(generation, item)) - set(item.get("addresses", ())):
-                verdict.packages[item["manifest"]] = ("NOT_APPROVED", "The site has not granted the addresses")
+            if any(set(claimed) - set(item.get(member, ())) for member, claimed in self._claims(generation, item).items()):
+                verdict.packages[item["manifest"]] = ("NOT_APPROVED", "The site has not granted something")
                 continue
             key = next((key for key in (item["manifest"], item["id"]) if key in self.refuse), None)
             verdict.packages[item["manifest"]] = self.refuse[key] if key else (
@@ -88,25 +89,41 @@ class FakeApplication:
         return verdict
 
     @staticmethod
-    def _claimed(generation, item):
-        try:
-            with open(os.path.join(generation, item["path"], "assets", "registration.json"), "rb") as fh:
-                return [alias["path"] for alias in json.load(fh).get("aliases", {}).get("paths", ())]
-        except FileNotFoundError:
-            return []
+    def _claims(generation, item):
+        if item["state"] == "revoked":
+            return {}
+        with open(os.path.join(generation, item["path"], "manifest.json"), "rb") as fh:
+            claims = {"settings": json.load(fh)["requires"].get("settings", ())}
+        registration = os.path.join(generation, item["path"], "assets", "registration.json")
+        if item["state"] == "active" and os.path.exists(registration):
+            with open(registration, "rb") as fh:
+                found = json.load(fh).get("aliases", {})
+            claims["addresses"] = [alias["path"] for alias in found.get("paths", ())]
+            claims["names"] = [*found.get("names", ()), *found.get("classes", ())]
+        return claims
 
 
-class EmptyDatabase:
-    """A database without tables, for the few questions that no test answers itself."""
+class FakeDatabase:
+    """A schema with the tables that a test names: empty, each with an identifier and a patient column."""
 
-    def __init__(self, schema="carlos"):
-        self.schema = schema
+    def __init__(self, tables, schema="carlos"):
+        self._tables, self.schema = tables, schema
 
     def tables(self):
-        return {}
+        return {formsdb.SOURCE_TABLE: "InnoDB", **dict.fromkeys(self._tables, "InnoDB")}
 
     def read_columns(self, tables):
         pass
+
+    def columns(self, table):
+        return ({"ID": {"type": "int", "automatic": True}, "demographic_no": {"type": "int", "automatic": False}}
+                if table in self._tables else {})
+
+    def rows(self, columns, rest):
+        return [[0] * len(columns)]
+
+    def value(self, expression, rest=""):
+        return 0
 
 
 class CommandTestCase(unittest.TestCase):
@@ -157,9 +174,9 @@ class FormsTestCase(CommandTestCase):
 
     def database_patches(self):
         """Without MariaDB: a test sets what the database would answer. None means it does not answer."""
-        self.references, self.sources = {}, {}
+        self.references, self.sources, self.tables = {}, {}, ["formFakeHistory"]
         return [(dbops, "db_root_ok", lambda: self.references is not None),
-                (formsdb, "Database", EmptyDatabase),
+                (formsdb, "Database", lambda *schema: FakeDatabase(self.tables, *schema)),
                 (formsdb, "references", lambda database: self.references),
                 (formsdb, "sources", lambda database: self.sources)]
 

@@ -51,8 +51,9 @@ class FormsMariadbTest(FormsTestCase):
         self.assertEqual((seeded.write, seeded.names), ("none", ["FAKE history"]))
         output = self.apply(source("formFakeHistory", write="append", names=["FAKE \"other\" name\\"],
                                    access={"require": ["_fake"]}))
-        self.assertIn("changes label, relations, write, access, names", output)
+        self.assertIn("changes label, write, access, names", output)
         stored = self.stored("formFakeHistory")
+        self.assertEqual(stored.relations["record"]["created"], "formCreated")  # what the file leaves out stays
         self.assertEqual((stored.write, stored.access), ("append", {"require": ["_fake"]}))
         self.assertEqual(stored.names, ["FAKE \"other\" name\\", "FAKE history"])
         name = self.root.current()
@@ -73,7 +74,7 @@ class FormsMariadbTest(FormsTestCase):
         self.assertIn("changes identifiers", self.apply(source("formFakeHistory", write="frozen")))
         self.assertEqual(self.stored("formFakeHistory").next_id, 10)
         # After the first continued record it never moves again.
-        self.schema.sql("UPDATE native_form_source SET next_id = 11; "
+        self.schema.sql("UPDATE native_form_source SET next_id = 11 WHERE source_key = 'formFakeHistory'; "
                         "INSERT INTO formFakeHistory (ID, demographic_no) VALUES (20, 1)")
         self.apply(source("formFakeHistory", write="frozen", label="FAKE new label"))
         stored = self.stored("formFakeHistory")
@@ -94,12 +95,15 @@ class FormsMariadbTest(FormsTestCase):
                  "formFakeOld.who is not an integer column"),
                 (source("a", relations={"record": {"table": "formFakeOld"}}), "does not name its id column"),
                 (source("a", "formFakeOld", write="append"), "uses the engine MyISAM, which cannot undo"),
-                (source("a", "formFakeHistory"), "both describe the records in formFakeHistory"),
+                (source("a", "formFakeHistory"), "a: the records in the table formFakeHistory are registered as "
+                                                 "formFakeHistory; use the key formFakeHistory"),
+                (source("a", relations={"record": {**source()["relations"]["record"], "match": {"form_class": "A"}}}),
+                 "use the key formFakeHistory"),
                 (source("formFakeHistory", "formFakeOld"), "never moves to another table")):
             with self.subTest(text):
                 self.refused("inventory", "apply", self.inventory(item), "--yes", says=text)
         self.assertIsNone(self.root.current())
-        self.assertEqual(len(formsdb.sources(self.schema.database())), 1)
+        self.assertNotIn("a", formsdb.sources(self.schema.database()))
 
     def test_hostile_names_never_reach_sql(self):
         for relation in ({"table": "x`; DROP TABLE demographic; --", "id": "ID", "patient": "p"},
@@ -112,15 +116,66 @@ class FormsMariadbTest(FormsTestCase):
         self.assertEqual(self.schema.sql("SELECT COUNT(*) FROM demographic"), [["0"]])
 
     def test_one_table_can_hold_two_sources(self):
-        self.schema.sql("DELETE FROM native_form_source")
-
         def part(key, value):
-            return source(key, relations={"record": {"table": "formFakeHistory", "id": "ID", "patient": "demographic_no",
-                                                     "match": {"form_class": value}}})
+            return source(key, relations={"record": {"table": "formFakeHistory", "match": {"form_class": value}}})
 
-        output = self.apply(part("fakeA", "A"), part("fakeB", "B"))
-        self.assertIn("table formFakeHistory, 2 rows", output)
+        # The key of the table stays with one part. No row can belong to both.
+        output = self.apply(part("formFakeHistory", "A"), part("fakeB", "B"))
+        self.assertIn("formFakeHistory", output)
         self.assertIn("table formFakeHistory, 1 rows", output)
+        self.assertEqual(self.stored("fakeB").relations["record"],
+                         {"table": "formFakeHistory", "id": "ID", "patient": "demographic_no", "match": {"form_class": "B"}})
+        self.refused("inventory", "apply", self.inventory(part("fakeC", "B")), "--yes",
+                     says="fakeC: the records in the table formFakeHistory are registered as fakeB; use the key fakeB")
+
+    # --- the preflight of an installation ------------------------------------------
+
+    def claim(self, key, table="formFakeHistory", **members):
+        """Put an entry into the installed inventory that no command checked."""
+        path = os.path.join(self.root.generation(self.root.current()), "inventory.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"format": 1, "sources": [source(key, table, **members)]}, fh)
+
+    def test_an_installation_compares_every_source_with_the_database(self):
+        self.install(self.package())
+        current, second = self.root.current(), self.package("fake-second")
+        relations = {"record": {"table": "formFakeHistory", "id": "ID", "patient": "patient_no"}}
+        for key, table, members, text in (
+                ("fakeHistory", "formFakeHistory", {},
+                 "fakeHistory: the records in the table formFakeHistory are registered as formFakeHistory; "
+                 "use the key formFakeHistory"),
+                ("formNowhere", "formNowhere", {}, "formNowhere: the table formNowhere (record) does not exist"),
+                ("formFakeHistory", "", {"relations": relations},
+                 "formFakeHistory: formFakeHistory has no column patient_no")):
+            with self.subTest(text):
+                self.claim(key, table, **members)
+                self.refused("install", second, "--dry-run", says=text)
+                self.refused("install", second, "--yes", says=text)
+                self.assertEqual(self.root.current(), current)
+                self.assertEqual(self.forms("status"), forms.PROBLEM)
+                self.assertIn(text, self.output)
+        self.claim("formFakeHistory")
+        self.assertIn("passed every check", self.ok("install", second, "--dry-run"))
+        with mock.patch.object(dbops, "db_root_ok", lambda: False):
+            self.assertEqual(self.forms("install", second, "--dry-run"), forms.INCOMPLETE)
+        self.assertIn("not checked: whether the historical sources match", self.output)
+        self.install(second)
+
+    def test_a_wrong_key_is_corrected_by_an_inventory_with_the_right_one(self):
+        self.install(self.package())
+        self.claim("fakeHistory")
+        output = self.apply(source("formFakeHistory", write="append"))
+        self.assertIn("drop       fakeHistory", output)
+        self.assertEqual([item["key"] for item in self.root.inventory(self.root.current())["sources"]],
+                         ["formFakeHistory"])
+        self.install(self.package("fake-second"))
+
+    def test_a_form_that_was_removed_before_its_table_came(self):
+        """The migration keeps such forms out of the chart, also when an import brings them later."""
+        waiting = [source for source in formsdb.sources(self.schema.database()).values() if source.listed == "suppressed"]
+        self.assertNotEqual(waiting, [])
+        self.ok("status")
+        self.assertEqual(formsdb.import_problems(self.schema.sql, self.schema.name), [])
 
     def test_a_source_of_another_province_is_left_out(self):
         self.assertIn("not for ON", self.apply(source("elsewhere", "formNowhere", provinces=["BC"])))

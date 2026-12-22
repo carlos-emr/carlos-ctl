@@ -9,6 +9,7 @@ never stands for two contents, and nothing is granted that the operator did not
 see.
 """
 
+import shlex
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -22,15 +23,29 @@ from .formspackage import Package
 class Grant:
     """Something that a package can ask for and only the operator can give.
 
-    `member` is its name in the policy, in Package and in Request."""
+    `member` is its name in the policy and in Package."""
     member: str
-    option: str
     name: str
     allows: str
+    help: str
+    #: A release that only opens its saved records answers no address and no name.
+    active_only: bool = False
+
+    @property
+    def option(self) -> str:
+        return f"--grant-{self.name}"
+
+    def argument(self, value: str) -> str:
+        """What to add to the command, for a shell."""
+        return f"{self.option} {shlex.quote(value)}"
 
 
-GRANTS = (Grant("sources", "--grant-source", "source", "may read and use the source"),
-          Grant("addresses", "--grant-address", "address", "answers the address"))
+GRANTS = (Grant("sources", "source", "may read and use the source", "let the package read and use this historical source"),
+          Grant("settings", "setting", "may read the setting", "let the package read this setting of the site or the user"),
+          Grant("addresses", "address", "answers the address", "let the package answer this address of CARLOS",
+                active_only=True),
+          Grant("names", "name", "answers to the name", "open this package for this original form name or form class",
+                active_only=True))
 
 #: An editor that was open when its release was replaced can still save. After
 #: a day no session can hold one, and an unused release may go.
@@ -86,6 +101,7 @@ class Plan:
     packages: Dict[str, Package] = field(default_factory=dict)
     lines: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    unchecked: List[str] = field(default_factory=list)
     changed: bool = False
     content: Optional[str] = None
 
@@ -98,8 +114,8 @@ class Plan:
 class Request:
     """What the operator asked an install for."""
     packages: Sequence[Package]
-    sources: Set[str] = field(default_factory=set)
-    addresses: Set[str] = field(default_factory=set)
+    #: Granted with this command, by member of the policy.
+    grants: Dict[str, Set[str]] = field(default_factory=dict)
     opens: Tuple[str, ...] = ()
     required: bool = False
     history: bool = False
@@ -132,14 +148,15 @@ def install(installed: Installed, request: Request, site: Site) -> Plan:
         plan.packages[package.digest] = package
         given = _put(plan, installed, package, request, site)
         missing += [(package, grant, key) for grant in GRANTS
+                    if not grant.active_only or plan.items[package.digest]["state"] == "active"
                     for key in getattr(package, grant.member) if key not in given[grant.member]]
     if missing:
         raise FormsError("these packages ask for something that nobody granted to them:\n"
                          + "\n".join(f"  {package.id} {package.release}: {grant.name} {key}"
                                      for package, grant, key in missing)
-                         + "\nA source holds earlier records. An address is a page of CARLOS that the form replaces "
-                         "for everyone.\nIf they belong to these forms, repeat the command with "
-                         + " ".join(dict.fromkeys(f"{grant.option} {key}" for _, grant, key in missing)))
+                         + "\nA source holds earlier records. A form that gets an address or a name replaces the page "
+                         "that CARLOS has there, for everyone.\nIf all of this belongs to these forms, repeat the "
+                         "command with\n  " + " ".join(dict.fromkeys(grant.argument(key) for _, grant, key in missing)))
     _check_sources(plan, packages, site)
     if plan.changed:
         _drop_unused(plan, installed, site)
@@ -162,7 +179,8 @@ def refuse_repeats(packages: Sequence[Package]) -> None:
 
 def _refuse_unknown_options(packages: Sequence[Package], request: Request) -> None:
     for grant in GRANTS:
-        unused = getattr(request, grant.member) - {key for package in packages for key in getattr(package, grant.member)}
+        unused = request.grants.get(grant.member, set()) - {key for package in packages
+                                                            for key in getattr(package, grant.member)}
         if unused:
             raise FormsError(f"no package of this command asks for the {grant.name} {', '.join(sorted(unused))}")
     if request.opens and len(packages) != 1:
@@ -190,8 +208,8 @@ def _put(plan: Plan, installed: Installed, package: Package, request: Request, s
                              "A changed form needs a new release number.")
     if item is not None and item["state"] == "revoked" and not request.unrevoke:
         raise FormsError(f"{name} was revoked on this site; --unrevoke installs it again")
-    grants = {grant.member: getattr(request, grant.member) | granted(installed.items.values(), package, grant.member)
-              for grant in GRANTS}
+    grants = {grant.member: request.grants.get(grant.member, set())
+              | granted(installed.items.values(), package, grant.member) for grant in GRANTS}
     state = "active"
     if request.history and (item is None or item["state"] != "active"):
         state = "history"
@@ -200,7 +218,8 @@ def _put(plan: Plan, installed: Installed, package: Package, request: Request, s
                          "only for the records that were saved with it, or 'carlos-ctl forms rollback'.")
     new = {"id": package.id, "release": package.release, "manifest": package.digest, "path": package.directory,
            "state": state, "operations": list(package.operations),
-           **{member: sorted(keys & set(getattr(package, member))) for member, keys in grants.items()},
+           **{grant.member: sorted(grants[grant.member] & set(getattr(package, grant.member))) for grant in GRANTS
+              if state == "active" or not grant.active_only},
            "opens": sorted({*request.opens, *(item or {}).get("opens", ())}),
            "required": state == "active" and (request.required or bool((old or {}).get("required")))}
     new = {key: value for key, value in new.items() if value not in ([], False)}

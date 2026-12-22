@@ -16,7 +16,7 @@ from unittest import mock
 from carlos_ctl import formsjson, formspackage
 from carlos_ctl.formsjson import FormsError
 from tests.carlos_src import carlos_path, requires_carlos_src
-from tests.forms_support import FIXTURES, SPECIFICATION, addresses, digest_of, make_package
+from tests.forms_support import FIXTURES, SPECIFICATION, aliases, digest_of, make_package
 
 
 class PackageTestCase(unittest.TestCase):
@@ -45,10 +45,11 @@ class DirectoryTest(PackageTestCase):
                               registration={"format": 1, "history": {"sources": ["oldWalk", "olderWalk"]}},
                               behaviour={"format": 1, "operations": {
                                   "earlier": {"operation": "form.earlier@1", "input": {"source": "other"}},
+                                  "study": {"operation": "form.recorded@1", "input": {"source": "studies"}},
                                   "weight": {"operation": "measurement.latest@1", "input": {"source": "not-a-source"}}}})
         package = self.load(directory)
         self.assertEqual((package.id, package.release, package.digest), ("2minwalk", "1.2.3", digest_of(directory)))
-        self.assertEqual(package.sources, ("oldWalk", "olderWalk", "other"))
+        self.assertEqual(package.sources, ("oldWalk", "olderWalk", "other", "studies"))
         self.assertEqual((package.stores_in, package.backend), ("oldWalk", "mapped"))
         self.assertEqual(package.directory, f"packages/2minwalk/1.2.3-{package.digest[:12]}")
 
@@ -57,8 +58,8 @@ class DirectoryTest(PackageTestCase):
         self.assertEqual(self.load(directory).sources, ("bcHistory",))
 
     def test_only_the_form_itself_claims_addresses(self):
-        directory = self.make(registration=addresses("/form/b", "/form/a", "/form/b"),
-                              extra={"assets/bc/registration.json": formsjson.dump(addresses("/form/c"))})
+        directory = self.make(registration=aliases("/form/b", "/form/a", "/form/b"),
+                              extra={"assets/bc/registration.json": formsjson.dump(aliases("/form/c"))})
         self.assertEqual(self.load(directory).addresses, ("/form/a", "/form/b"))
 
     def test_nothing_in_a_package_can_hide_a_line_of_the_plan(self):
@@ -67,7 +68,8 @@ class DirectoryTest(PackageTestCase):
         self.assertEqual(formsjson.printable("\ud800"), "\ufffd")
         for path in ("/form/a\n", "/form/a\x1b[2K", "//evil.example/x?y", "/form/../login", "form/a", "/form/\u00e9"):
             with self.subTest(path):
-                self.refuse(self.make(name="address", registration=addresses(path)), "does not match|must not match")
+                self.refuse(self.make(name="address", registration=aliases(path)), "does not match|must not match")
+        self.refuse(self.make(name="alias", registration=aliases(names=["FAKE\x1b[2K"])), "cannot be shown")
         self.refuse(self.make(name="source", storage={"format": 1, "backend": "mapped", "source": "a\x1b[2K"}),
                     "does not match")
 
@@ -279,6 +281,20 @@ class SchemaTest(unittest.TestCase):
                 fh.write('{"type": "object", "dependentRequired": {}}')
             with self.assertRaisesRegex(FormsError, "dependentRequired.*upgrade carlos-ctl"):
                 formsjson.Schemas(directory).check({}, "policy", "x")
+
+    def test_every_rule_of_the_specification_is_known(self):
+        def rules(schema):
+            if isinstance(schema, dict):
+                for keyword, value in schema.items():
+                    yield keyword
+                    named = keyword in ("properties", "$defs")
+                    for child in value.values() if named else [value] if keyword != "$defs" else ():
+                        yield from rules(child)
+
+        schemas = formsjson.Schemas(SPECIFICATION)
+        for name in ("policy", "inventory", "manifest"):
+            for rule in rules(schemas._load(name + ".schema.json")):
+                self.assertTrue(rule in formsjson._ANNOTATIONS or hasattr(schemas, "_" + rule.lstrip("$")), rule)
 
     def test_a_missing_specification_says_what_to_do(self):
         with self.assertRaisesRegex(FormsError, "install a carlos-emr with the native form engine"):

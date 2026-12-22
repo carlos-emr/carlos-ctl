@@ -4,13 +4,14 @@
 
 import json
 import os
+import shlex
 import shutil
 import tarfile
 import unittest
 from unittest import mock
 
 from carlos_ctl import forms, formsdb, formsroot, provision
-from tests.forms_support import FormsTestCase, addresses, digest_of, source, tree
+from tests.forms_support import FormsTestCase, aliases, digest_of, source, tree
 
 
 class InstallTest(FormsTestCase):
@@ -194,7 +195,8 @@ class SourceTest(FormsTestCase):
     def known(self, **members):
         item = source(**members)
         self.sources[item["key"]] = formsdb.Source(
-            item["key"], item["label"], item["relations"], item["write"], "listed", "revisions", "carlos", item["names"])
+            item["key"], item["label"], item["relations"], item["write"], "listed", "revisions", "carlos", item["names"],
+            high_water=0, next_id=1)
 
     def test_a_source_needs_a_grant(self):
         self.known(write="append")
@@ -228,10 +230,73 @@ class SourceTest(FormsTestCase):
                      says="both want to keep their records")
 
 
+class InventoryPreflightTest(FormsTestCase):
+    """CARLOS refuses an entry that contradicts the database, and the form then answers with an error."""
+
+    def setUp(self):
+        super().setUp()
+        self.known("formFakeHistory")
+        self.install(self.package("fake-first", storage=self.storage("formFakeHistory")), "formFakeHistory")
+
+    def storage(self, key):
+        return {"format": 1, "backend": "mapped", "source": key}
+
+    def known(self, *keys, table="formFakeHistory"):
+        self.sources.clear()
+        for key in keys:
+            item = source(key, table, write="append")
+            self.sources[key] = formsdb.Source(key, item["label"], item["relations"], "append", "listed", "revisions",
+                                               "carlos", item["names"])
+
+    def install(self, package, *sources, options=("--yes",)):
+        return self.ok("install", package, *(part for key in sources for part in ("--grant-source", key)), *options)
+
+    def stopped(self, says):
+        """The same preflight stops a dry run and an installation of any form, before anything is written."""
+        before = tree(self.path)
+        for option in ("--dry-run", "--yes"):
+            self.refused("install", self.package("fake-second", name=option), option, says=says)
+            self.assertNotIn("passed", self.output)
+        self.assertEqual(tree(self.path), before)
+
+    def test_the_key_of_the_database(self):
+        self.assertIn("passed every check", self.install(self.package("fake-second"), options=("--dry-run",)))
+        self.install(self.package("fake-second"))
+        self.assertEqual(len(self.root.inventory(self.root.current())["sources"]), 1)
+
+    def test_another_key_for_a_registered_table(self):
+        self.known("formOther")
+        self.stopped("formFakeHistory: the records in the table formFakeHistory are registered as formOther; "
+                     "use the key formOther\n")
+        self.assertIn("are registered as formOther", self.status_problems())
+
+    def test_a_missing_table_or_column(self):
+        self.tables.clear()
+        self.stopped("formFakeHistory: the table formFakeHistory (record) does not exist\n")
+        self.tables.append("formFakeHistory")
+        self.sources["formFakeHistory"].relations["record"]["created"] = "formCreated"
+        self.stopped("formFakeHistory: formFakeHistory has no column formCreated\n")
+
+    def test_without_the_database_it_is_not_checked(self):
+        self.references = None
+        package = self.package("fake-second")
+        self.assertEqual(self.forms("install", package, "--dry-run"), forms.INCOMPLETE)
+        self.assertIn("not checked: whether the historical sources match the database", self.output)
+        self.assertNotIn("passed", self.output)
+        self.assertIn("not checked:", self.install(package))
+        mapped = self.package("fake-third", storage=self.storage("unheard"))
+        self.assertIn("asks for the source unheard, not checked, because the database did not answer",
+                      self.ok("verify", mapped))
+
+    def status_problems(self):
+        self.assertEqual(self.forms("status"), 1, self.output)
+        return self.output
+
+
 class AddressTest(FormsTestCase):
 
     def form(self, *paths, release="1.0.0", form="fake-visit"):
-        return self.package(form, release, registration=addresses(*paths))
+        return self.package(form, release, registration=aliases(*paths))
 
     def granted(self):
         return {item["release"]: item.get("addresses") for item in self.root.policy(self.root.current())}
@@ -252,7 +317,7 @@ class AddressTest(FormsTestCase):
                 "--yes")
         self.install(self.form("/form/a", release="1.1.0"))
         update = self.form("/form/a", "/logout", release="1.2.0")
-        self.refused("install", update, "--yes", says="with --grant-address /logout")
+        self.refused("install", update, "--yes", says="with\n  --grant-address /logout\n")
         self.assertNotIn("address /form/a", self.output)
         output = self.ok("install", update, "--grant-address", "/logout", "--yes")
         self.assertIn("answers the address /logout (NEW)", output)
@@ -260,7 +325,7 @@ class AddressTest(FormsTestCase):
         self.assertEqual(self.granted(), {"1.0.0": ["/form/a", "/form/b"], "1.1.0": ["/form/a"],
                                           "1.2.0": ["/form/a", "/logout"]})
         # What only an earlier release had is not a permission any more.
-        self.refused("install", self.form("/form/b", release="1.3.0"), "--yes", says="with --grant-address /form/b")
+        self.refused("install", self.form("/form/b", release="1.3.0"), "--yes", says="with\n  --grant-address /form/b\n")
 
     def test_a_grant_belongs_to_one_form(self):
         self.ok("install", self.form("/form/a"), "--grant-address", "/form/a", "--yes")
@@ -288,6 +353,38 @@ class AddressTest(FormsTestCase):
         self.assertNotIn("cannot use", output)
         self.assertEqual(self.granted(), {"1.0.0": None, "2.0.0": ["/form/a"]})
         self.assertEqual(self.states()["fake-visit", "2.0.0"], "history")
+
+
+    def test_a_release_for_saved_records_needs_no_address(self):
+        self.ok("install", self.form("/form/a", release="2.0.0"), "--grant-address", "/form/a", "--yes")
+        self.assertNotIn("address", self.ok("install", self.form("/form/b"), "--history", "--yes"))
+        self.assertEqual(self.granted(), {"2.0.0": ["/form/a"], "1.0.0": None})
+
+
+class NameAndSettingTest(FormsTestCase):
+
+    def test_names_classes_and_settings_need_a_grant(self):
+        package = self.package(registration=aliases(names=["FAKE walk's test"], classes=["FakeWalk"]),
+                               settings=["site.setting.clinic_no", "user.setting.fake"])
+        output = self.refused("install", package, "--yes", says="fake-visit 1.0.0: name FAKE walk's test\n")
+        self.assertIn("fake-visit 1.0.0: setting site.setting.clinic_no\n", output)
+        self.assertIn("not granted here yet (--grant-setting user.setting.fake)", self.ok("verify", package))
+        # The last line of the refusal can be used in a shell as it is.
+        options = shlex.split(output.splitlines()[-1])
+        self.assertEqual(options, ["--grant-setting", "site.setting.clinic_no", "--grant-setting", "user.setting.fake",
+                                   "--grant-name", "FAKE walk's test", "--grant-name", "FakeWalk"])
+        output = self.ok("install", package, *options, "--yes")
+        self.assertIn("may read the setting site.setting.clinic_no\n", output)
+        self.assertIn("answers to the name FakeWalk\n", output)
+        item, = self.root.policy(self.root.current())
+        self.assertEqual((item["names"], item["settings"]),
+                         (["FAKE walk's test", "FakeWalk"], ["site.setting.clinic_no", "user.setting.fake"]))
+
+    def test_a_release_for_saved_records_still_reads_settings(self):
+        self.install(self.package(release="2.0.0"))
+        older = self.package(registration=aliases(names=["FAKE"]), settings=["site.setting.clinic_no"])
+        self.refused("install", older, "--history", "--yes", says="with\n  --grant-setting site.setting.clinic_no\n")
+        self.ok("install", older, "--history", "--grant-setting", "site.setting.clinic_no", "--yes")
 
 
 class OpensTest(FormsTestCase):
@@ -465,8 +562,7 @@ class PruneTest(FormsTestCase):
 class ReportTest(FormsTestCase):
 
     def status(self, expected=0, *options):
-        with mock.patch.object(formsdb, "Database", lambda: FakeDatabase()):
-            self.assertEqual(self.forms("status", "--json", *options), expected, self.output)
+        self.assertEqual(self.forms("status", "--json", *options), expected, self.output)
         return json.loads(self.output)
 
     def test_an_empty_installation_is_in_order(self):
@@ -505,8 +601,7 @@ class ReportTest(FormsTestCase):
 
     def test_the_text_for_people(self):
         self.install(self.package())
-        with mock.patch.object(formsdb, "Database", lambda: FakeDatabase()):
-            self.assertIn("fake-visit 1.0.0  0 records", self.ok("status"))
+        self.assertIn("fake-visit 1.0.0  0 records", self.ok("status"))
         output = self.ok("list-generations")
         self.assertIn(f"* {self.root.current()}  install", output)
         self.assertEqual(json.loads(self.ok("list-generations", "--json"))["generations"][0]["active"], 1)
@@ -519,14 +614,6 @@ class ReportTest(FormsTestCase):
         self.application.refuse = {"fake-visit": ("INVALID", "question x is unknown")}
         self.assertEqual(self.forms("verify", self.package(name="again")), 1)
         self.assertIn("question x is unknown", self.output)
-
-
-class FakeDatabase:
-    def tables(self):
-        return {}
-
-    def read_columns(self, tables):
-        assert not list(tables)
 
 
 if __name__ == "__main__":
