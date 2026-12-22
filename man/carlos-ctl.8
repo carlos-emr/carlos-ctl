@@ -1,4 +1,4 @@
-.TH CARLOS-CTL 8 "2026-09-26" "carlos-ctl" "System Administration"
+.TH CARLOS-CTL 8 "2026-12-22" "carlos-ctl" "System Administration"
 .SH NAME
 carlos\-ctl \- administer a CARLOS EMR host installed from the carlos\-emr package
 .SH SYNOPSIS
@@ -289,6 +289,80 @@ Resume blocking.
 .B waf reload
 Apply hand\-edited policy or exclusion files. Config\-tested first; on
 failure the running rules keep serving and the command says so.
+.SS Native forms
+A native form is a package of data files.
+.B carlos\-emr
+reads the packages below
+.IR /var/lib/carlos\-emr/native\-forms ;
+these commands decide which ones are there. Every change writes and checks a
+complete new generation and then switches to it in one step. An interruption
+leaves the old generation in use, and CARLOS needs no restart. Commands that
+change something show the change and ask;
+.B \-\-dry\-run
+stops after that and
+.B \-\-yes
+does not ask.
+.TP
+.BR "forms status" " [" \-\-json "] [" \-\-quick ]
+Show the generation in use, every form with its state and number of saved
+records, the historical sources without a form, and everything that is wrong.
+Counts and names only, never the content of a record. Exit status 0: in order;
+1: a problem was found; 3: something could not be checked.
+.B \-\-quick
+neither asks CARLOS nor counts historical rows.
+.TP
+.BR "forms verify " "\fIdirectory\fR|\fIarchive\fR..."
+Check packages without installing them: the exact set of files, their digests,
+and whether the installed CARLOS can use them.
+.TP
+.BR "forms install" " [\fIoptions\fR] \fIdirectory\fR|\fIarchive\fR..."
+Install or update forms. The release that is replaced stays installed for the
+records that were saved with it.
+.B \-\-grant\-source
+.I key
+lets the package read and use a historical source;
+.B \-\-required
+refuses a later removal;
+.B \-\-history
+installs an older release only for its saved records;
+.B \-\-opens
+.I sha256
+states that the release was reviewed to present the records of that earlier
+manifest; and
+.B \-\-unrevoke
+installs a release that was revoked here.
+.TP
+.BR "forms remove" " [" \-\-release " \fIrelease\fR] [" \-\-revoke "] [" \-\-allow\-required "] \fIid\fR"
+Stop new records of a form. Saved records stay readable, unless
+.B \-\-revoke
+withdraws the release altogether.
+.TP
+.BR "forms rollback" " [\fIgeneration\fR]"
+Go back to the previous generation, or to the one named. Revoked releases stay
+revoked, and the releases of records that were saved since stay installed.
+.TP
+.BR "forms list\-generations" " [" \-\-json ]
+List the generations on this host.
+.TP
+.BR "forms prune" " [" \-\-keep " \fIN\fR]"
+Delete all but the newest
+.I N
+generations (5). A release that a saved record needs is never lost.
+.TP
+.BI "forms inventory apply " file
+Register the reviewed historical sources of this site. The file is checked
+against the live database, and nothing is removed by leaving it out.
+.TP
+.BR "forms convert\-engine " "\fItable\fR " "\-\-to Aria" " [" \-\-dry\-run "|" \-\-confirm " \fItable\fR [" \-\-revert | \-\-finish ]]
+Convert the MyISAM table of a historical source to Aria while CARLOS is stopped.
+The table is exported and copied, and the copies are compared with it by row
+count, checksum, definition and a digest over every value before the names are
+exchanged. The original stays in the database until
+.B \-\-finish
+deletes it;
+.B \-\-revert
+puts it back as long as nothing was saved. After an interruption run the command
+again.
 .SS Backups
 .TP
 .B backup full
@@ -299,7 +373,8 @@ sandbox and its read capability. The job itself executes as the
 user, never as root.
 .TP
 .B backup verify
-Restore the newest dump into the scratch database and check that it loaded.
+Restore the newest dump into the scratch database and check that it loaded, and
+that the file backup has every form release that the restored records need.
 .TP
 .B backup status
 When the last backup and the last restore drill succeeded.

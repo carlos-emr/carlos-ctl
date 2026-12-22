@@ -153,10 +153,26 @@ it. Everything runs with `sudo`.
 | Verb | What it does |
 |---|---|
 | `backup full` | Take a backup now |
-| `backup verify` | Restore the newest backup into a scratch database — the proof the pipeline works |
+| `backup verify` | Restore the newest backup into a scratch database — the proof the pipeline works. Fails also when the file backup lacks a form release that the restored records need |
 | `backup status` | When backups and restore drills last succeeded |
 | `backup snapshots` | List what is in the repository |
 | `backup restic <args>` | Raw restic against the configured repository |
+
+### Native forms
+
+See [Native forms](#native-forms-1) for how these work together.
+
+| Verb | What it does |
+|---|---|
+| `forms status [--json] [--quick]` | The generation in use, every form with its state and number of saved records, historical sources without a form, and everything that is wrong. Exit status 0: in order; 1: a problem; 3: something could not be checked, for example because MariaDB did not answer. `--quick` neither asks CARLOS nor counts historical rows |
+| `forms verify DIR\|ARCHIVE...` | Check packages without installing them |
+| `forms install DIR\|ARCHIVE...` | Install or update forms. Shows the change and asks (`--dry-run`, `--yes`). `--grant-source KEY`, `--required`, `--history`, `--opens SHA256`, `--unrevoke` |
+| `forms remove ID` | Stop new records of a form. Saved records stay readable, unless `--revoke` is given. `--release`, `--allow-required` |
+| `forms rollback [GENERATION]` | Go back to the previous generation, or to the one named |
+| `forms list-generations [--json]` | The generations on this host |
+| `forms prune [--keep N]` | Delete old generations that no saved record needs |
+| `forms inventory apply FILE` | Register the reviewed historical sources of this site |
+| `forms convert-engine TABLE --to Aria` | Convert the MyISAM table of a historical source, with CARLOS stopped |
 
 ### Provisioning
 
@@ -185,6 +201,116 @@ profile. The OntarioMD engine has passed installed root-delegated clinical
 export/download and authenticated asynchronous browser qualification checks.
 The [export command contract](cds-export-command.md) records the shared process
 transport, exact delegation scope, lifecycle, compatibility and completion rules.
+
+## Native forms
+
+A native form is a package of data files: questions, layout, rules and texts.
+CARLOS reads the packages; `carlos-ctl` decides which ones are there. A package
+contains no code that runs, and it cannot give itself access to anything. The
+operator sees what it asks for, and decides.
+
+Packages are installed below `/var/lib/carlos-emr/native-forms` (the property
+`carlos.forms.root` changes that). Root owns the files and CARLOS can only read
+them:
+
+```
+CURRENT                       name of the generation in use
+HISTORY                       one line for each change: time, action, from, to
+generations/<name>/policy.json     which packages, their digests and permissions
+generations/<name>/inventory.json  historical sources of this site
+generations/<name>/packages/...    complete copies of the packages
+```
+
+Every change writes a complete new generation beside the others, checks it with
+the installed CARLOS, and then replaces `CURRENT` in one step. An interruption
+at any point leaves the old generation in use. CARLOS notices a change within
+seconds and needs no restart.
+
+### Installing and updating
+
+```bash
+sudo carlos-ctl forms verify ./my-form-1.2.0.zip
+sudo carlos-ctl forms install --dry-run ./my-form-1.2.0.zip
+sudo carlos-ctl forms install ./my-form-1.2.0.zip
+```
+
+- A package is a directory, a zip or a tar archive. Links, unlisted files, wrong
+  digests, paths that lead out of the package and oversized archives are refused.
+- The plan names new permissions with `(NEW)`: the operations that the package
+  uses, and the historical sources that it wants to read. A source also needs
+  `--grant-source KEY`. An update keeps the permissions of the release before it.
+- One release number has one content. An older release is refused, unless
+  `--history` installs it for the records that were saved with it.
+- The release that an update replaces stays installed, because its records open
+  with exactly that release. It is dropped by a later install, when no saved
+  record or draft refers to it and the generation has been in use for a day.
+  Without an answer from MariaDB nothing is dropped.
+- `--opens SHA256` states that the new release was reviewed for the records of an
+  earlier manifest. It has to be repeated for each later release.
+
+`forms remove` stops new records. `forms remove --revoke` also stops opening the
+records of that release, and a rollback does not undo that; `--unrevoke` does.
+`forms rollback` keeps the current inventory, and the releases of records that
+were saved since.
+
+### Historical sources
+
+A historical source tells CARLOS in which table earlier records are. Migrations
+register the form tables of a site by themselves. A reviewed inventory file adds
+what a migration cannot know, such as the tables with the rows of a record:
+
+```bash
+sudo carlos-ctl forms inventory apply --dry-run site-inventory.json
+sudo carlos-ctl forms inventory apply site-inventory.json
+```
+
+The file is checked against the live database: every table and identifying column
+must exist, a table that receives new records must use InnoDB, and a source keeps
+the table that it had. Nothing is removed by leaving it out. A package only names
+the key of a source, never a table.
+
+A source whose records are continued in the new engine is `frozen`: no further rows
+belong in its table. `forms status` reports rows that were added later.
+
+### Converting a MyISAM table to Aria
+
+Some historical tables have too many columns for InnoDB and use MyISAM, which a
+crash can damage. Aria holds the same rows and recovers. No other command
+converts a table. Rehearse on a restored copy first, take a backup, and then:
+
+```bash
+sudo carlos-ctl forms convert-engine formExample --to Aria --dry-run
+sudo carlos-ctl stop
+sudo carlos-ctl forms convert-engine formExample --to Aria --confirm formExample
+sudo carlos-ctl start
+```
+
+1. The checks: the table belongs to a historical source, has a primary key, no
+   triggers, partitions or generated columns, passes `CHECK TABLE EXTENDED`, no
+   other session uses the database, and there is space for the copies.
+2. A backup of the table in `/var/lib/carlos-emr/forms-conversion` (root only). It is
+   loaded into a scratch database and compared before anything else happens. It is
+   not made with `mariadb-dump`, which rounds `FLOAT` values and whose file turns an
+   impossible date into a zero date.
+3. A copy with the engine Aria. The row count, `CHECKSUM TABLE`, the definition, the
+   next identifier and a SHA-256 over every column of every row must be equal.
+4. One `RENAME TABLE` gives the copy the name of the table. Both tables are compared
+   again, and any difference puts the original back.
+
+The original stays in the database as `nfold_...`. After you opened records and took a
+backup, `--finish` deletes it; `--revert` puts it back as long as nothing was saved.
+Both need `--confirm` as well. After an interruption run the same command again: it
+continues or starts over, and never changes the original.
+
+### Backup, restore and import
+
+The nightly backup contains the installed forms if the installed `carlos-emr`
+includes them in its file backup. `backup verify` fails when it does not and saved
+records need them. After a restore, `forms status` names every release that a
+restored record needs and that is not installed.
+
+`import-o19` and `db-baseline` refuse a database that already holds saved native
+forms: their patient numbers belong to the patients of another database.
 
 ## Phone and fax numbers
 

@@ -637,7 +637,7 @@ def _parser() -> argparse.ArgumentParser:
         return entry
 
     status = command(commands, "status", _status, "what is installed, how many records use it, and what is wrong")
-    status.add_argument("--json", action="store_true")
+    status.add_argument("--json", action="store_true", help="for monitoring")
     status.add_argument("--quick", action="store_true", help="neither ask CARLOS nor count historical rows")
     verify = command(commands, "verify", _verify, "check packages without installing them")
     verify.add_argument("package", nargs="+", metavar="DIR|ARCHIVE")
@@ -651,12 +651,12 @@ def _parser() -> argparse.ArgumentParser:
                          help="this release was reviewed to present the records of that earlier manifest")
     install.add_argument("--unrevoke", action="store_true", help="install a release that was revoked here")
     remove = command(commands, "remove", _remove, "stop new records of a form; saved records stay readable", changes=True)
-    remove.add_argument("id")
+    remove.add_argument("id", metavar="ID", help="id of the form")
     remove.add_argument("--release", help="an earlier release instead of the active one")
     remove.add_argument("--revoke", action="store_true", help="never open this release again")
     remove.add_argument("--allow-required", action="store_true", help="also if the form is required")
     rollback = command(commands, "rollback", _rollback, "go back to an earlier generation", changes=True)
-    rollback.add_argument("generation", nargs="?")
+    rollback.add_argument("generation", nargs="?", metavar="GENERATION", help="default: the one before the current one")
     generations = command(commands, "list-generations", _list_generations, "the generations on this host")
     generations.add_argument("--json", action="store_true")
     prune = command(commands, "prune", _prune, "delete old generations that no record needs", changes=True)
@@ -668,7 +668,7 @@ def _parser() -> argparse.ArgumentParser:
     convert = command(commands, "convert-engine", _convert_engine,
                       "convert the MyISAM table of a historical source, with CARLOS stopped")
     convert.add_argument("relation", metavar="TABLE")
-    convert.add_argument("--to", required=True, choices=["Aria"])
+    convert.add_argument("--to", required=True, choices=["Aria"], help="the new storage engine")
     convert.add_argument("--dry-run", action="store_true", help="only the preflight checks")
     convert.add_argument("--confirm", metavar="TABLE", help="the name of the table again")
     step = convert.add_mutually_exclusive_group()

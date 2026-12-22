@@ -68,6 +68,12 @@ _USAGE = """carlos-ctl — administration for a CARLOS EMR host
                                   --local-area-code NNN completes
                                   seven-digit numbers)
 
+  carlos-ctl forms                install and check native form packages:
+                                  status, verify, install, remove, rollback,
+                                  list-generations, prune, inventory apply
+                                  and convert-engine. A change needs no
+                                  restart; see carlos-ctl forms --help
+
   carlos-ctl cds-import           bulk OntarioMD CDS XML/ZIP/directory import
                                   with dry run, opt-in merge and durable
                                   status/resume/cancel/report operations

@@ -1,3 +1,17 @@
+carlos-ctl (1.6.0) resolute; urgency=medium
+
+  * Add the forms commands, which install, check, update, remove and roll
+    back native form packages. A change is a complete new generation and
+    takes effect in one step, without a restart. Releases that saved
+    records need stay installed.
+  * Add forms inventory apply for the historical sources of a site, and
+    forms convert-engine, which converts one MyISAM table to Aria after
+    an explicit confirmation.
+  * Refuse import-o19 and db-baseline over saved native forms. Check the
+    native forms in check and in backup verify.
+
+ -- CARLOS EMR Maintainers <michael@maplecreekmedical.ca>  Tue, 22 Dec 2026 03:45:21 +0000
+
 carlos-ctl (1.5.5) resolute; urgency=medium
 
   * Require schema format 8 for the clinical Personal Invoice mapping
