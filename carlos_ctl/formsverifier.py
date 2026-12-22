@@ -89,7 +89,9 @@ def _read(text: str) -> Verdict:
             manifest = problem.get("manifest")
             if manifest in verdict.packages:
                 state, detail = verdict.packages[manifest]
-                verdict.packages[manifest] = state, f"{detail}; {message}" if detail else message
+                # The state of a package often repeats its problem.
+                if str(problem["message"]) not in detail:
+                    verdict.packages[manifest] = state, f"{detail}; {message}" if detail else message
             else:
                 verdict.problems.append(message)
         return verdict

@@ -9,7 +9,7 @@ import os
 import unittest
 from unittest import mock
 
-from carlos_ctl import config, dbadopt, dbops, forms, formsdb
+from carlos_ctl import dbadopt, dbops, forms, formsdb
 from tests.carlos_src import carlos_path, requires_carlos_src
 from tests.forms_mariadb import Schema, needs_mariadb
 from tests.forms_support import FIXTURES, FormsTestCase, digest_of, source
@@ -30,9 +30,7 @@ class FormsMariadbTest(FormsTestCase):
         self.schema = Schema(self)
         self.schema.sql(_HISTORY)
         self.schema.migrate()
-        settings = mock.Mock(schema_province="on", db_name=self.schema.name)
-        return [(dbops, "db_root_ok", lambda: True), (dbops, "db_root", self.schema.run),
-                (config, "load", lambda: settings), (dbops, "database_write", mock.MagicMock())]
+        return self.schema.patches()
 
     def inventory(self, *sources):
         path = os.path.join(self.temporary, "inventory.json")

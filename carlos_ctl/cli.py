@@ -12,6 +12,7 @@ share a concept; see the package docstring in __init__.py.
 """
 
 import os
+import socket
 import sys
 from typing import List, Optional
 
@@ -211,6 +212,14 @@ def _cmd_cert_renew(argv) -> int:
     raise AssertionError("unreachable: execv replaces the process")
 
 
+def _backed_up_files():
+    """The paths in the newest snapshot of the files, or None."""
+    cp = util.run(["runuser", "-u", "carlos-backup", "--", os.path.join(LIB, "carlos-emr-backup"), "restic", "ls",
+                   "latest", "--tag", "files", "--host", socket.gethostname().split(".")[0] + "-carlos"],
+                  capture_output=True)
+    return cp.stdout if cp.returncode == 0 else None
+
+
 def _cmd_backup(argv) -> int:
     """`full` is the podman-aligned name; `run` stays as a compat spelling.
 
@@ -237,11 +246,16 @@ def _cmd_backup(argv) -> int:
         util.log("running the restore-drill unit "
                  "(journalctl -u carlos-emr-backup-verify -f to watch)")
         rc = util.run(["systemctl", "start", "carlos-emr-backup-verify.service"]).returncode
-        if rc == 0:
-            util.log("restore drill passed")
-        else:
+        if rc != 0:
             util.warn("the restore drill FAILED — journalctl -u carlos-emr-backup-verify -n 50")
-        return rc
+            return rc
+        # The records load; their forms are in the other snapshot. An older
+        # carlos-emr does not put them there.
+        from . import forms
+        if not forms.check_drill(_backed_up_files):
+            return 1
+        util.log("restore drill passed")
+        return 0
     # No shell is involved: runuser drops to the backup account and runs the
     # packaged helper, with the operator's own arguments passed through as an
     # argv list.

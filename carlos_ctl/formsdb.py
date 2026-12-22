@@ -70,8 +70,15 @@ class Database:
 
     def tables(self) -> Dict[str, str]:
         """Base tables of the schema and their storage engine."""
-        return dict(self.rows(["TABLE_NAME", "ENGINE"], "FROM information_schema.TABLES "
-                              "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE'"))
+        # MariaDB leaves out a table that another session is changing, with a warning only. The list of names has it.
+        names = {name for name, in self.rows(["TABLE_NAME"], "FROM information_schema.TABLES "
+                                             "WHERE TABLE_SCHEMA = DATABASE()")}
+        known = self.rows(["TABLE_NAME", "TABLE_TYPE", "ENGINE"], "FROM information_schema.TABLES "
+                          "WHERE TABLE_SCHEMA = DATABASE()")
+        busy = names - {name for name, _, _ in known}
+        if busy:
+            raise Unreachable(f"another session is changing {', '.join(sorted(busy))}; try again")
+        return {name: engine for name, kind, engine in known if kind == "BASE TABLE"}
 
     def columns(self, table: str) -> Dict[str, dict]:
         self.read_columns([table])

@@ -79,6 +79,19 @@ class FakeApplication:
         return verdict
 
 
+class EmptyDatabase:
+    """A database without tables, for the few questions that no test answers itself."""
+
+    def __init__(self, schema="carlos"):
+        self.schema = schema
+
+    def tables(self):
+        return {}
+
+    def read_columns(self, tables):
+        pass
+
+
 class CommandTestCase(unittest.TestCase):
 
     def forms(self, *argv):
@@ -129,7 +142,7 @@ class FormsTestCase(CommandTestCase):
         """Without MariaDB: a test sets what the database would answer. None means it does not answer."""
         self.references, self.sources = {}, {}
         return [(dbops, "db_root_ok", lambda: self.references is not None),
-                (formsdb, "Database", lambda: object()),
+                (formsdb, "Database", EmptyDatabase),
                 (formsdb, "references", lambda database: self.references),
                 (formsdb, "sources", lambda database: self.sources)]
 

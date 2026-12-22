@@ -14,9 +14,9 @@ import json
 import os
 import re
 import tempfile
-from typing import Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
-from . import config, dbops, formsdb, formspackage, formsplan, formsroot, formsverifier, provision
+from . import config, dbops, formsdb, formspackage, formsplan, formsroot, formsverifier, provision, util
 from .formsjson import FormsError, Schemas, matches, parse
 from .formspackage import Package
 from .formsplan import Installed, Plan, Site
@@ -247,6 +247,14 @@ def _verify(options) -> int:
     with _opened(options.package, root.schemas) as packages:
         formsplan.refuse_repeats(packages)
         inventory = _known_inventory(root)
+        known = {item["key"] for item in inventory["sources"]}
+        database = _database()
+        if database is not None:
+            known |= set(formsdb.sources(database))
+        unknown = sorted({key for package in packages for key in package.sources} - known)
+        # A package is judged by itself. That this site lacks a source is said beside the source.
+        inventory = {**inventory, "sources": [*inventory["sources"], *(
+            {"key": key, "label": key, "relations": {"record": {"table": "unknown"}}} for key in unknown)]}
         pairs = [({"id": package.id, "release": package.release, "manifest": package.digest, "path": package.directory,
                    "state": "active", "sources": list(package.sources), "operations": list(package.operations)},
                   package) for package in packages]
@@ -262,7 +270,7 @@ def _verify(options) -> int:
             print(f"  sha256 {package.digest}")
             for text, values in (("asks for the source", package.sources), ("uses the operation", package.operations)):
                 for value in values:
-                    print(f"  {text} {value}")
+                    print(f"  {text} {value}" + (", which this site does not know" if value in unknown else ""))
         return 0 if good else PROBLEM
 
 
@@ -490,8 +498,8 @@ def _report_records(result: dict, installed: Installed, references: Dict[str, fo
             continue
         result["missing"].append({"form": entry.form, "release": entry.release, "manifest": digest,
                                   "records": entry.records, "drafts": entry.drafts})
-        result["problems"].append(f"{entry.form} {entry.release or digest[:12]} is not installed, and "
-                                  f"{entry.records} saved records were made with it")
+        result["problems"].append(f"{entry.form} {entry.release or digest[:12]} is not installed, but {entry.records} "
+                                  f"saved records and {entry.drafts} drafts need it")
 
 
 def _report_sources(result: dict, installed: Installed, database: formsdb.Database, quick: bool) -> None:
@@ -565,9 +573,40 @@ def check_lines() -> List[Tuple[str, str]]:
     lines += [("note", text) for text in result["unknown"]]
     active = sum(entry["state"] == "active" for entry in result["packages"])
     if not lines:
-        lines.append(("ok", f"{active} active forms, every release of a saved record is installed"
+        lines.append(("ok", f"{active} active form(s), every release of a saved record is installed"
                       if result["generation"] else "no native form package is installed"))
     return lines
+
+
+def missing_from_backup(references: Dict[str, formsdb.Reference], listing: str) -> List[str]:
+    """Releases that restored records need and a listing of the backed up files lacks."""
+    kept = set(re.findall(r"/generations/[^/\n]+/packages/([^/\n]+)/[^/\n]+-([0-9a-f]{12})/manifest\.json$",
+                          listing, re.MULTILINE))
+    return [f"{entry.form} {entry.release or digest[:12]} (sha256 {digest}), needed by {entry.records} records "
+            f"and {entry.drafts} drafts" for digest, entry in sorted(references.items())
+            if (entry.records or entry.drafts) and (entry.form, digest[:12]) not in kept]
+
+
+def check_drill(listing: Callable[[], Optional[str]]) -> bool:
+    """After a restore drill: could the restored records be opened with the forms of the same backup?"""
+    schema = util.env_get(util.BACKUP_ENV, "CARLOS_BACKUP_VERIFY_DB") or "carlos_restore_drill"
+    try:
+        references = formsdb.references(formsdb.Database(schema))
+    except FormsError as exc:
+        warn(f"the forms in the backup were not checked: {exc}")
+        return False
+    if not any(entry.records or entry.drafts for entry in references.values()):
+        return True
+    text = listing()
+    if text is None:
+        warn("the forms in the backup were not checked, because its files could not be listed")
+        return False
+    missing = missing_from_backup(references, text)
+    for item in missing:
+        warn(f"the backup lacks a form release: {item}")
+    if not missing:
+        log("the backup has every form release that its records need")
+    return not missing
 
 
 # --- command line --------------------------------------------------------------

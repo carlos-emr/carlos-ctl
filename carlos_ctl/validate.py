@@ -10,7 +10,7 @@ from typing import Optional
 import re
 import time
 
-from . import config, dbops, provision, reporting, util
+from . import config, dbops, forms, provision, reporting, util
 from .util import (
     BACKUP_ENV, CHROMIUM_DIR, CONF_DIR, GREEN, LIB, PROPERTIES, RED, RENDER_BROWSER_ENV, RESET,
     REINSTALL_HINT, YELLOW, need_root, out, package_ships, render_payload_installed, run,
@@ -599,6 +599,10 @@ def cmd_check(argv) -> int:
             {"ok": _ok, "note": _note}.get(verdict, _bad)(message)
     else:
         _bad("cannot reach MariaDB as root over the unix socket")
+
+    print("\nnative forms")
+    for verdict, message in forms.check_lines():
+        {"ok": _ok, "note": _note}.get(verdict, _bad)(message)
 
     print("\nbackups")
     # The docs promise FRESHNESS, not existence: a .last-success from three

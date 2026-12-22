@@ -8,8 +8,9 @@ import shutil
 import subprocess
 import unittest
 import uuid
+from unittest import mock
 
-from carlos_ctl import formsdb
+from carlos_ctl import config, dbops, formsdb
 from tests.carlos_src import CARLOS_SRC, carlos_path
 from tests.forms_support import FIXTURES
 
@@ -46,6 +47,12 @@ class Schema:
         for path in migrations():
             with open(path, encoding="utf-8") as fh:
                 self.sql(fh.read())
+
+    def patches(self):
+        """Lets the commands use this schema."""
+        settings = mock.Mock(schema_province="on", db_name=self.name)
+        return [(dbops, "db_root_ok", lambda: True), (dbops, "db_root", self.run),
+                (config, "load", lambda: settings), (dbops, "database_write", mock.MagicMock())]
 
     def database(self):
         return formsdb.Database(self.name, client=self.run)
