@@ -16,7 +16,7 @@ from unittest import mock
 from carlos_ctl import formsjson, formspackage
 from carlos_ctl.formsjson import FormsError
 from tests.carlos_src import carlos_path, requires_carlos_src
-from tests.forms_support import FIXTURES, SPECIFICATION, digest_of, make_package
+from tests.forms_support import FIXTURES, SPECIFICATION, addresses, digest_of, make_package
 
 
 class PackageTestCase(unittest.TestCase):
@@ -55,6 +55,21 @@ class DirectoryTest(PackageTestCase):
     def test_the_sources_of_an_alternate_presentation_count(self):
         directory = self.make(extra={"assets/bc/storage.json": b'{"format":1,"backend":"generic","continues":"bcHistory"}'})
         self.assertEqual(self.load(directory).sources, ("bcHistory",))
+
+    def test_only_the_form_itself_claims_addresses(self):
+        directory = self.make(registration=addresses("/form/b", "/form/a", "/form/b"),
+                              extra={"assets/bc/registration.json": formsjson.dump(addresses("/form/c"))})
+        self.assertEqual(self.load(directory).addresses, ("/form/a", "/form/b"))
+
+    def test_nothing_in_a_package_can_hide_a_line_of_the_plan(self):
+        package = self.load(self.make(title="FAKE\u00a0\u00e9valuation\x1b[2K\r\n  unchanged\u202e"))
+        self.assertEqual(package.title, "FAKE\u00a0\u00e9valuation\ufffd[2K\ufffd\ufffd  unchanged\ufffd")
+        self.assertEqual(formsjson.printable("\ud800"), "\ufffd")
+        for path in ("/form/a\n", "/form/a\x1b[2K", "//evil.example/x?y", "/form/../login", "form/a", "/form/\u00e9"):
+            with self.subTest(path):
+                self.refuse(self.make(name="address", registration=addresses(path)), "does not match|must not match")
+        self.refuse(self.make(name="source", storage={"format": 1, "backend": "mapped", "source": "a\x1b[2K"}),
+                    "does not match")
 
     def test_a_missing_extra_or_changed_file_is_refused(self):
         directory = self.make()

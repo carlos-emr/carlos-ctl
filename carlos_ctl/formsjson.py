@@ -12,6 +12,7 @@ understood must never count as a rule that passed.
 import json
 import os
 import re
+import unicodedata
 from typing import Any, Dict, Iterator, Optional
 
 from . import util
@@ -76,6 +77,12 @@ def dump(value: Any) -> bytes:
     return (json.dumps(value, ensure_ascii=False, indent=1, sort_keys=True) + "\n").encode("utf-8")
 
 
+def printable(text: str) -> str:
+    """Text of a package for the terminal. No control or formatting character
+    in a title can hide a line of the plan that an operator confirms, or add one."""
+    return "".join(ch if ch.isprintable() or unicodedata.category(ch) == "Zs" else "\ufffd" for ch in text)
+
+
 class Schemas:
     """The specification v1 of one deployed web application."""
 
@@ -86,10 +93,13 @@ class Schemas:
     def available(self) -> bool:
         return os.path.isfile(os.path.join(self.directory, "policy.schema.json"))
 
-    def check(self, value: Any, schema: str, name: str) -> None:
-        """Refuse `value` with the place and the rule of its first fault."""
+    def check(self, value: Any, schema: str, name: str, definition: Optional[str] = None) -> None:
+        """Refuse `value` with the place and the rule of its first fault.
+
+        `definition` names one of the schema's `$defs` instead of the whole document."""
         document = self._load(schema + ".schema.json")
-        for pointer, rule in self._faults(value, document, document, ""):
+        rules = document if definition is None else document["$defs"][definition]
+        for pointer, rule in self._faults(value, rules, document, ""):
             raise FormsError(f"{name}: {pointer or '/'} {rule}")
 
     def _load(self, file: str) -> Any:
@@ -141,6 +151,10 @@ class Schemas:
     def _enum(self, value, rule, rules, document, at):
         if not any(type(value) is type(item) and value == item for item in rule):
             yield at, "must be one of " + ", ".join(json.dumps(item) for item in rule)
+
+    def _not(self, value, rule, rules, document, at):
+        if not any(self._faults(value, rule, document, at)):
+            yield at, f"must not match {json.dumps(rule)}"
 
     def _pattern(self, value, rule, rules, document, at):
         if isinstance(value, str) and not matches(rule, value):

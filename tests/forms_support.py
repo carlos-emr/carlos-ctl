@@ -52,13 +52,19 @@ def digest_of(directory):
         return hashlib.sha256(fh.read()).hexdigest()
 
 
+def addresses(*paths):
+    """A registration that claims these addresses."""
+    return {"format": 1, "aliases": {"paths": [{"path": path} for path in paths]}}
+
+
 def source(key="fakeHistory", table="formFakeHistory", **members):
     return {"key": key, "label": f"FAKE {key}", "names": [key], "write": "none",
             "relations": {"record": {"table": table, "id": "ID", "patient": "demographic_no"}}, **members}
 
 
 class FakeApplication:
-    """Answers like the application: every package is good unless `refuse` names it by id."""
+    """Answers like the application: every package is good unless `refuse` names it by id,
+    or it claims an address that the policy does not grant."""
 
     def __init__(self):
         self.refuse, self.problems, self.asked, self.unavailable = {}, [], [], None
@@ -73,10 +79,21 @@ class FakeApplication:
         verdict = formsverifier.Verdict(problems=list(self.problems))
         for item in policy["packages"]:
             assert os.path.isfile(os.path.join(generation, item["path"], "manifest.json"))
+            if item["state"] != "revoked" and set(self._claimed(generation, item)) - set(item.get("addresses", ())):
+                verdict.packages[item["manifest"]] = ("NOT_APPROVED", "The site has not granted the addresses")
+                continue
             key = next((key for key in (item["manifest"], item["id"]) if key in self.refuse), None)
             verdict.packages[item["manifest"]] = self.refuse[key] if key else (
                 "REVOKED" if item["state"] == "revoked" else formsverifier.GOOD, "")
         return verdict
+
+    @staticmethod
+    def _claimed(generation, item):
+        try:
+            with open(os.path.join(generation, item["path"], "assets", "registration.json"), "rb") as fh:
+                return [alias["path"] for alias in json.load(fh).get("aliases", {}).get("paths", ())]
+        except FileNotFoundError:
+            return []
 
 
 class EmptyDatabase:

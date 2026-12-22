@@ -17,6 +17,21 @@ from .formsdb import Reference
 from .formsjson import FormsError
 from .formspackage import Package
 
+
+@dataclass(frozen=True)
+class Grant:
+    """Something that a package can ask for and only the operator can give.
+
+    `member` is its name in the policy, in Package and in Request."""
+    member: str
+    option: str
+    name: str
+    allows: str
+
+
+GRANTS = (Grant("sources", "--grant-source", "source", "may read and use the source"),
+          Grant("addresses", "--grant-address", "address", "answers the address"))
+
 #: An editor that was open when its release was replaced can still save. After
 #: a day no session can hold one, and an unused release may go.
 SETTLED = 24 * 3600
@@ -84,6 +99,7 @@ class Request:
     """What the operator asked an install for."""
     packages: Sequence[Package]
     sources: Set[str] = field(default_factory=set)
+    addresses: Set[str] = field(default_factory=set)
     opens: Tuple[str, ...] = ()
     required: bool = False
     history: bool = False
@@ -114,12 +130,16 @@ def install(installed: Installed, request: Request, site: Site) -> Plan:
     missing = []
     for package in packages:
         plan.packages[package.digest] = package
-        missing += [(package, key) for key in _put(plan, installed, package, request, site)]
+        given = _put(plan, installed, package, request, site)
+        missing += [(package, grant, key) for grant in GRANTS
+                    for key in getattr(package, grant.member) if key not in given[grant.member]]
     if missing:
-        raise FormsError("these packages ask for historical records that nobody granted to them:\n"
-                         + "\n".join(f"  {package.id} {package.release}: source {key}" for package, key in missing)
-                         + "\nIf these records belong to these forms, repeat the command with "
-                         + " ".join(f"--grant-source {key}" for key in sorted({key for _, key in missing})))
+        raise FormsError("these packages ask for something that nobody granted to them:\n"
+                         + "\n".join(f"  {package.id} {package.release}: {grant.name} {key}"
+                                     for package, grant, key in missing)
+                         + "\nA source holds earlier records. An address is a page of CARLOS that the form replaces "
+                         "for everyone.\nIf they belong to these forms, repeat the command with "
+                         + " ".join(dict.fromkeys(f"{grant.option} {key}" for _, grant, key in missing)))
     _check_sources(plan, packages, site)
     if plan.changed:
         _drop_unused(plan, installed, site)
@@ -141,9 +161,10 @@ def refuse_repeats(packages: Sequence[Package]) -> None:
 
 
 def _refuse_unknown_options(packages: Sequence[Package], request: Request) -> None:
-    unused = request.sources - {key for package in packages for key in package.sources}
-    if unused:
-        raise FormsError(f"no package of this command asks for the source {', '.join(sorted(unused))}")
+    for grant in GRANTS:
+        unused = getattr(request, grant.member) - {key for package in packages for key in getattr(package, grant.member)}
+        if unused:
+            raise FormsError(f"no package of this command asks for the {grant.name} {', '.join(sorted(unused))}")
     if request.opens and len(packages) != 1:
         raise FormsError("--opens is a decision about one package; install that package alone")
     if request.opens and request.history:
@@ -154,8 +175,14 @@ def _version(release: str) -> Tuple[int, ...]:
     return tuple(int(part) for part in release.split("."))
 
 
-def _put(plan: Plan, installed: Installed, package: Package, request: Request, site: Site) -> List[str]:
-    """Add one package to the plan. Returns the sources it lacks a grant for."""
+def granted(items: Iterable[dict], package: Package, member: str) -> Set[str]:
+    """What the operator gave this form before: to its active release, and to exactly this package."""
+    return {key for item in items for key in item.get(member, ())
+            if item["manifest"] == package.digest or (item["id"], item["state"]) == (package.id, "active")}
+
+
+def _put(plan: Plan, installed: Installed, package: Package, request: Request, site: Site) -> Dict[str, Set[str]]:
+    """Add one package to the plan. Returns everything that is granted to it."""
     name, item, old = f"{package.id} {package.release}", plan.items.get(package.digest), installed.active(package.id)
     for other in plan.items.values():
         if (other["id"], other["release"]) == (package.id, package.release) and other["manifest"] != package.digest:
@@ -163,9 +190,8 @@ def _put(plan: Plan, installed: Installed, package: Package, request: Request, s
                              "A changed form needs a new release number.")
     if item is not None and item["state"] == "revoked" and not request.unrevoke:
         raise FormsError(f"{name} was revoked on this site; --unrevoke installs it again")
-    granted = set(request.sources)
-    for known in (item, old):
-        granted.update(known.get("sources", ()) if known else ())
+    grants = {grant.member: getattr(request, grant.member) | granted(installed.items.values(), package, grant.member)
+              for grant in GRANTS}
     state = "active"
     if request.history and (item is None or item["state"] != "active"):
         state = "history"
@@ -173,7 +199,8 @@ def _put(plan: Plan, installed: Installed, package: Package, request: Request, s
         raise FormsError(f"{name} is older than the active release {old['release']}. Use --history to install it "
                          "only for the records that were saved with it, or 'carlos-ctl forms rollback'.")
     new = {"id": package.id, "release": package.release, "manifest": package.digest, "path": package.directory,
-           "state": state, "sources": sorted(granted & set(package.sources)), "operations": list(package.operations),
+           "state": state, "operations": list(package.operations),
+           **{member: sorted(keys & set(getattr(package, member))) for member, keys in grants.items()},
            "opens": sorted({*request.opens, *(item or {}).get("opens", ())}),
            "required": state == "active" and (request.required or bool((old or {}).get("required")))}
     new = {key: value for key, value in new.items() if value not in ([], False)}
@@ -183,11 +210,12 @@ def _put(plan: Plan, installed: Installed, package: Package, request: Request, s
             plan.say("repair", name, "the installed copy is damaged and will be replaced")
         else:
             plan.say("unchanged", name)
-        return sorted(set(package.sources) - granted)
+        return grants
     plan.changed = True
     details = [f"sha256 {package.digest}", _storage(package)]
     before = old or item or {}
-    details += _added("may read and use the source", new, before, "sources")
+    for grant in GRANTS:
+        details += _added(grant.allows, new, before, grant.member)
     details += _added("may use the operation", new, before, "operations")
     if new.get("opens"):
         details.append("presents records of " + ", ".join(digest[:12] for digest in new["opens"]))
@@ -205,7 +233,7 @@ def _put(plan: Plan, installed: Installed, package: Package, request: Request, s
         plan.say("update", f"{package.id} {old['release']} -> {package.release}  {title}",
                  f"{records} saved records of {old['release']} keep that release", *details)
     plan.items[package.digest] = new
-    return sorted(set(package.sources) - granted)
+    return grants
 
 
 def _retire(item: dict, state: str = "history") -> None:
@@ -325,19 +353,21 @@ def rollback(installed: Installed, target: Installed, site: Site, find) -> Plan:
 
     Releases that records were saved with in the meantime come along as history,
     a revoked release stays revoked, and the site inventory stays the current
-    one. `find(digest)` looks for an intact copy in all generations.
+    one. `find(digest)` looks for an intact copy and its policy in all generations.
     """
     plan = Plan({digest: dict(item) for digest, item in target.items.items()},
                 installed.inventory if installed.name else target.inventory, dict(target.packages), content=target.name)
     wanted = set(site.references) if site.references is not None else installed.openable()
     for digest in sorted(wanted - openable(plan.items.values())):
-        item = installed.items.get(digest)
-        package = installed.packages.get(digest) or find(digest)
+        item, package = installed.items.get(digest), installed.packages.get(digest)
+        if package is None:
+            # With what was granted to it there, unless the generation in use says something else.
+            found, package = find(digest) or (None, None)
+            item = item or found
         if package is None or digest in plan.items:
             continue
-        kept = dict(item) if item else {"id": package.id, "release": package.release, "manifest": digest,
-                                        "path": package.directory, "operations": list(package.operations)}
-        if item is None or item["state"] == "active":
+        kept = dict(item)
+        if kept["state"] == "active":
             _retire(kept)
         plan.items[digest], plan.packages[digest] = kept, package
         plan.changed = True

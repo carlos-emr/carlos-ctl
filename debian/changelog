@@ -3,7 +3,8 @@ carlos-ctl (1.6.0) resolute; urgency=medium
   * Add the forms commands, which install, check, update, remove and roll
     back native form packages. A change is a complete new generation and
     takes effect in one step, without a restart. Releases that saved
-    records need stay installed.
+    records need stay installed. A historical source or an address of
+    CARLOS is only given to a package by an explicit option.
   * Add forms inventory apply for the historical sources of a site, and
     forms convert-engine, which converts one MyISAM table to Aria after
     an explicit confirmation.

@@ -82,15 +82,17 @@ def _read(text: str) -> Verdict:
         answer = formsjson.parse(text.encode("utf-8", "replace"), "answer")
         if answer["format"] != 1:
             raise unreadable
-        verdict = Verdict({item["manifest"]: (item["state"], item.get("detail") or "") for item in answer["packages"]})
+        verdict = Verdict({item["manifest"]: (item["state"], formsjson.printable(item.get("detail") or ""))
+                           for item in answer["packages"]})
         for problem in answer["problems"]:
             place = " ".join(str(problem[key]) for key in ("file", "pointer") if problem.get(key))
-            message = f"{place}: {problem['message']}" if place else str(problem["message"])
+            text = formsjson.printable(str(problem["message"]))
+            message = f"{formsjson.printable(place)}: {text}" if place else text
             manifest = problem.get("manifest")
             if manifest in verdict.packages:
                 state, detail = verdict.packages[manifest]
                 # The state of a package often repeats its problem.
-                if str(problem["message"]) not in detail:
+                if text not in detail:
                     verdict.packages[manifest] = state, f"{detail}; {message}" if detail else message
             else:
                 verdict.problems.append(message)

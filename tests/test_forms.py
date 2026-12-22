@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from carlos_ctl import forms, formsdb, formsroot, provision
-from tests.forms_support import FormsTestCase, digest_of, source, tree
+from tests.forms_support import FormsTestCase, addresses, digest_of, source, tree
 
 
 class InstallTest(FormsTestCase):
@@ -226,6 +226,68 @@ class SourceTest(FormsTestCase):
         self.ok("install", self.mapped(), "--grant-source", "fakeHistory", "--yes")
         self.refused("install", self.mapped(form="fake-second"), "--grant-source", "fakeHistory", "--yes",
                      says="both want to keep their records")
+
+
+class AddressTest(FormsTestCase):
+
+    def form(self, *paths, release="1.0.0", form="fake-visit"):
+        return self.package(form, release, registration=addresses(*paths))
+
+    def granted(self):
+        return {item["release"]: item.get("addresses") for item in self.root.policy(self.root.current())}
+
+    def test_an_address_needs_a_grant(self):
+        package = self.form("/form/formfake", "/form/formfakepg2", "/form/formfake")
+        for argv in (("--yes",), ("--dry-run",), ("--grant-address", "/form/formfake", "--yes")):
+            output = self.refused("install", package, *argv, says="fake-visit 1.0.0: address /form/formfakepg2\n")
+            self.assertEqual("--grant-address /form/formfake " in output, len(argv) == 1, output)
+        self.assertEqual((self.root.names(), self.application.asked), ([], []))
+        output = self.ok("install", package, "--grant-address", "/form/formfake", "--grant-address",
+                         "/form/formfakepg2", "--yes")
+        self.assertIn("answers the address /form/formfakepg2\n", output)
+        self.assertEqual(self.granted(), {"1.0.0": ["/form/formfake", "/form/formfakepg2"]})
+
+    def test_an_update_keeps_the_grants_and_asks_for_a_new_address(self):
+        self.ok("install", self.form("/form/a", "/form/b"), "--grant-address", "/form/a", "--grant-address", "/form/b",
+                "--yes")
+        self.install(self.form("/form/a", release="1.1.0"))
+        update = self.form("/form/a", "/logout", release="1.2.0")
+        self.refused("install", update, "--yes", says="with --grant-address /logout")
+        self.assertNotIn("address /form/a", self.output)
+        output = self.ok("install", update, "--grant-address", "/logout", "--yes")
+        self.assertIn("answers the address /logout (NEW)", output)
+        self.assertIn("answers the address /form/a\n", output)
+        self.assertEqual(self.granted(), {"1.0.0": ["/form/a", "/form/b"], "1.1.0": ["/form/a"],
+                                          "1.2.0": ["/form/a", "/logout"]})
+        # What only an earlier release had is not a permission any more.
+        self.refused("install", self.form("/form/b", release="1.3.0"), "--yes", says="with --grant-address /form/b")
+
+    def test_a_grant_belongs_to_one_form(self):
+        self.ok("install", self.form("/form/a"), "--grant-address", "/form/a", "--yes")
+        self.refused("install", self.form("/form/a", form="fake-second"), "--yes", says="fake-second 1.0.0: address /form/a")
+        self.refused("install", self.package("fake-plain"), "--grant-address", "/form/a", "--yes",
+                     says="no package of this command asks for the address /form/a")
+
+    def test_verify_shows_what_is_not_granted(self):
+        package = self.form("/form/a", "/form/b")
+        self.assertIn("asks for the address /form/a, not granted here yet (--grant-address /form/a)",
+                      self.ok("verify", package))
+        self.ok("install", self.form("/form/a", release="0.9.0"), "--grant-address", "/form/a", "--yes")
+        output = self.ok("verify", package)
+        self.assertIn("asks for the address /form/a\n", output)
+        self.assertIn("asks for the address /form/b, not granted here yet", output)
+
+    def test_a_release_that_a_rollback_fetches_brings_its_grants(self):
+        self.install(self.package("fake-other"))
+        earlier, needed = self.root.current(), self.form("/form/a", release="2.0.0")
+        self.ok("install", needed, "--grant-address", "/form/a", "--yes")
+        self.saved(needed)
+        with open(os.path.join(self.path, "CURRENT"), "w", encoding="ascii") as fh:
+            fh.write("damaged")  # nothing is known about the generation in use
+        output = self.ok("rollback", earlier, "--yes")
+        self.assertNotIn("cannot use", output)
+        self.assertEqual(self.granted(), {"1.0.0": None, "2.0.0": ["/form/a"]})
+        self.assertEqual(self.states()["fake-visit", "2.0.0"], "history")
 
 
 class OpensTest(FormsTestCase):

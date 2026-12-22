@@ -108,11 +108,12 @@ def _pairs(plan: Plan, root: formsroot.Root) -> List[Tuple[dict, Package]]:
     for digest, item in plan.items.items():
         package = plan.packages.get(digest)
         if package is None:
-            package = root.find(digest)
-            if package is None:
+            found = root.find(digest)
+            if found is None:
                 raise FormsError(f"the installed copy of {item['id']} {item['release']} is damaged or missing and no "
                                  f"other generation has it (sha256 {digest}). Install the same package again, with "
                                  "--history if it is not the active release, or restore it from the backup.")
+            package = found[1]
             plan.say("repair", f"{item['id']} {item['release']}", "from another generation")
         pairs.append((item, package))
     return pairs
@@ -194,8 +195,8 @@ def _change(options) -> Iterator[formsroot.Root]:
 def _install(options) -> int:
     with _change(options) as root, _opened(options.package, root.schemas) as packages:
         installed = Installed.load(root)
-        request = formsplan.Request(packages, set(options.grant_source), tuple(options.opens), options.required,
-                                    options.history, options.unrevoke)
+        request = formsplan.Request(packages, set(options.grant_source), set(options.grant_address), tuple(options.opens),
+                                    options.required, options.history, options.unrevoke)
         plan = formsplan.install(installed, request, _site(installed, _database()))
         return _carry_out(root, installed, plan, "install", options)
 
@@ -246,7 +247,7 @@ def _verify(options) -> int:
     root = formsroot.Root()
     with _opened(options.package, root.schemas) as packages:
         formsplan.refuse_repeats(packages)
-        inventory = _known_inventory(root)
+        inventory, items = _in_use(root)
         known = {item["key"] for item in inventory["sources"]}
         database = _database()
         if database is not None:
@@ -256,8 +257,8 @@ def _verify(options) -> int:
         inventory = {**inventory, "sources": [*inventory["sources"], *(
             {"key": key, "label": key, "relations": {"record": {"table": "unknown"}}} for key in unknown)]}
         pairs = [({"id": package.id, "release": package.release, "manifest": package.digest, "path": package.directory,
-                   "state": "active", "sources": list(package.sources), "operations": list(package.operations)},
-                  package) for package in packages]
+                   "state": "active", "sources": list(package.sources), "addresses": list(package.addresses),
+                   "operations": list(package.operations)}, package) for package in packages]
         with formsroot.candidate(pairs, inventory, root.schemas) as directory:
             verdict = formsverifier.verify(directory)
         for text in verdict.problems:
@@ -268,19 +269,26 @@ def _verify(options) -> int:
             good = good and verdict.state(package.digest) == formsverifier.GOOD
             print(f"{package.id} {package.release}  {state}")
             print(f"  sha256 {package.digest}")
-            for text, values in (("asks for the source", package.sources), ("uses the operation", package.operations)):
-                for value in values:
-                    print(f"  {text} {value}" + (", which this site does not know" if value in unknown else ""))
+            for grant in formsplan.GRANTS:
+                here = None if items is None else formsplan.granted(items, package, grant.member)
+                for value in getattr(package, grant.member):
+                    remark = (", which this site does not know" if grant.member == "sources" and value in unknown else
+                              f", not granted here yet ({grant.option} {value})" if here is not None and value not in here
+                              else "")
+                    print(f"  asks for the {grant.name} {value}{remark}")
+            for value in package.operations:
+                print(f"  uses the operation {value}")
         return 0 if good else PROBLEM
 
 
-def _known_inventory(root: formsroot.Root) -> dict:
-    """The site inventory, if this user can read it. A package can be checked without one."""
+def _in_use(root: formsroot.Root) -> Tuple[dict, Optional[List[dict]]]:
+    """Inventory and policy of this site, if this user can read them. A package can be checked without them."""
     try:
-        return root.inventory(root.current())
+        name = root.current()
+        return root.inventory(name), root.policy(name) if name else []
     except FormsError as exc:
-        warn(f"checking without the inventory of this site: {exc}")
-        return formsroot.EMPTY_INVENTORY
+        warn(f"checking without the inventory and the permissions of this site: {exc}")
+        return formsroot.EMPTY_INVENTORY, None
 
 
 def _list_generations(options) -> int:
@@ -645,6 +653,8 @@ def _parser() -> argparse.ArgumentParser:
     install.add_argument("package", nargs="+", metavar="DIR|ARCHIVE")
     install.add_argument("--grant-source", action="append", default=[], metavar="KEY",
                          help="let the package read and use this historical source; repeat for more")
+    install.add_argument("--grant-address", action="append", default=[], metavar="PATH",
+                         help="let the package answer this address of CARLOS; repeat for more")
     install.add_argument("--required", action="store_true", help="refuse a later removal")
     install.add_argument("--history", action="store_true", help="only for records that were saved with this release")
     install.add_argument("--opens", action="append", default=[], type=_digest, metavar="SHA256",

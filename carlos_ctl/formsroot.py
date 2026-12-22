@@ -144,13 +144,13 @@ class Root:
                              f"the policy says {item['id']} {item['release']}")
         return package
 
-    def find(self, digest: str) -> Optional[Package]:
-        """An intact copy of a release in any generation, the newest first."""
+    def find(self, digest: str) -> Optional[Tuple[dict, Package]]:
+        """An intact copy of a release in any generation, the newest first, with its line of that policy."""
         for name in reversed(self.names()):
             try:
                 for item in self.policy(name):
                     if item["manifest"] == digest:
-                        return self.package(name, item)
+                        return item, self.package(name, item)
             except FormsError:
                 continue  # this copy or its generation is damaged: an older one can be intact
         return None

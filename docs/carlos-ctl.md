@@ -166,7 +166,7 @@ See [Native forms](#native-forms-1) for how these work together.
 |---|---|
 | `forms status [--json] [--quick]` | The generation in use, every form with its state and number of saved records, historical sources without a form, and everything that is wrong. Exit status 0: in order; 1: a problem; 3: something could not be checked, for example because MariaDB did not answer. `--quick` neither asks CARLOS nor counts historical rows |
 | `forms verify DIR\|ARCHIVE...` | Check packages without installing them |
-| `forms install DIR\|ARCHIVE...` | Install or update forms. Shows the change and asks (`--dry-run`, `--yes`). `--grant-source KEY`, `--required`, `--history`, `--opens SHA256`, `--unrevoke` |
+| `forms install DIR\|ARCHIVE...` | Install or update forms. Shows the change and asks (`--dry-run`, `--yes`). `--grant-source KEY`, `--grant-address PATH`, `--required`, `--history`, `--opens SHA256`, `--unrevoke` |
 | `forms remove ID` | Stop new records of a form. Saved records stay readable, unless `--revoke` is given. `--release`, `--allow-required` |
 | `forms rollback [GENERATION]` | Go back to the previous generation, or to the one named |
 | `forms list-generations [--json]` | The generations on this host |
@@ -236,9 +236,15 @@ sudo carlos-ctl forms install ./my-form-1.2.0.zip
 
 - A package is a directory, a zip or a tar archive. Links, unlisted files, wrong
   digests, paths that lead out of the package and oversized archives are refused.
-- The plan names new permissions with `(NEW)`: the operations that the package
-  uses, and the historical sources that it wants to read. A source also needs
-  `--grant-source KEY`. An update keeps the permissions of the release before it.
+- The plan shows what the package may do: the operations that it uses, the
+  historical sources that it reads, and the addresses that it answers. In an
+  update, `(NEW)` marks what the release before it could not do.
+- A source and an address are never given silently. Without a permission the
+  command stops, names each one, and shows the options to add:
+  `--grant-source KEY` and `--grant-address PATH`. An address is a page of CARLOS
+  that the form replaces for everyone, such as `/form/formexample`; refuse any that
+  is not a former page of this form. `forms verify` shows the same beforehand. An
+  update keeps the permissions of the release before it.
 - One release number has one content. An older release is refused, unless
   `--history` installs it for the records that were saved with it.
 - The release that an update replaces stays installed, because its records open
