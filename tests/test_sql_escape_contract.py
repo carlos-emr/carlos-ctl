@@ -636,10 +636,14 @@ class TestTheAdaptiveRuleIsTheSameRule(unittest.TestCase):
     def test_the_rule_is_exercised_over_the_shipped_manifest(self):
         """Every adaptive column the manifest ships, offered in its own
         CARLOS type (copied) and as a date where it is not one (not)."""
-        # Deployed format-4 manifests can predate adaptive columns. The
-        # current CLI fixture is the mandatory nonempty regression corpus.
+        # The format-8 release profile has no adaptive entries. Retain the
+        # complete set of rules from the legacy o19map-11+a5155435 fixture
+        # outside the refreshable manifest snapshot (CLI commit 5da9399).
+        historical = Path(MANIFEST_FIXTURES).parent / "o19-adaptive-11.json"
+        legacy = json.loads(historical.read_text(encoding="utf-8"))
+        self.assertEqual(self.check_adaptive_rules(legacy), 77)
         fixture = json.loads(Path(MANIFEST_FIXTURES, "o19map_schema.json").read_text(encoding="utf-8"))
-        self.assertGreater(self.check_adaptive_rules(fixture["TABLES"]), 20)
+        self.check_adaptive_rules(fixture["TABLES"])
         self.check_adaptive_rules(o19map_schema.TABLES)
 
     def check_adaptive_rules(self, tables):

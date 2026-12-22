@@ -50,7 +50,7 @@ import time
 from typing import (Callable, Dict, Iterator, List, Optional,
                     Sequence, Set, Tuple)
 
-from . import (o19_preflight, o19billing, o19bundle, o19debug, o19digest, o19docs,
+from . import (o19_preflight, o19billing, o19bundle, o19debug, o19digest, o19docs, o19forms,
                o19etl, o19host, o19ledger, o19manifest, o19map_props, o19map_schema,
                o19report, o19sql, o19sources, phones, schema_contract)
 from .util import (die, genpw, genrandom, log, run, warn)
@@ -2112,6 +2112,13 @@ def run_p2(ctx) -> Dict:
                 "access-changes", o19_preflight.BLOCKER,
                 "configured access may change after the import", "\n".join(access_changes),
                 accept=o19etl.ACCESS_CHANGES_ACCEPT))
+    form_problems = o19forms.manifest_problems(o19map_schema.TABLES, staged_tables, ctx["province"])
+    form_problems.extend(o19forms.province_problems(query, STAGING_SCHEMA, staged_tables,
+                                                     ctx["province"], o19map_schema.TABLES))
+    for problem in form_problems:
+        report["findings"].append(o19_preflight.finding(
+            "native-form-package-contract", o19_preflight.BLOCKER,
+            "incompatible native form migration", problem))
     billing_problems = o19billing.manifest_problems(
         o19map_schema.TABLES,
         [name for name in o19billing.TABLES
@@ -2535,6 +2542,11 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
     # accepted content differences: cleanup would otherwise lose originals.
     ok.extend(billing_ok)
     bad.extend(billing_bad)
+    form_ok, form_bad = o19forms.verify(
+        ctx["query"], STAGING_SCHEMA, ctx["target_db"], src_info, dst_info,
+        o19map_schema.TABLES, ctx.get("province", "on"))
+    ok.extend(form_ok)
+    bad.extend(form_bad)
     # the KEYS of every differing row, for the private details file. A
     # primary key joins straight back to a patient, an appointment or a
     # bill, so the report gets the count and this file gets the keys.

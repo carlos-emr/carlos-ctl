@@ -75,7 +75,7 @@ import subprocess
 import sys
 
 # === BEGIN GENERATED DATA (generate_manifests.py) ===
-SCHEMA_MAP_VERSION = 'o19map-10+708182f9'
+SCHEMA_MAP_VERSION = 'o19map-12+9b55a721'
 O19_PROFILE = 'on'
 SUPPORTED_PROVINCES = ['on', 'bc']
 REQUIRED_TABLES = [
@@ -417,6 +417,9 @@ KNOWN_TABLES = {
     'formAnnual': 'copy',
     'formAnnualV2': 'copy',
     'formBCAR2007': 'archive',
+    'formBCAR2020': 'copy',
+    'formBCAR2020Data': 'copy',
+    'formBCAR2020Text': 'copy',
     'formBCHP': 'copy',
     'formBPMH': 'copy',
     'formCESD': 'copy',
@@ -434,6 +437,7 @@ KNOWN_TABLES = {
     'formIntakeHx': 'archive',
     'formIntakeInfo': 'copy',
     'formInternetAccess': 'copy',
+    'formInvoice': 'copy',
     'formLabReq': 'copy',
     'formLabReq07': 'copy',
     'formLabReq10': 'copy',
@@ -457,6 +461,7 @@ KNOWN_TABLES = {
     'formRourke': 'copy',
     'formRourke2006': 'copy',
     'formRourke2009': 'copy',
+    'formRourke2017': 'copy',
     'formSF36': 'copy',
     'formSF36Caregiver': 'copy',
     'formSatisfactionScale': 'copy',
@@ -467,6 +472,7 @@ KNOWN_TABLES = {
     'formTreatmentPref': 'copy',
     'formType2Diabetes': 'archive',
     'formVTForm': 'copy',
+    'form_boolean_value': 'copy',
     'form_hsfo2_visit': 'copy',
     'form_hsfo_visit': 'archive',
     'formchf': 'copy',
@@ -779,8 +785,6 @@ DROPPED_PROP_PREFIXES = [
     'CBI_',
     'clinicaid',
     'indivica',
-    'consultation_indivica',
-    'eform_generator_indivica',
     'spire_',
     'redirectstudysite_',
     'sharingcenter',
@@ -790,7 +794,6 @@ DROPPED_PROP_PREFIXES = [
     'logintext',
     'logintitle',
     'eaaps.',
-    'health_tracker',
     'streethealth',
     'hsfo',
     'osp.',
@@ -985,7 +988,7 @@ APPOINTMENT_STATUS_RULES = {
     'carlos_added': ['f', 'h'],
 }
 PROFILE_BC = {
-    'SCHEMA_MAP_VERSION': 'o19map-10+b3a61e82',
+    'SCHEMA_MAP_VERSION': 'o19map-12+e0c38e8f',
     'O19_PROFILE': 'bc',
     'PATIENT_DATA_TABLES': [
         'DrugDispensing',
@@ -1314,6 +1317,9 @@ PROFILE_BC = {
         'formBCAR': 'copy',
         'formBCAR2007': 'copy',
         'formBCAR2012': 'copy',
+        'formBCAR2020': 'copy',
+        'formBCAR2020Data': 'copy',
+        'formBCAR2020Text': 'copy',
         'formBCBirthSumMo': 'copy',
         'formBCBirthSumMo2008': 'copy',
         'formBCClientChartChecklist': 'copy',
@@ -1337,6 +1343,7 @@ PROFILE_BC = {
         'formIntakeHx': 'archive',
         'formIntakeInfo': 'copy',
         'formInternetAccess': 'copy',
+        'formInvoice': 'copy',
         'formLabReq': 'copy',
         'formLabReq07': 'archive',
         'formLabReq10': 'archive',
@@ -1359,6 +1366,7 @@ PROFILE_BC = {
         'formRourke': 'copy',
         'formRourke2006': 'copy',
         'formRourke2009': 'copy',
+        'formRourke2017': 'copy',
         'formSF36': 'copy',
         'formSF36Caregiver': 'copy',
         'formSatisfactionScale': 'copy',
@@ -1370,6 +1378,7 @@ PROFILE_BC = {
         'formType2Diabetes': 'archive',
         'formVTForm': 'copy',
         'formWCB': 'copy',
+        'form_boolean_value': 'copy',
         'form_hsfo2_visit': 'copy',
         'form_hsfo_visit': 'archive',
         'formchf': 'copy',

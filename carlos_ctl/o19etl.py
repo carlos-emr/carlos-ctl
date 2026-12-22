@@ -37,7 +37,7 @@ import time
 from contextlib import nullcontext
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
-from . import o19billing, o19debug, o19digest, o19map_schema, o19_preflight, schema_contract
+from . import o19billing, o19debug, o19digest, o19forms, o19map_schema, o19_preflight, schema_contract
 from .util import sql_escape, warn
 
 # Version 7 requires consent approval before copy and explicit administrative role grants.
@@ -830,7 +830,6 @@ def copy_statement(table: str, entry: dict, src_schema: str,
     the columns whose double-encoded text this run rewrites."""
     refuse_write_without_archive(table, entry, archive_schema)
     cols = entry["cols"]
-    archived = entry.get("archived_cols") or {}
     supplied = primitive_supplied_columns(entry, dst_cols)
     targets = ", ".join(
         "`{0}`".format(c) for c in cols + [c for c, _ in supplied])
@@ -839,13 +838,7 @@ def copy_statement(table: str, entry: dict, src_schema: str,
     # and sanitizing anyway would rewrite a zero date to NULL and make
     # the archive differ from what the clinic had
     exprs = ", ".join(
-        [source_expr(entry, c, repaired, archive_schema,
-                     dst_cols[c]["nullable"])
-         if c in archived else
-         sanitize_expr(source_expr(entry, c, repaired, archive_schema,
-                                   dst_cols[c]["nullable"]),
-                       dst_cols[c])
-         for c in cols]
+        [written_expr(entry, c, dst_cols, repaired, archive_schema) for c in cols]
         # a column CARLOS added after the fork and maps as a Java
         # primitive: no source to select, and NULL is a row the
         # application cannot load
@@ -4196,6 +4189,11 @@ def etl_precheck_problems(ctx, plain, query, src_schema: str,
     problems.extend(unknown_manifest_classes(o19map_schema.TABLES))
     problems.extend(o19billing.precheck(query, src, dst_info, src_info, effective,
                                       province=ctx.get("province", "on")))
+    problems.extend(o19forms.precheck(plain, src, src_info, dst_info, o19map_schema.TABLES,
+                                      ctx.get("province", "on")))
+    for table in o19forms.KEYS:
+        if repairs.get(table):
+            problems.append(table + ": native form history cannot be rewritten by charset repair")
     # only a ranked COPY applies the rule: a merge never builds the
     # helper, so a Consent entry of any other shape is refused too
     consent = effective.get(CONSENT_TABLE)
@@ -4879,6 +4877,21 @@ def etl_copy_table(run: 'EtlRun', table: str, entry: dict, tstate: dict,
         return o19debug.operation(diagnostics, "P4", name, context if fields is None else fields,
                                   entry.get("chunk_by"), window, tstate.get("done_through"), scope=scope)
 
+    if entry.get("native_form") == o19forms.RULE:
+        # Precheck admits only an unfiltered, single-statement native copy.
+        # Never use the generic retry DELETE for clinical histories.
+        if not tstate.get("done"):
+            with operation("verify native target before checkpoint", fields=target, scope="whole table"):
+                try:
+                    committed = o19forms.committed_copy(
+                        plain, src, dst, table, run.src_info[table], tstate.get("started"))
+                except ValueError as exc:
+                    raise QueryError(str(exc)) from exc
+            if committed:
+                tstate["done"] = True
+                save_progress(state_dir, progress)
+                counts["copy"] += 1
+                return
     if not hasattr(run, "copy_primary_keys"):
         with operation("read target primary keys", fields={"target_schema": dst}, scope="schema metadata"):
             run.copy_primary_keys = primary_key_columns(plain, dst)
@@ -4984,7 +4997,7 @@ def etl_copy_table(run: 'EtlRun', table: str, entry: dict, tstate: dict,
                 with operation("clear replaceable target rows", fields=target):
                     query(seed_group_retry_delete(
                         table, dst, admin_user, admin_pn or "", dcols))
-            elif entry.get("replace_seed") or tstate.get("started"):
+            elif entry.get("native_form") != o19forms.RULE and (entry.get("replace_seed") or tstate.get("started")):
                 with operation("clear replaceable target rows", fields=target, scope="whole table"):
                     query("DELETE FROM `{0}`.`{1}`".format(dst, table))
             tstate["started"] = True
@@ -6062,7 +6075,8 @@ def written_expr(entry: dict, col: str, dst_cols: Dict[str, dict],
     must not be sanitized here either."""
     e = source_expr(entry, col, repaired, archive_schema,
                     dst_cols[col]["nullable"])
-    if col in (entry.get("archived_cols") or {}):
+    # Preserve zero dates as well as SQL NULL in the original form history.
+    if entry.get("native_form") == o19forms.RULE or col in (entry.get("archived_cols") or {}):
         return e
     return sanitize_expr(e, dst_cols[col])
 

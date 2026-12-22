@@ -10,6 +10,8 @@ Build-Depends:
 # Ubuntu-specific man-db false positive is overridden.
  python3 (>= 3.12),
  python3-bcrypt,
+# The nginx configuration tests run openssl rand during initialization.
+ openssl,
  groff-base
 Standards-Version: 4.7.0
 Homepage: https://github.com/carlos-emr/carlos-ctl
