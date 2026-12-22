@@ -16,6 +16,7 @@ is already complete. CARLOS notices the change itself, so nothing restarts.
 import calendar
 import contextlib
 import fcntl
+import glob
 import grp
 import hashlib
 import os
@@ -32,6 +33,7 @@ from .formsjson import FormsError
 from .formspackage import Package
 
 PROPERTY = "carlos.forms.root"
+EARLIER_PROPERTY = "structured_forms_root"
 DEFAULT_ROOT = os.path.join(util.STATE, "native-forms")
 SERVICE_GROUP = "carlos"
 GENERATION = re.compile(r"[0-9]{14}-[0-9a-f]{12}", re.ASCII)
@@ -49,10 +51,38 @@ def owner() -> Tuple[int, int]:
 
 
 def configured_root() -> str:
-    path = (util.prop_get(util.PROPERTIES, PROPERTY) or "").strip() or DEFAULT_ROOT
+    path = _java_option() or (util.prop_get(util.PROPERTIES, PROPERTY) or "").strip() or DEFAULT_ROOT
     if not os.path.isabs(path) or os.path.normpath(path) != path.rstrip("/") or path.rstrip("/") == "":
-        raise FormsError(f"{PROPERTY} in {util.PROPERTIES} must be a plain absolute directory")
+        raise FormsError(f"{PROPERTY} in {util.PROPERTIES} or {util.ENV_FILE} must be a plain absolute directory")
     return path.rstrip("/")
+
+
+def _java_option() -> str:
+    """The same setting as a Java option. CARLOS takes that before the property."""
+    options, start = (util.env_get(util.ENV_FILE, "CARLOS_JAVA_OPTS") or "").strip("'"), f"-D{PROPERTY}="
+    return next((option[len(start):] for option in reversed(options.split()) if option.startswith(start)), "")
+
+
+def earlier_manifests(digest: str) -> List[str]:
+    """Where this host has a release of the forms that CARLOS had before this engine.
+
+    Those have no generations. The release in use is <root>/<id>, and an older one
+    is <root>.archive/<sha256>/<id>.
+    """
+    root = (_java_option() or util.prop_get(util.PROPERTIES, EARLIER_PROPERTY) or "").strip().rstrip("/")
+    if not os.path.isabs(root):
+        return []
+    used = [path for path in glob.glob(os.path.join(glob.escape(root), "*", "manifest.json"))
+            if _sha256(path) == digest]
+    return used + glob.glob(os.path.join(glob.escape(f"{root}.archive"), digest, "*", "manifest.json"))
+
+
+def _sha256(path: str) -> Optional[str]:
+    try:
+        with open(path, "rb") as fh:
+            return hashlib.file_digest(fh, "sha256").hexdigest()
+    except OSError:
+        return None
 
 
 @dataclass(frozen=True)

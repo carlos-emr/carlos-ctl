@@ -9,11 +9,13 @@ import subprocess
 import unittest
 from unittest import mock
 
-from carlos_ctl import cli, forms, formsdb, util
-from tests.forms_support import FormsTestCase
+from carlos_ctl import cli, forms, formsdb, formsroot, util
+from tests.forms_support import FormsTestCase, digest_of
 
 
 class BackupTest(FormsTestCase):
+
+    configured_root = staticmethod(formsroot.configured_root)
 
     def setUp(self):
         super().setUp()
@@ -77,6 +79,63 @@ class BackupTest(FormsTestCase):
         self.assertIn("its files could not be listed", output)
         with mock.patch.object(formsdb, "references", side_effect=formsdb.Unreachable("no answer")):
             self.assertEqual(self.drill()[0], 1)
+
+    def earlier(self, digest, form="fake-before"):
+        self.references[digest] = formsdb.Reference(digest, form, records=2, earlier=("formFakeHistory",))
+
+    def before(self, place, form="fake-before", text="FAKE"):
+        """A release of the forms before this engine, with the setting that names their directory."""
+        root = os.path.join(self.temporary, "before")
+        directory = os.path.join(root + place, form)
+        os.makedirs(directory)
+        with open(os.path.join(directory, "manifest.json"), "w", encoding="utf-8") as fh:
+            fh.write(text)
+        self.set(util.PROPERTIES, formsroot.EARLIER_PROPERTY, root)
+        return digest_of(directory)
+
+    def set(self, path, key, value):
+        """One line of a settings file."""
+        real = {util.prop_get: "prop_get", util.env_get: "env_get"}
+        for function, name in real.items():
+            patch = mock.patch.object(util, name, lambda file, wanted, function=function: value
+                                      if (file, wanted) == (path, key) else function(file, wanted))
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_the_forms_before_this_engine_have_their_own_directories(self):
+        used, archived = self.before(""), "b" * 64
+        self.before(f".archive/{archived}")
+        self.earlier(used)
+        self.earlier(archived)
+        # The snapshot has the directory with the generations only.
+        status, output = self.drill()
+        self.assertEqual(status, 1)
+        for digest in (used, archived):
+            self.assertIn(f"the backup lacks a form release: fake-before {digest[:12]} (sha256 {digest})", output)
+        self.path = self.temporary
+        status, output = self.drill()
+        self.assertEqual(status, 0, output)
+        self.assertIn("the backup has every form release that its records need", output)
+
+    def test_a_java_option_names_that_directory_too(self):
+        used = self.before("")
+        self.set(util.ENV_FILE, "CARLOS_JAVA_OPTS", "-Xmx2g -Dcarlos.forms.root=/fake/first "
+                 f"-Dcarlos.forms.root={self.temporary}/before/")
+        self.set(util.PROPERTIES, formsroot.EARLIER_PROPERTY, "/fake/elsewhere")
+        self.assertEqual(formsroot.earlier_manifests(used), [f"{self.temporary}/before/fake-before/manifest.json"])
+        self.assertEqual(self.configured_root(), f"{self.temporary}/before")
+        self.set(util.ENV_FILE, "CARLOS_JAVA_OPTS", "")
+        self.set(util.PROPERTIES, formsroot.PROPERTY, "/fake/forms")
+        self.assertEqual(self.configured_root(), "/fake/forms")
+        self.set(util.PROPERTIES, formsroot.PROPERTY, "")
+        self.assertEqual(self.configured_root(), formsroot.DEFAULT_ROOT)
+
+    def test_a_backup_is_not_blamed_for_what_the_host_does_not_have(self):
+        self.earlier("c" * 64)
+        status, output = self.drill()
+        self.assertEqual(status, 0, output)
+        self.assertIn("note: this host has no files of a form release that CARLOS used before: fake-before", output)
+        self.assertNotIn("the backup lacks", output)
 
     def test_a_failed_drill_stays_failed(self):
         self.assertEqual(self.drill(4)[0], 4)

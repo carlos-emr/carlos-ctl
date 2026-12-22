@@ -344,7 +344,8 @@ class InventoryPreflightTest(FormsTestCase):
         packages = [self.package(name, storage=self.storage(key))
                     for name, key in (("fake-a", "nowhere"), ("fake-b", "neither"))]
         self.refused("install", *packages, "--grant-source", "nowhere", "--grant-source", "neither", "--yes",
-                     says="does not have:\n  fake-a 1.0.0: nowhere\n  fake-b 1.0.0: neither\n")
+                     says="fit this site:\n  fake-a 1.0.0: this site does not have the source nowhere\n"
+                          "  fake-b 1.0.0: this site does not have the source neither\n")
         self.known("nowhere", "neither")
         for item in self.sources.values():
             item.write = "none"

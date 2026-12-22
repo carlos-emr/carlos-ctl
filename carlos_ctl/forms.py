@@ -16,7 +16,9 @@ import re
 import tempfile
 from typing import Callable, Collection, Dict, Iterator, List, Optional, Sequence, Tuple
 
-from . import config, dbops, formsdb, formspackage, formsplan, formsroot, formsverifier, provision, util
+from . import (
+    config, dbops, formsdb, formsgrants, formsjson, formspackage, formsplan, formsroot, formsverifier, provision, util,
+)
 from .formsjson import FormsError, Schemas, matches, parse
 from .formspackage import Package
 from .formsplan import Installed, Plan, Site
@@ -200,14 +202,35 @@ def _change(options) -> Iterator[formsroot.Root]:
 def _install(options) -> int:
     with _change(options) as root, _opened(options.package, root.schemas) as packages:
         installed = Installed.load(root)
-        request = formsplan.Request(
-            packages, {grant.member: set(getattr(options, grant.member)) for grant in formsplan.GRANTS},
-            tuple(options.opens), options.required, options.history, options.unrevoke)
+        files, reviewed = _reviewed(options.grants, packages, root.schemas)
         database = _database()
         site = _site(installed, database)
+        misfits = formsplan.misfits(packages, site) if options.fitting else []
+        if misfits:
+            if site.references is None:
+                raise FormsError("--fitting compares the packages with the database, and MariaDB did not answer")
+            left_out = {package.digest for package, _ in misfits}
+            packages = [package for package in packages if package.digest not in left_out]
+            log(f"left out, because they do not fit this site: {len(misfits)}")
+            for package, reason in misfits:
+                print(f"  {package.id} {package.release}: {reason}")
+            if not packages:
+                raise FormsError("no package of this command fits this site")
+        for file in files:
+            log(file.heading(packages))
+        request = formsplan.Request(
+            packages, {grant.member: set(getattr(options, grant.member)) for grant in formsplan.GRANTS},
+            tuple(options.opens), options.required, options.history, options.unrevoke, reviewed)
         plan = formsplan.install(installed, request, site)
         _compare_inventory(plan, database, site)
         return _carry_out(root, installed, plan, "install", options)
+
+
+def _reviewed(paths: Sequence[str], packages: Sequence[Package],
+              schemas: Schemas) -> Tuple[List[formsgrants.GrantsFile], Dict[str, dict]]:
+    """The files of --grants, and what they give to each package. The plan or check shows every single line of it."""
+    files = [formsgrants.read(path, schemas) for path in paths]
+    return files, formsgrants.match(files, packages)
 
 
 def _compare_inventory(plan: Plan, database: Optional[formsdb.Database], site: Site) -> None:
@@ -223,7 +246,7 @@ def _compare_inventory(plan: Plan, database: Optional[formsdb.Database], site: S
                              + "\nCorrect them with 'carlos-ctl forms inventory apply FILE'. A package that names "
                              "another key needs a corrected release.")
     if database is not None and site.references is not None:
-        plan.warnings += formsdb.slow_tables(database, formsdb.sources(database).values(), database.tables())
+        plan.warnings += formsdb.table_notes(database, formsdb.sources(database).values(), database.tables())
 
 
 def _remove(options) -> int:
@@ -272,6 +295,9 @@ def _verify(options) -> int:
     root = formsroot.Root()
     with _opened(options.package, root.schemas) as packages:
         formsplan.refuse_repeats(packages)
+        files, reviewed = _reviewed(options.grants, packages, root.schemas)
+        for file in files:
+            log(file.heading(packages))
         inventory, items = _in_use(root)
         known = {item["key"]: item for item in inventory["sources"]}
         database = _database()
@@ -301,8 +327,12 @@ def _verify(options) -> int:
             print(f"  sha256 {package.digest}")
             for grant in formsplan.GRANTS:
                 here = None if items is None else formsplan.granted(items, package, grant.member)
+                file = reviewed.get(package.digest, {}).get(grant.member, ()) if options.grants else None
                 for value in getattr(package, grant.member):
+                    good = good and (file is None or value in file)
                     remark = (f", {lacks}" if grant.member == "sources" and value in unknown else
+                              "" if file is not None and value in file else
+                              ", which --grants does not give" if file is not None else
                               f", not granted here yet ({grant.argument(value)})"
                               if here is not None and value not in here else "")
                     print(f"  asks for the {grant.name} {value}{remark}")
@@ -397,14 +427,7 @@ def _intact(root: formsroot.Root, name: str) -> set:
 # --- inventory -----------------------------------------------------------------
 
 def _read_inventory(path: str, schemas: Schemas) -> dict:
-    try:
-        with open(path, "rb") as fh:
-            data = fh.read(_MAX_INVENTORY + 1)
-    except OSError as exc:
-        raise FormsError(f"cannot read {path}: {exc.strerror}") from None
-    if len(data) > _MAX_INVENTORY:
-        raise FormsError(f"{path} is larger than {_MAX_INVENTORY >> 20} MiB")
-    document = parse(data, path)
+    document = parse(formsjson.read(path, _MAX_INVENTORY), path)
     schemas.check(document, "inventory", path)
     return document
 
@@ -454,7 +477,7 @@ def _apply_inventory(options) -> int:
                                  f"{source.relations['record']['table']} again, later revisions go to CARLOS")
             plan.warnings += [f"{package.id} keeps its records there and stops working until a release that "
                               "continues the source is installed" for package in _writers(installed, source.key)]
-        plan.warnings += formsdb.slow_tables(database, [*known.values(), *change.new], database.tables())
+        plan.warnings += formsdb.table_notes(database, [*known.values(), *change.new], database.tables())
         wrong = {key: right for key, right in
                  formsdb.plan_inventory(database, installed.inventory, province).renamed.items() if key not in known}
         for key, right in wrong.items():
@@ -483,8 +506,8 @@ def report(root: formsroot.Root, database: Optional[formsdb.Database], quick: bo
     """Everything a monitor or an administrator needs, with counts and names only."""
     problems: List[str] = []
     unknown: List[str] = []
-    result = {"format": 1, "root": root.path, "generation": None, "packages": [], "missing": [], "sources": [],
-              "records": {}, "problems": problems, "unknown": unknown, "notes": []}
+    result = {"format": 1, "root": root.path, "generation": None, "packages": [], "missing": [], "earlier": [],
+              "sources": [], "records": {}, "problems": problems, "unknown": unknown, "notes": []}
     installed = Installed()
     try:
         result["generation"] = root.current()
@@ -511,8 +534,8 @@ def report(root: formsroot.Root, database: Optional[formsdb.Database], quick: bo
             problems.append(f"{item['id']} {item['release']}: {entry['detail']}")
         result["packages"].append(entry)
     if database is not None and references is not None:
-        _report_records(result, installed, references)
         try:
+            _report_records(result, installed, references, _site(installed, database).sources)
             _report_sources(result, installed, database, quick)
         except formsdb.Unreachable as exc:
             unknown.append(str(exc))
@@ -531,18 +554,23 @@ def _application(root, installed, quick, problems, unknown) -> Optional[formsver
     return verdict
 
 
-def _report_records(result: dict, installed: Installed, references: Dict[str, formsdb.Reference]) -> None:
+def _report_records(result: dict, installed: Installed, references: Dict[str, formsdb.Reference],
+                    sources: Dict[str, dict]) -> None:
     openable, revoked = installed.openable(), {digest for digest, item in installed.items.items()
                                                if item["state"] == "revoked"}
     for digest, entry in sorted(references.items(), key=lambda pair: (pair[1].form, pair[0])):
         if entry.records:
             result["records"][entry.form] = result["records"].get(entry.form, 0) + entry.records
-        if digest in openable or digest in revoked:
+        if digest in openable or digest in revoked or entry.earlier:
             continue
         result["missing"].append({"form": entry.form, "release": entry.release, "manifest": digest,
                                   "records": entry.records, "drafts": entry.drafts})
         result["problems"].append(f"{entry.form} {entry.release or digest[:12]} is not installed, but {entry.records} "
                                   f"saved records and {entry.drafts} drafts need it")
+    for entry, forms, text in formsplan.earlier_records(installed.items.values(), references, sources):
+        result["earlier"].append({"form": entry.form, "manifest": entry.digest, "records": entry.records,
+                                  "tables": list(entry.earlier), "forms": forms})
+        result["problems" if forms else "notes"].append(text)
 
 
 def _report_sources(result: dict, installed: Installed, database: formsdb.Database, quick: bool) -> None:
@@ -566,7 +594,7 @@ def _report_sources(result: dict, installed: Installed, database: formsdb.Databa
                               f"{source.relations['record']['table']} after it was frozen")
         result["problems"] += faults
         result["sources"].append(entry)
-    result["notes"] += formsdb.slow_tables(database, sources.values(), tables)
+    result["notes"] += formsdb.table_notes(database, sources.values(), tables)
     if installed.inventory["sources"] and formsdb.SOURCE_TABLE in tables:
         found = formsdb.plan_inventory(database, installed.inventory, config.load().schema_province).problems
         result["problems"] += [text for text in found if text not in result["problems"]]
@@ -629,13 +657,28 @@ def check_lines() -> List[Tuple[str, str]]:
     return lines + [("note", text) for text in result["notes"]]
 
 
-def missing_from_backup(references: Dict[str, formsdb.Reference], listing: str) -> List[str]:
-    """Releases that restored records need and a listing of the backed up files lacks."""
+def missing_from_backup(references: Dict[str, formsdb.Reference], listing: str) -> Tuple[List[str], List[str]]:
+    """Releases that restored records need and a listing of the backed up files lacks,
+    and those that this host itself no longer has, so that no backup can have them."""
     kept = set(re.findall(r"/generations/[^/\n]+/packages/([^/\n]+)/[^/\n]+-([0-9a-f]{12})/manifest\.json$",
                           listing, re.MULTILINE))
-    return [f"{entry.form} {entry.release or digest[:12]} (sha256 {digest}), needed by {entry.records} records "
-            f"and {entry.drafts} drafts" for digest, entry in sorted(references.items())
-            if (entry.records or entry.drafts) and (entry.form, digest[:12]) not in kept]
+    archived = set(re.findall(r"\.archive/([0-9a-f]{64})/[^/\n]+/manifest\.json$", listing, re.MULTILINE))
+    files = set(listing.splitlines())
+    missing, gone = [], []
+    for digest, entry in sorted(references.items()):
+        if not entry.records and not entry.drafts or (entry.form, digest[:12]) in kept:
+            continue
+        text = (f"{entry.form} {entry.release or digest[:12]} (sha256 {digest}), needed by {entry.records} records "
+                f"and {entry.drafts} drafts")
+        if not entry.earlier:
+            missing.append(text)
+        elif digest not in archived:
+            here = formsroot.earlier_manifests(digest)
+            if not here:
+                gone.append(text)
+            elif files.isdisjoint(here):
+                missing.append(text)
+    return missing, gone
 
 
 def check_drill(listing: Callable[[], Optional[str]]) -> bool:
@@ -652,11 +695,14 @@ def check_drill(listing: Callable[[], Optional[str]]) -> bool:
     if text is None:
         warn("the forms in the backup were not checked, because its files could not be listed")
         return False
-    missing = missing_from_backup(references, text)
+    missing, gone = missing_from_backup(references, text)
     for item in missing:
         warn(f"the backup lacks a form release: {item}")
+    for item in gone:
+        log(f"note: this host has no files of a form release that CARLOS used before: {item}")
     if not missing:
-        log("the backup has every form release that its records need")
+        log("the backup has every form release that its records need" if not gone
+            else "the backup has every form release that this host has")
     return not missing
 
 
@@ -672,6 +718,10 @@ def _positive(text: str) -> int:
     if not re.fullmatch("[1-9][0-9]{0,3}", text, re.ASCII):
         raise argparse.ArgumentTypeError("must be a number from 1 to 9999")
     return int(text)
+
+
+def _add_grants(command: argparse.ArgumentParser, text: str) -> None:
+    command.add_argument("--grants", action="append", default=[], metavar="FILE", help=text)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -692,11 +742,15 @@ def _parser() -> argparse.ArgumentParser:
     status.add_argument("--quick", action="store_true", help="neither ask CARLOS nor count historical rows")
     verify = command(commands, "verify", _verify, "check packages without installing them")
     verify.add_argument("package", nargs="+", metavar="DIR|ARCHIVE")
+    _add_grants(verify, "also check that this file gives the packages what they ask for, and nothing else")
     install = command(commands, "install", _install, "install or update forms in a new generation", changes=True)
     install.add_argument("package", nargs="+", metavar="DIR|ARCHIVE")
     for grant in formsplan.GRANTS:
         install.add_argument(grant.option, action="append", default=[], dest=grant.member, metavar=grant.name.upper(),
                              help=f"{grant.help}; repeat for more")
+    _add_grants(install, "the permissions of these packages, reviewed for exactly them; repeat for more files")
+    install.add_argument("--fitting", action="store_true",
+                         help="leave out the packages whose historical source this site does not have")
     install.add_argument("--required", action="store_true", help="refuse a later removal")
     install.add_argument("--history", action="store_true", help="only for records that were saved with this release")
     install.add_argument("--opens", action="append", default=[], type=_digest, metavar="SHA256",

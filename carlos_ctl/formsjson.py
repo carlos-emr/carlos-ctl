@@ -37,6 +37,18 @@ class FormsError(Exception):
     """A refusal that an operator can act on. It never contains clinical data."""
 
 
+def read(path: str, limit: int) -> bytes:
+    """A file that the operator named."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(limit + 1)
+    except OSError as exc:
+        raise FormsError(f"cannot read {path}: {exc.strerror}") from None
+    if len(data) > limit:
+        raise FormsError(f"{path} is larger than {limit >> 20} MiB")
+    return data
+
+
 def parse(data: bytes, name: str) -> Any:
     """Strict JSON: UTF-8, no duplicate keys, no NaN, no trailing text."""
 

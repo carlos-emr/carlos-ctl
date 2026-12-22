@@ -68,8 +68,13 @@ class Schema:
             raise AssertionError(done.stderr[-2000:])
         return [line.split("\t") for line in done.stdout.splitlines()]
 
-    def save(self, manifest, record, *, form="fake-visit", table="fakeHistory", demographic=1):
-        """A ledger row, as the application writes one with every saved record."""
+    def save(self, manifest, record, *, form="fake-visit", table="fakeHistory", demographic=1, earlier=False):
+        """A ledger row, as the application writes one with every saved record. The forms
+        that CARLOS had before this engine did not register the release beside it."""
+        if not earlier:
+            self.sql(f"INSERT IGNORE INTO native_form_release (form_key, edition, form_release, specification, "
+                     f"language_tag, label, access_policy, manifest_sha256, lastUpdateUser) VALUES "
+                     f"('{form}', '2026', '1.0.0', '1.0.0', 'en', 'FAKE', '{{}}', UNHEX('{manifest}'), 'FAKE')")
         self.sql(f"INSERT INTO native_form_ledger (native_table, demographic_no, record_id, form_key, edition, "
                  f"manifest_sha256, origin, security_no, provider_no, lastUpdateUser) VALUES "
                  f"('{table}', {demographic}, {record}, '{form}', '2026', UNHEX('{manifest}'), 'CARLOS', 1, 'FAKE', 'FAKE')")

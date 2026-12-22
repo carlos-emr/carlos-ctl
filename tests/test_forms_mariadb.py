@@ -9,7 +9,7 @@ import os
 import unittest
 from unittest import mock
 
-from carlos_ctl import dbadopt, dbops, forms, formsdb
+from carlos_ctl import dbadopt, dbops, forms, formsdb, util
 from tests.carlos_src import carlos_path, requires_carlos_src
 from tests.forms_mariadb import Schema, needs_mariadb
 from tests.forms_support import FIXTURES, FormsTestCase, digest_of, source
@@ -190,6 +190,17 @@ class FormsMariadbTest(FormsTestCase):
         self.schema.sql("SET sql_mode='STRICT_ALL_TABLES,NO_ZERO_DATE,NO_ZERO_IN_DATE'; " + statement)
         self.assertNotIn("ALTER TABLE", self.ok("status"))
 
+    def test_a_form_table_that_a_crash_can_damage_is_named(self):
+        self.schema.sql("ALTER TABLE formFakeHistory ENGINE=MyISAM")
+        note = "the form table formFakeHistory uses the engine MyISAM"
+        self.assertIn(note, self.apply(source("formFakeHistory", write="frozen")))
+        output = self.ok("status")
+        self.assertIn(f"note: {note}", output)
+        self.assertIn("'carlos-ctl forms convert-engine formFakeHistory --to Aria --dry-run'", output)
+        self.assertIn("the native forms are in order", output)
+        self.schema.sql("ALTER TABLE formFakeHistory ENGINE=Aria")
+        self.assertNotIn("note:", self.ok("status"))
+
     def test_a_form_that_was_removed_before_its_table_came(self):
         """The migration keeps such forms out of the chart, also when an import brings them later."""
         waiting = [source for source in formsdb.sources(self.schema.database()).values() if source.listed == "suppressed"]
@@ -250,6 +261,41 @@ class FormsMariadbTest(FormsTestCase):
         found = formsdb.references(self.schema.database())
         self.assertEqual({digest: (entry.release, entry.records, entry.drafts) for digest, entry in found.items()},
                          {"aa" * 32: ("1.0.0", 0, 0), "bb" * 32: ("", 0, 1)})
+
+    def test_records_of_the_forms_before_this_engine(self):
+        """They are in the same ledger, but no package of theirs is in a generation."""
+        self.schema.save("cc" * 32, 1, form="fake-before", table="formFakeHistory", earlier=True)
+        self.schema.save("cc" * 32, 2, form="fake-before", table="formFakeHistory", earlier=True)
+        found = formsdb.references(self.schema.database())
+        self.assertEqual({digest: (entry.records, entry.earlier) for digest, entry in found.items()},
+                         {"cc" * 32: (2, ("formFakeHistory",))})
+        output = self.ok("status")
+        self.assertIn("generation  none, no form is installed", output)
+        self.assertIn("note: 2 records in formFakeHistory were saved with the forms that CARLOS had before "
+                      f"(release {'cc' * 32})", output)
+        self.assertIn("the native forms are in order", output)
+        # A package that takes over the table cannot open them before somebody reviewed it for that.
+        self.apply(source("formFakeHistory", write="append"))
+        package = self.package(storage={"backend": "mapped", "source": "formFakeHistory"})
+        warning = "and fake-visit cannot open them"
+        self.assertIn(warning, self.ok("install", package, "--grant-source", "formFakeHistory", "--yes"))
+        self.assertEqual(self.forms("status"), forms.PROBLEM)
+        self.assertIn(warning, self.output)
+        self.assertNotIn(warning, self.ok("install", package, "--opens", "cc" * 32, "--yes"))
+        self.assertNotIn("CARLOS had before", self.ok("status"))
+        # Then an update must not lose that.
+        update = self.package(storage={"backend": "mapped", "source": "formFakeHistory"}, release="1.1.0")
+        self.refused("install", update, "--yes", says="nothing could open the records of " + "cc" * 32)
+
+    def test_the_drill_of_a_site_that_never_installed_a_package(self):
+        """The restored database has records of the forms before this engine, and nothing else."""
+        self.schema.save("cc" * 32, 1, form="fake-before", earlier=True)
+        with mock.patch.object(util, "env_get", lambda path, key: self.schema.name if key == "CARLOS_BACKUP_VERIFY_DB"
+                               else None), contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertTrue(forms.check_drill(lambda: "/etc/carlos-emr/carlos.properties\n"))
+            self.assertIn("this host has no files of a form release that CARLOS used before: fake-before", output.getvalue())
+            self.schema.save("dd" * 32, 2)
+            self.assertFalse(forms.check_drill(lambda: "/etc/carlos-emr/carlos.properties\n"))
 
     def test_status_shows_no_clinical_data(self):
         self.schema.sql("UPDATE formFakeHistory SET note = 'FAKE-SECRET', provider_no = 'FAKE-WHO'")
@@ -312,9 +358,10 @@ class AnotherClinicsRecordsTest(unittest.TestCase):
         self.schema.migrate()
         self.schema.save("ab" * 32, 1)
         self.schema.save("ab" * 32, 2)
-        expected = "native_form_ledger: 2 row(s), expected 0 (saved CARLOS forms)"
-        self.assertEqual(formsdb.engine_records(self.query, self.schema.name), [expected])
-        self.assertEqual(formsdb.import_problems(self.query, self.schema.name), [expected])
+        expected = [f"{table}: {rows} row(s), expected 0 (saved CARLOS forms)"
+                    for table, rows in (("native_form_ledger", 2), ("native_form_release", 1))]
+        self.assertEqual(formsdb.engine_records(self.query, self.schema.name), expected)
+        self.assertEqual(formsdb.import_problems(self.query, self.schema.name), expected)
         message = self.adopt()
         self.assertIn("native_form_ledger: 2 row(s)", message)
         self.assertIn("Load the OSCAR 19 dump into an empty database", message)

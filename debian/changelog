@@ -5,7 +5,9 @@ carlos-ctl (1.6.0) resolute; urgency=medium
     takes effect in one step, without a restart. Releases that saved
     records need stay installed. A historical source, a setting, an
     address or a form name is only given to a package by an explicit
-    option. Historical sources are compared with the database first.
+    option, or by a reviewed file that names the digest of the package.
+    Packages for another province can be left out with --fitting.
+    Historical sources are compared with the database first.
   * Add forms inventory apply for the historical sources of a site, and
     forms convert-engine, which converts one MyISAM table to Aria after
     an explicit confirmation.

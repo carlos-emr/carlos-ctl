@@ -115,6 +115,9 @@ class Reference:
     label: str = ""
     records: int = 0
     drafts: int = 0
+    #: The tables with these records, if the forms that CARLOS had before this engine wrote
+    #: them. Those releases have their own directory and are in no generation.
+    earlier: Tuple[str, ...] = ()
 
 
 def references(database: Database) -> Dict[str, Reference]:
@@ -130,13 +133,20 @@ def references(database: Database) -> Dict[str, Reference]:
                 ["HEX(manifest_sha256)", "form_key", "form_release", "label"], "FROM native_form_release"):
             entry = reference(digest, form)
             entry.release, entry.label = release, label
-    for table, column in (("native_form_ledger", "records"), ("native_form_draft", "drafts")):
-        if table in tables:
-            for digest, form, count in database.rows(
-                    ["HEX(manifest_sha256)", "form_key", "COUNT(*)"],
-                    f"FROM {table} GROUP BY manifest_sha256, form_key"):
-                entry = reference(digest, form)
-                setattr(entry, column, getattr(entry, column) + int(count))
+    if "native_form_draft" in tables:
+        for digest, form, count in database.rows(["HEX(manifest_sha256)", "form_key", "COUNT(*)"],
+                                                 "FROM native_form_draft GROUP BY manifest_sha256, form_key"):
+            reference(digest, form).drafts += int(count)
+    if "native_form_ledger" in tables:
+        # This engine registers its release with every save and is alone in keeping drafts.
+        own = set(found)
+        for digest, form, table, count in database.rows(
+                ["HEX(manifest_sha256)", "form_key", "native_table", "COUNT(*)"],
+                "FROM native_form_ledger GROUP BY manifest_sha256, form_key, native_table"):
+            entry = reference(digest, form)
+            entry.records += int(count)
+            if entry.digest not in own:
+                entry.earlier = tuple(sorted({*entry.earlier, table}))
     return found
 
 
@@ -225,17 +235,22 @@ def is_reserved(source: Source, tables: Dict[str, str]) -> bool:
     return source.listed == "suppressed" and source.relations["record"]["table"] not in tables
 
 
-def slow_tables(database: Database, known: Iterable[Source], tables: Dict[str, str]) -> List[str]:
-    """The chart asks every form table for the patient. A migration gives the tables
-    that it finds an index for that; an import can bring another one later."""
-    wanted = {(source.relations["record"]["table"], source.relations["record"].get("patient")) for source in known}
+def table_notes(database: Database, known: Iterable[Source], tables: Dict[str, str]) -> List[str]:
+    """What an administrator should know about the tables of the historical sources. None of it stops a form."""
+    wanted = sorted({(source.relations["record"]["table"], source.relations["record"].get("patient") or "")
+                     for source in known if source.relations["record"]["table"] in tables})
+    # The chart asks every form table for the patient. A migration gives the tables that it finds an index for
+    # that; an import can bring another one later. Some of these tables have a zero date as a default, which the
+    # usual mode of a server refuses in any ALTER.
     indexed = database.indexed()
-    # Some of these tables have a zero date as a default, which the usual mode of a server refuses in any ALTER.
-    return [f"the form table {table} has no index on {patient}, so every chart opens more slowly. To add one: "
-            f"SET STATEMENT sql_mode='ALLOW_INVALID_DATES' FOR ALTER TABLE {quoted(table)} "
-            f"ADD INDEX idx_native_form_patient ({quoted(patient)})" for table, patient in
-            sorted((table, patient) for table, patient in wanted if patient and table in tables)
-            if (table, patient.lower()) not in indexed]
+    notes = [f"the form table {table} has no index on {patient}, so every chart opens more slowly. To add one: "
+             f"SET STATEMENT sql_mode='ALLOW_INVALID_DATES' FOR ALTER TABLE {quoted(table)} "
+             f"ADD INDEX idx_native_form_patient ({quoted(patient)})"
+             for table, patient in wanted if patient and (table, patient.lower()) not in indexed]
+    return notes + [f"the form table {table} uses the engine MyISAM. Its records can be read, but a crash of the server "
+                    f"can damage it. 'carlos-ctl forms convert-engine {table} --to Aria --dry-run' checks a conversion; "
+                    "no other command converts a table"
+                    for table in sorted({table for table, _ in wanted}) if tables[table].lower() == "myisam"]
 
 
 def relation_problems(database: Database, source: Source, tables: Dict[str, str]) -> List[str]:

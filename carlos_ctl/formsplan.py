@@ -11,7 +11,7 @@ see.
 
 import shlex
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 from . import formsroot
 from .formsdb import Reference
@@ -93,6 +93,31 @@ def openable(items: Iterable[dict]) -> Set[str]:
     return found
 
 
+def earlier_records(items: Iterable[dict], references: Dict[str, Reference],
+                    sources: Dict[str, dict]) -> List[Tuple[Reference, List[str], str]]:
+    """Records of the forms that CARLOS had before this engine and that no release presents,
+    the active forms that now stand for their table, and a sentence about them.
+
+    Such a form lists the records in the chart, but opens them only if it was reviewed for that."""
+    items = list(items)
+    forms: Dict[str, Set[str]] = {}
+    for item in items:
+        for key in item.get("sources", ()) if item["state"] == "active" else ():
+            if key in sources:
+                forms.setdefault(sources[key]["relations"]["record"]["table"].lower(), set()).add(item["id"])
+    found = []
+    for digest, entry in sorted(references.items()):
+        if entry.earlier and digest not in openable(items):
+            names = sorted(set().union(*(forms.get(table.lower(), ()) for table in entry.earlier)))
+            text = (f"{entry.records} records in {', '.join(entry.earlier)} were saved with the forms that CARLOS had "
+                    f"before (release {digest})")
+            if names:
+                text += (f", and {', '.join(names)} cannot open them. If the form was reviewed for that, install it "
+                         "with --opens and that release")
+            found.append((entry, names, text))
+    return found
+
+
 @dataclass
 class Plan:
     items: Dict[str, dict]
@@ -120,6 +145,8 @@ class Request:
     required: bool = False
     history: bool = False
     unrevoke: bool = False
+    #: By digest and member: what a reviewed file grants to exactly one package.
+    reviewed: Dict[str, Dict[str, FrozenSet[str]]] = field(default_factory=dict)
 
 
 @dataclass
@@ -161,6 +188,8 @@ def install(installed: Installed, request: Request, site: Site) -> Plan:
     if plan.changed:
         _drop_unused(plan, installed, site)
     _check_records(plan, installed, site)
+    plan.warnings += [text for _, forms, text in earlier_records(plan.items.values(), site.references or {},
+                                                                 site.sources) if forms]
     return plan
 
 
@@ -208,7 +237,8 @@ def _put(plan: Plan, installed: Installed, package: Package, request: Request, s
                              "A changed form needs a new release number.")
     if item is not None and item["state"] == "revoked" and not request.unrevoke:
         raise FormsError(f"{name} was revoked on this site; --unrevoke installs it again")
-    grants = {grant.member: request.grants.get(grant.member, set())
+    reviewed = request.reviewed.get(package.digest, {})
+    grants = {grant.member: request.grants.get(grant.member, set()) | reviewed.get(grant.member, set())
               | granted(installed.items.values(), package, grant.member) for grant in GRANTS}
     state = "active"
     if request.history and (item is None or item["state"] != "active"):
@@ -280,15 +310,30 @@ def _added(text: str, new: dict, old: dict, member: str) -> List[str]:
     return [f"{text} {key}" + ("" if key in earlier or not old else " (NEW)") for key in new.get(member, ())]
 
 
+def misfits(packages: Sequence[Package], site: Site) -> List[Tuple[Package, str]]:
+    """Packages that ask for historical records which this site does not have, and why."""
+    found = []
+    for package in packages:
+        lacking = [key for key in package.sources if key not in site.sources]
+        provinces = site.sources.get(package.stores_in or "", {}).get("provinces")
+        if lacking:
+            found.append((package, f"this site does not have the source {', '.join(lacking)}"))
+        elif provinces and site.province.upper() not in provinces:
+            found.append((package, f"its source {package.stores_in} belongs to {', '.join(provinces)} "
+                                   "and not to this site"))
+    return found
+
+
 def _check_sources(plan: Plan, packages: Sequence[Package], site: Site) -> None:
     """Every granted source must be known, and one source is written by one form."""
     known = {item["key"] for item in plan.inventory["sources"]}
-    missing = [f"  {package.id} {package.release}: {key}" for package in packages for key in package.sources
-               if key not in site.sources]
+    missing = misfits(packages, site)
     if missing:
-        raise FormsError("these packages ask for a source which this site does not have:\n" + "\n".join(missing)
+        raise FormsError("these packages do not fit this site:\n"
+                         + "\n".join(f"  {package.id} {package.release}: {reason}" for package, reason in missing)
                          + "\n'carlos-ctl forms inventory apply FILE' registers historical sources"
-                         + ("." if site.references is not None else "; the database did not answer."))
+                         + (", and --fitting installs the other packages." if site.references is not None
+                            else "; the database did not answer."))
     modes = []
     for package in packages:
         for key in package.sources:
@@ -299,9 +344,6 @@ def _check_sources(plan: Plan, packages: Sequence[Package], site: Site) -> None:
         if package.stores_in is None or plan.items[package.digest]["state"] != "active":
             continue
         source = site.sources[package.stores_in]
-        if source.get("provinces") and site.province.upper() not in source["provinces"]:
-            raise FormsError(f"{package.id} keeps its records in the source {package.stores_in}, "
-                             f"which belongs to {', '.join(source['provinces'])} and not to this site")
         expected = "append" if package.backend == "mapped" else "frozen"
         if source.get("write", "none") != expected:
             modes.append(f"  {package.id} {package.release}: {package.stores_in} needs write mode '{expected}'; "
@@ -381,7 +423,10 @@ def rollback(installed: Installed, target: Installed, site: Site, find) -> Plan:
     """
     plan = Plan({digest: dict(item) for digest, item in target.items.items()},
                 installed.inventory if installed.name else target.inventory, dict(target.packages), content=target.name)
-    wanted = set(site.references) if site.references is not None else installed.openable()
+    wanted = installed.openable()
+    if site.references is not None:
+        # Records of the forms before this engine only count if a package was allowed to present them.
+        wanted = {digest for digest, entry in site.references.items() if digest in wanted or not entry.earlier}
     for digest in sorted(wanted - openable(plan.items.values())):
         item, package = installed.items.get(digest), installed.packages.get(digest)
         if package is None:

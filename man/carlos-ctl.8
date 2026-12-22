@@ -307,14 +307,18 @@ does not ask.
 Show the generation in use, every form with its state and number of saved
 records, the historical sources without a form, and everything that is wrong.
 Counts and names only, never the content of a record. Exit status 0: in order;
-1: a problem was found; 3: something could not be checked. A note about a form
-table without an index on the patient changes neither the status nor the table.
+1: a problem was found; 3: something could not be checked. A note changes neither
+the status nor the table that it names. There are notes about form tables without an
+index on the patient or with the engine MyISAM, and about records of the forms that
+CARLOS had before these packages.
 .B \-\-quick
 neither asks CARLOS nor counts historical rows.
 .TP
-.BR "forms verify " "\fIdirectory\fR|\fIarchive\fR..."
+.BR "forms verify" " [" \-\-grants " \fIfile\fR] \fIdirectory\fR|\fIarchive\fR..."
 Check packages without installing them: the exact set of files, their digests,
 and whether the installed CARLOS can use them.
+.B \-\-grants
+also checks that the file gives the packages what they ask for, and nothing else.
 .TP
 .BR "forms install" " [\fIoptions\fR] \fIdirectory\fR|\fIarchive\fR..."
 Install or update forms. The release that is replaced stays installed for the
@@ -334,6 +338,15 @@ lets it answer this address of CARLOS instead of the page that is there;
 .I name
 opens it for this original form name or form class; without these four options the
 command names what the package asks for and stops;
+.B \-\-grants
+.I file
+takes these permissions from a reviewed file, which names the id, the release and
+the SHA\-256 of the manifest of each package and lists exactly what the package
+asks for. Permissions for the same form with another digest stop the command. The
+plan shows each of them;
+.B \-\-fitting
+leaves out the packages whose historical source this site does not have, and names
+them;
 .B \-\-required
 refuses a later removal;
 .B \-\-history

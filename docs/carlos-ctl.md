@@ -165,8 +165,8 @@ See [Native forms](#native-forms-1) for how these work together.
 | Verb | What it does |
 |---|---|
 | `forms status [--json] [--quick]` | The generation in use, every form with its state and number of saved records, historical sources without a form, and everything that is wrong. Exit status 0: in order; 1: a problem; 3: something could not be checked, for example because MariaDB did not answer. `--quick` neither asks CARLOS nor counts historical rows |
-| `forms verify DIR\|ARCHIVE...` | Check packages without installing them |
-| `forms install DIR\|ARCHIVE...` | Install or update forms. Shows the change and asks (`--dry-run`, `--yes`). `--grant-source KEY`, `--grant-setting NAME`, `--grant-address PATH`, `--grant-name NAME`, `--required`, `--history`, `--opens SHA256`, `--unrevoke` |
+| `forms verify DIR\|ARCHIVE...` | Check packages without installing them. `--grants FILE` also compares a file of reviewed permissions with them |
+| `forms install DIR\|ARCHIVE...` | Install or update forms. Shows the change and asks (`--dry-run`, `--yes`). `--grants FILE`, `--grant-source KEY`, `--grant-setting NAME`, `--grant-address PATH`, `--grant-name NAME`, `--fitting`, `--required`, `--history`, `--opens SHA256`, `--unrevoke` |
 | `forms remove ID` | Stop new records of a form. Saved records stay readable, unless `--revoke` is given. `--release`, `--allow-required` |
 | `forms rollback [GENERATION]` | Go back to the previous generation, or to the one named |
 | `forms list-generations [--json]` | The generations on this host |
@@ -209,8 +209,9 @@ CARLOS reads the packages; `carlos-ctl` decides which ones are there. A package
 contains no code that runs, and it cannot give itself access to anything. The
 operator sees what it asks for, and decides.
 
-Packages are installed below `/var/lib/carlos-emr/native-forms` (the property
-`carlos.forms.root` changes that). Root owns the files and CARLOS can only read
+Packages are installed below `/var/lib/carlos-emr/native-forms`. The property
+`carlos.forms.root` changes that, and `-Dcarlos.forms.root=` in `CARLOS_JAVA_OPTS`
+of `carlos-emr.env` comes before the property, as in CARLOS. Root owns the files and CARLOS can only read
 them:
 
 ```
@@ -250,12 +251,16 @@ sudo carlos-ctl forms install ./my-form-1.2.0.zip
   | `--grant-name NAME` | Open for this original form name or form class |
 
   A release that is only installed for its saved records needs no address and no name.
+- For many packages the permissions can come from a file, see [below](#permissions-from-a-reviewed-file).
 - The historical sources of the site are compared with the database first. Another
   key for a table that the database has registered, a missing table or a missing
   column stops the installation, because CARLOS would refuse the source and the
   form would answer with an error. The message names the key to use: the key of an
   existing table is the name of the table. If MariaDB does not answer, the command
   says `not checked`, and a dry run ends with exit status 3.
+- A repository can hold the forms of several provinces. `--fitting` leaves out the
+  packages whose historical source this site does not have, and names each of them
+  with the reason. Without it such a package stops the command.
 - One release number has one content. An older release is refused, unless
   `--history` installs it for the records that were saved with it.
 - The release that an update replaces stays installed, because its records open
@@ -269,6 +274,36 @@ sudo carlos-ctl forms install ./my-form-1.2.0.zip
 records of that release, and a rollback does not undo that; `--unrevoke` does.
 `forms rollback` keeps the current inventory, and the releases of records that
 were saved since.
+
+### Permissions from a reviewed file
+
+A repository of packages can keep the permissions of its packages in one file, so
+that a change of them is reviewed like a change of a package:
+
+```bash
+sudo carlos-ctl forms install --grants grants.json --fitting packed/* --dry-run
+```
+
+```json
+{"format": 1, "packages": [
+ {"id": "my-form", "release": "1.2.0", "manifest": "<sha256 of manifest.json>",
+  "sources": ["formExample"], "settings": ["site.setting.clinic_no"],
+  "addresses": ["/form/formexample"], "names": ["Example"]}]}
+```
+
+- An entry counts for the package with exactly this digest. An entry for the same
+  form with another digest or release stops the command, because the package
+  changed after the review.
+- An entry lists what the package asks for and nothing else. More than that stops
+  the command, less is refused as without a file. An empty list can be left out.
+- The command names the file with its digest and the number of permissions, and the
+  plan shows every one of them before the question. Entries for packages that the
+  command does not name are left out, and the command says how many.
+- `--grants` can be repeated and combined with the `--grant` options.
+  `forms verify --grants FILE` compares a file with packages and changes nothing.
+
+The file is as good as its review. Take it from the same place as the packages, and
+read the addresses, the names and the sources in the plan.
 
 ### Historical sources
 
@@ -291,8 +326,9 @@ never a table.
 Every opened chart asks all form tables for the patient. The database migrations
 give the tables that they find an index for that; an import can bring a table
 without one. `forms install`, `forms inventory apply` and `forms status` then name
-the table and the `ALTER TABLE` statement that adds the index. This is a note: it
-stops nothing, and `carlos-ctl` does not change the table.
+the table and the `ALTER TABLE` statement that adds the index. In the same way they
+name a table that uses the engine MyISAM (see the next section). These are notes:
+they stop nothing, and `carlos-ctl` does not change the table.
 
 A source whose records are continued in the new engine is `frozen`: no further rows
 belong in its table. `forms status` reports rows that were added later.
@@ -333,6 +369,14 @@ The nightly backup contains the installed forms if the installed `carlos-emr`
 includes them in its file backup. `backup verify` fails when it does not and saved
 records need them. After a restore, `forms status` names every release that a
 restored record needs and that is not installed.
+
+CARLOS had native forms before these packages, and their records are in the same
+tables. Their files are not in a generation but in the directory that
+`structured_forms_root` names and in `<that directory>.archive`. `backup verify`
+looks for them there, and does not blame a backup for a release that this host does
+not have. `forms status` counts such records in a note. If an active form took over
+their table, that is a problem instead: the form lists the records in the chart, but
+opens them only after it was reviewed for that and installed with `--opens`.
 
 `import-o19` and `db-baseline` refuse a database that already holds saved native
 forms: their patient numbers belong to the patients of another database.
