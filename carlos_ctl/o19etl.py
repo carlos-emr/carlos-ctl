@@ -7365,19 +7365,19 @@ def preserved_parity(plain_query, src_schema: str, dst_schema: str,
 
 
 def other_answers_parity(plain_query, src_schema: str, dst_schema: str,
-                         archive_schema: str) -> Tuple[List[str], List[str]]:
+                         archive_schema: str, src_info: Dict[str, Dict[str, dict]]
+                         ) -> Tuple[List[str], List[str]]:
     """(ok_lines, mismatch_lines): both archives hold exactly the answers that the copy
     left out (`etl_other_answers`), compared row by row and value by value."""
     table = o19forms.ROURKE[1]
     copied = o19forms.copied_rows(table, o19map_schema.TABLES.get(table, {}), src_schema)
-    if copied is None or not set(o19forms.ROURKE) <= set(schema_tables(plain_query, src_schema)):
+    if copied is None or not set(o19forms.ROURKE) <= set(src_info):
         return [], []
     others = "NOT " + copied
     expected = int(plain_query("SELECT COUNT(*) FROM `{0}`.`{1}` s WHERE {2}".format(
         src_schema, table, others))[0][0])
     if not expected:
         return [], []
-    columns = introspect_columns(plain_query, src_schema)[table]
     bad = []
     for schema, name in ((archive_schema, table), (dst_schema, archived_table(table))):
         place = "{0}.{1}".format(schema, name)
@@ -7385,7 +7385,8 @@ def other_answers_parity(plain_query, src_schema: str, dst_schema: str,
             bad.append("{0}: {1} answer(s) outside the copy, and no archive at {2}".format(table, expected, place))
             continue
         held = int(plain_query("SELECT COUNT(*) FROM `{0}`.`{1}`".format(schema, name))[0][0])
-        changed = o19forms.changed_rows(plain_query, src_schema, schema, table, columns, where=others, name=name)
+        changed = o19forms.changed_rows(plain_query, src_schema, schema, table, src_info[table], where=others,
+                                        name=name)
         if held != expected or changed:
             bad.append("{0}: {1} answer(s) outside the copy, but {2} holds {3}, and {4} are missing or "
                        "changed".format(table, expected, place, held, changed))

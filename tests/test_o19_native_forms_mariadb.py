@@ -164,7 +164,7 @@ class TestNativeFormsMariaDB(unittest.TestCase):
         with patch.object(o19etl.o19map_schema, "TABLES", self.rules):
             checks = (o19etl.row_parity(self.plain, self.src, self.dst, dst_info=self.target),
                       o19etl.copy_content_parity(self.plain, self.src, self.dst, self.source, self.target),
-                      self.verify(province), o19etl.other_answers_parity(self.plain, self.src, self.dst, self.arch))
+                      self.verify(province), o19etl.other_answers_parity(self.plain, self.src, self.dst, self.arch, self.source))
         return [line for ok, _ in checks for line in ok], [line for _, bad in checks for line in bad]
 
     def test_answers_without_a_saved_form_are_archived_and_the_others_copied(self):

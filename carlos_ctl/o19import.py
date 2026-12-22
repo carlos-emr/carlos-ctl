@@ -2647,7 +2647,7 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
         ctx["query"], STAGING_SCHEMA, ctx["target_db"], src_info, dst_info,
         o19map_schema.TABLES, ctx.get("province", "on"))
     other_ok, other_bad = o19etl.other_answers_parity(
-        ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive)
+        ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive, src_info)
     ok.extend(form_ok + other_ok)
     bad.extend(form_bad + other_bad)
     # the KEYS of every differing row, for the private details file. A
@@ -3940,13 +3940,14 @@ def _cleanup_home_parity(ctx) -> Tuple[List[str], List[str]]:
         ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive, archived_copy_tables=generations)
     content_ok, content_bad = o19etl.preserved_content_parity(
         ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive, archived_copy_tables=generations)
+    src_info = o19etl.introspect_columns(ctx["query"], STAGING_SCHEMA)
     billing_ok, billing_bad = o19billing.verify(
         ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive,
-        o19etl.introspect_columns(ctx["query"], STAGING_SCHEMA),
+        src_info,
         o19etl.introspect_columns(ctx["query"], ctx["target_db"]),
         o19map_schema.TABLES, live=False, generation_tables=generations)
     form_ok, form_bad = o19etl.other_answers_parity(
-        ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive)
+        ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive, src_info)
     return (kept_ok + content_ok + billing_ok + form_ok,
             kept_bad + content_bad + billing_bad + form_bad)
 
