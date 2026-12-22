@@ -124,6 +124,9 @@ class FakeDatabase:
         return ({"ID": {"type": "int", "automatic": True}, "demographic_no": {"type": "int", "automatic": False}}
                 if table in self._tables else {})
 
+    def indexed(self):
+        return {(table, "demographic_no") for table in self._tables}
+
     def rows(self, columns, rest):
         return [[0] * len(columns)]
 

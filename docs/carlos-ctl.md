@@ -288,6 +288,12 @@ Nothing is removed by leaving it out, except an installed entry with a wrong key
 a table that the database has registered. A package only names the key of a source,
 never a table.
 
+Every opened chart asks all form tables for the patient. The database migrations
+give the tables that they find an index for that; an import can bring a table
+without one. `forms install`, `forms inventory apply` and `forms status` then name
+the table and the `ALTER TABLE` statement that adds the index. This is a note: it
+stops nothing, and `carlos-ctl` does not change the table.
+
 A source whose records are continued in the new engine is `frozen`: no further rows
 belong in its table. `forms status` reports rows that were added later.
 

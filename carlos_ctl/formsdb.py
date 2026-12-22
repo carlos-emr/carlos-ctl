@@ -81,6 +81,12 @@ class Database:
             raise Unreachable(f"another session is changing {', '.join(sorted(busy))}; try again")
         return {name: engine for name, kind, engine in known if kind == "BASE TABLE"}
 
+    def indexed(self) -> Set[Tuple[str, str]]:
+        """Table and column, in lower case, wherever an index begins with that column."""
+        return {(table, column.lower()) for table, column in self.rows(
+            ["TABLE_NAME", "COLUMN_NAME"],
+            "FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND SEQ_IN_INDEX = 1")}
+
     def columns(self, table: str) -> Dict[str, dict]:
         self.read_columns([table])
         return self._columns[table]
@@ -216,6 +222,17 @@ def is_reserved(source: Source, tables: Dict[str, str]) -> bool:
     """A migration registers some removed forms before an import may bring their
     table, so that the chart does not list them then. Without the table there is nothing to read."""
     return source.listed == "suppressed" and source.relations["record"]["table"] not in tables
+
+
+def slow_tables(database: Database, known: Iterable[Source], tables: Dict[str, str]) -> List[str]:
+    """The chart asks every form table for the patient. A migration gives the tables
+    that it finds an index for that; an import can bring another one later."""
+    wanted = {(source.relations["record"]["table"], source.relations["record"].get("patient")) for source in known}
+    indexed = database.indexed()
+    return [f"the form table {table} has no index on {patient}, so every chart opens more slowly. To add one: ALTER TABLE "
+            f"{quoted(table)} ADD INDEX idx_native_form_patient ({quoted(patient)})" for table, patient in
+            sorted((table, patient) for table, patient in wanted if patient and table in tables)
+            if (table, patient.lower()) not in indexed]
 
 
 def relation_problems(database: Database, source: Source, tables: Dict[str, str]) -> List[str]:

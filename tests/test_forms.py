@@ -140,6 +140,19 @@ class InstallTest(FormsTestCase):
             self.assertEqual(len(self.application.asked), asked)
             self.install(good)
 
+    def test_a_file_that_was_changed_after_the_installation(self):
+        self.install(self.package())
+        path = os.path.join(self.path, "generations", self.root.current(),
+                            self.root.policy(self.root.current())[0]["path"], "assets", "questionnaire.json")
+        with open(path, "ab") as fh:
+            fh.write(b" ")
+        says = "assets/questionnaire.json does not have the digest that the manifest lists"
+        self.assertEqual(self.forms("status"), forms.PROBLEM)
+        self.assertIn(says, self.output)
+        self.assertIn(says, dict(forms.check_lines())["bad"])
+        self.install(self.package(name="again"))
+        self.ok("status")
+
     def test_nothing_happens_without_a_confirmation(self):
         with mock.patch.object(provision, "_interactive", lambda: False):
             self.assertEqual(self.forms("install", self.package()), forms.NOT_CONFIRMED)

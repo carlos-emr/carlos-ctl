@@ -307,7 +307,8 @@ does not ask.
 Show the generation in use, every form with its state and number of saved
 records, the historical sources without a form, and everything that is wrong.
 Counts and names only, never the content of a record. Exit status 0: in order;
-1: a problem was found; 3: something could not be checked.
+1: a problem was found; 3: something could not be checked. A note about a form
+table without an index on the patient changes neither the status nor the table.
 .B \-\-quick
 neither asks CARLOS nor counts historical rows.
 .TP

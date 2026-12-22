@@ -222,6 +222,8 @@ def _compare_inventory(plan: Plan, database: Optional[formsdb.Database], site: S
                              + "\n".join(f"  {text}" for text in problems)
                              + "\nCorrect them with 'carlos-ctl forms inventory apply FILE'. A package that names "
                              "another key needs a corrected release.")
+    if database is not None and site.references is not None:
+        plan.warnings += formsdb.slow_tables(database, formsdb.sources(database).values(), database.tables())
 
 
 def _remove(options) -> int:
@@ -452,6 +454,7 @@ def _apply_inventory(options) -> int:
                                  f"{source.relations['record']['table']} again, later revisions go to CARLOS")
             plan.warnings += [f"{package.id} keeps its records there and stops working until a release that "
                               "continues the source is installed" for package in _writers(installed, source.key)]
+        plan.warnings += formsdb.slow_tables(database, [*known.values(), *change.new], database.tables())
         wrong = {key: right for key, right in
                  formsdb.plan_inventory(database, installed.inventory, province).renamed.items() if key not in known}
         for key, right in wrong.items():
@@ -481,7 +484,7 @@ def report(root: formsroot.Root, database: Optional[formsdb.Database], quick: bo
     problems: List[str] = []
     unknown: List[str] = []
     result = {"format": 1, "root": root.path, "generation": None, "packages": [], "missing": [], "sources": [],
-              "records": {}, "problems": problems, "unknown": unknown}
+              "records": {}, "problems": problems, "unknown": unknown, "notes": []}
     installed = Installed()
     try:
         result["generation"] = root.current()
@@ -563,6 +566,7 @@ def _report_sources(result: dict, installed: Installed, database: formsdb.Databa
                               f"{source.relations['record']['table']} after it was frozen")
         result["problems"] += faults
         result["sources"].append(entry)
+    result["notes"] += formsdb.slow_tables(database, sources.values(), tables)
     if installed.inventory["sources"] and formsdb.SOURCE_TABLE in tables:
         found = formsdb.plan_inventory(database, installed.inventory, config.load().schema_province).problems
         result["problems"] += [text for text in found if text not in result["problems"]]
@@ -601,6 +605,8 @@ def _print_status(result: dict, quick: bool) -> None:
         warn(text)
     for text in result["unknown"]:
         warn(f"not checked: {text}")
+    for text in result["notes"]:
+        log(f"note: {text}")
     if not result["problems"] and not result["unknown"]:
         log("the native forms are in order" + (" (quick check: CARLOS was not asked)" if quick else ""))
 
@@ -620,7 +626,7 @@ def check_lines() -> List[Tuple[str, str]]:
     if not lines:
         lines.append(("ok", f"{active} active form(s), every release of a saved record is installed"
                       if result["generation"] else "no native form package is installed"))
-    return lines
+    return lines + [("note", text) for text in result["notes"]]
 
 
 def missing_from_backup(references: Dict[str, formsdb.Reference], listing: str) -> List[str]:
