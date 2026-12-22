@@ -7,7 +7,9 @@ and CARLOS_TEST_JAVA to a java program of the version that it needs.
 """
 
 import glob
+import json
 import os
+import re
 import shutil
 import unittest
 from unittest import mock
@@ -52,14 +54,41 @@ class ApplicationTest(FormsTestCase):
         inventory = os.path.join(SAMPLES, "inventory.json")
         self.assertIn("asks for the source fakeShapes, which this site does not know",
                       self.ok("verify", *self.samples()))
-        self.refused("install", *self.samples(), "--grant-source", "fakeShapes", "--yes", says="fakeShapes")
+        self.refused("install", *self.samples(), "--yes", says="fakeShapes")
+        # The command names every option that it needs.
+        grants = re.findall(r"--grant-(?:source|address) \S+", self.output)
+        grants = [part for grant in grants for part in grant.split()]
+        self.refused("install", *self.samples(), *grants, "--yes", says="this site does not have")
         self.ok("inventory", "apply", inventory, "--yes")
-        self.ok("install", *self.samples(), "--grant-source", "fakeShapes", "--yes")
+        self.ok("install", *self.samples(), *grants, "--yes")
         self.assertEqual(len(self.active()), len(self.samples()))
         verdict = self.verify(os.path.join(self.path, "generations", self.root.current()))
         self.assertEqual({state for state, _ in verdict.packages.values()}, {formsverifier.GOOD}, verdict)
         self.assertEqual(verdict.problems, [])
         self.ok("status")
+
+    def test_carlos_itself_refuses_an_address_without_a_grant(self):
+        self.ok("inventory", "apply", os.path.join(SAMPLES, "inventory.json"), "--yes")
+        sample = next(path for path in self.samples() if "\"aliases\"" in self.registration(path))
+        self.refused("install", sample, "--yes", says="--grant-address")
+        grants = re.findall(r"--grant-(?:source|address) \S+", self.output)
+        self.ok("install", sample, *[part for grant in grants for part in grant.split()], "--yes")
+        generation = os.path.join(self.path, "generations", self.root.current())
+        policy = os.path.join(generation, "policy.json")
+        with open(policy, encoding="utf-8") as fh:
+            document = json.load(fh)
+        address = document["packages"][0].pop("addresses")[0]
+        with open(policy, "w", encoding="utf-8") as fh:
+            json.dump(document, fh)
+        verdict = self.verify(generation)
+        (state, detail), = verdict.packages.values()
+        self.assertEqual(state, "NOT_APPROVED")
+        self.assertIn(address, detail)
+
+    @staticmethod
+    def registration(sample):
+        with open(os.path.join(sample, "assets", "registration.json"), encoding="utf-8") as fh:
+            return fh.read()
 
     def test_a_package_that_carlos_refuses(self):
         broken = self.package("fake-broken")
