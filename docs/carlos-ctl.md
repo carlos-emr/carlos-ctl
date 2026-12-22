@@ -584,6 +584,26 @@ fresh assessment and import with the matched packages. The
 [application runbook](https://github.com/carlos-emr/carlos/blob/main/docs/o19-import-deb.md#beta8-package-pair-and-a-beta7-import-already-in-progress)
 has the complete recovery sequence.
 
+### Values that OSCAR 19 left empty
+
+OSCAR 19 has many columns without a stored value (SQL NULL). Where CARLOS needs
+one, the import stores the zero of the type: `0`, an empty text, or a zero date.
+A required timestamp gets the time of the import. CARLOS needs a value in a
+column that it declares NOT NULL, and in the columns that `PRIMITIVE_COLUMNS` in
+the schema manifest lists. In the Ontario schema 1,169 columns of 55 tables get a
+value only because of that list, 1,079 of them in `formRourke2009`.
+
+- A tick box without a value becomes `0`, which means the same: not ticked. That
+  is so in `formRourke2009`, and for `b_creatinine` and `b_acRatioUrine` in
+  `formLabReq07`.
+- `preventions.refused` and `.never` get an empty text. The dashboards compare
+  `refused` with the number 0, so they count such a prevention as given. In
+  OSCAR 19 the same comparison leaves it out.
+
+The report of the import names every such column and the number of its rows under
+"values CARLOS requires, supplied by the server". The tables of the next section
+are an exception: they are copied without any change.
+
 ### Native form history from OSCAR Galaxy 19
 
 Use the matching CARLOS schema manifest format 8 and carlos-ctl 1.5.5 for
