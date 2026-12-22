@@ -90,17 +90,17 @@ class BackupTest(FormsTestCase):
         os.makedirs(directory)
         with open(os.path.join(directory, "manifest.json"), "w", encoding="utf-8") as fh:
             fh.write(text)
-        self.set(util.PROPERTIES, formsroot.EARLIER_PROPERTY, root)
+        self.set("PROPERTIES", formsroot.EARLIER_PROPERTY, root)
         return digest_of(directory)
 
-    def set(self, path, key, value):
-        """One line of a settings file."""
-        real = {util.prop_get: "prop_get", util.env_get: "env_get"}
-        for function, name in real.items():
-            patch = mock.patch.object(util, name, lambda file, wanted, function=function: value
-                                      if (file, wanted) == (path, key) else function(file, wanted))
-            patch.start()
-            self.addCleanup(patch.stop)
+    def set(self, name, key, value, separator="="):
+        """One more line in a settings file: util.PROPERTIES or util.ENV_FILE."""
+        path = os.path.join(self.temporary, name)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(f"{key}{separator}{value}\n")
+        patch = mock.patch.object(util, name, path)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def test_the_forms_before_this_engine_have_their_own_directories(self):
         used, archived = self.before(""), "b" * 64
@@ -119,15 +119,16 @@ class BackupTest(FormsTestCase):
 
     def test_a_java_option_names_that_directory_too(self):
         used = self.before("")
-        self.set(util.ENV_FILE, "CARLOS_JAVA_OPTS", "-Xmx2g -Dcarlos.forms.root=/fake/first "
+        self.set("ENV_FILE", "CARLOS_JAVA_OPTS", "-Xmx2g -Dcarlos.forms.root=/fake/first "
                  f"-Dcarlos.forms.root={self.temporary}/before/")
-        self.set(util.PROPERTIES, formsroot.EARLIER_PROPERTY, "/fake/elsewhere")
+        self.set("PROPERTIES", formsroot.EARLIER_PROPERTY, "/fake/elsewhere")
         self.assertEqual(formsroot.earlier_manifests(used), [f"{self.temporary}/before/fake-before/manifest.json"])
         self.assertEqual(self.configured_root(), f"{self.temporary}/before")
-        self.set(util.ENV_FILE, "CARLOS_JAVA_OPTS", "")
-        self.set(util.PROPERTIES, formsroot.PROPERTY, "/fake/forms")
-        self.assertEqual(self.configured_root(), "/fake/forms")
-        self.set(util.PROPERTIES, formsroot.PROPERTY, "")
+        self.set("ENV_FILE", "CARLOS_JAVA_OPTS", "")
+        for number, separator in enumerate(("=", " = ", ":", " : ", " ")):  # as java.util.Properties reads them
+            self.set("PROPERTIES", formsroot.PROPERTY, f"/fake/forms{number}", separator)
+            self.assertEqual(self.configured_root(), f"/fake/forms{number}")
+        self.set("PROPERTIES", formsroot.PROPERTY, "")
         self.assertEqual(self.configured_root(), formsroot.DEFAULT_ROOT)
 
     def test_a_backup_is_not_blamed_for_what_the_host_does_not_have(self):

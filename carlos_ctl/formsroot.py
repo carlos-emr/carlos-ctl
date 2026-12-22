@@ -28,7 +28,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
-from . import formsjson, formspackage, util
+from . import formsjson, formspackage, o19props, util
 from .formsjson import FormsError
 from .formspackage import Package
 
@@ -51,10 +51,19 @@ def owner() -> Tuple[int, int]:
 
 
 def configured_root() -> str:
-    path = _java_option() or (util.prop_get(util.PROPERTIES, PROPERTY) or "").strip() or DEFAULT_ROOT
+    path = _java_option() or _property(PROPERTY) or DEFAULT_ROOT
     if not os.path.isabs(path) or os.path.normpath(path) != path.rstrip("/") or path.rstrip("/") == "":
         raise FormsError(f"{PROPERTY} in {util.PROPERTIES} or {util.ENV_FILE} must be a plain absolute directory")
     return path.rstrip("/")
+
+
+def _property(name: str) -> str:
+    """Read as CARLOS reads it: '=', ':' or white space may stand after the name."""
+    try:
+        with open(util.PROPERTIES, encoding=util.PROPERTIES_ENCODING, newline="") as fh:
+            return dict(o19props.parse_properties_text(fh.read())).get(name, "").strip()
+    except OSError:
+        return ""
 
 
 def _java_option() -> str:
@@ -69,7 +78,7 @@ def earlier_manifests(digest: str) -> List[str]:
     Those have no generations. The release in use is <root>/<id>, and an older one
     is <root>.archive/<sha256>/<id>.
     """
-    root = (_java_option() or util.prop_get(util.PROPERTIES, EARLIER_PROPERTY) or "").strip().rstrip("/")
+    root = (_java_option() or _property(EARLIER_PROPERTY)).rstrip("/")
     if not os.path.isabs(root):
         return []
     used = [path for path in glob.glob(os.path.join(glob.escape(root), "*", "manifest.json"))
