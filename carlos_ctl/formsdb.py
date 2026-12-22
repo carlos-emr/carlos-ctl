@@ -82,10 +82,11 @@ class Database:
         return {name: engine for name, kind, engine in known if kind == "BASE TABLE"}
 
     def indexed(self) -> Set[Tuple[str, str]]:
-        """Table and column, in lower case, wherever an index begins with that column."""
+        """Table and column, in lower case, wherever a usable index begins with that column."""
         return {(table, column.lower()) for table, column in self.rows(
             ["TABLE_NAME", "COLUMN_NAME"],
-            "FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND SEQ_IN_INDEX = 1")}
+            "FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND SEQ_IN_INDEX = 1 "
+            "AND INDEX_TYPE = 'BTREE' AND IGNORED = 'NO' AND SUB_PART IS NULL")}
 
     def columns(self, table: str) -> Dict[str, dict]:
         self.read_columns([table])

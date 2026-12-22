@@ -12,5 +12,5 @@ the snapshot differs from the checkout. Refresh it with:
 
 ```bash
 cp /path/to/carlos/src/main/resources/native-forms/spec/v1/{common,inventory,manifest,policy}.schema.json tests/fixtures/native-forms/spec/v1/
-cp /path/to/carlos/database/mysql/migration/common/V*__native_form_{ledger,store}.sql tests/fixtures/native-forms/
+cp /path/to/carlos/database/mysql/migration/common/{V*__native_form_{ledger,store},V*__index_patients_of_form_history}.sql tests/fixtures/native-forms/
 ```

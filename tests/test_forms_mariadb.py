@@ -171,7 +171,9 @@ class FormsMariadbTest(FormsTestCase):
         self.install(self.package("fake-second"))
 
     def test_a_form_table_without_an_index_on_the_patient_is_named(self):
-        self.schema.sql("ALTER TABLE formFakeHistory ADD INDEX fake (demographic_no, provider_no)")
+        self.assertNotIn("ALTER TABLE", self.ok("status"))  # the migration has added it
+        self.schema.sql("ALTER TABLE formFakeHistory DROP INDEX idx_native_form_patient, "
+                        "ADD INDEX fake (demographic_no, provider_no)")
         self.assertNotIn("ALTER TABLE", self.ok("status"))
         # Another order of the columns does not find the forms of a patient.
         self.schema.sql("ALTER TABLE formFakeHistory DROP INDEX fake, ADD INDEX fake (provider_no, Demographic_No), "
