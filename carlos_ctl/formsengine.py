@@ -436,7 +436,7 @@ def _revert(conversion: Conversion) -> int:
 
 def _finish(conversion: Conversion) -> int:
     if conversion.engine(conversion.original) is None:
-        log("the original was already deleted; nothing was changed")
+        log(f"no original of {conversion.table} is set aside; nothing was changed")
         return 0
     if conversion.engine(conversion.table) != _TARGET:
         raise FormsError(f"{conversion.table} does not use {_TARGET}; the original stays")

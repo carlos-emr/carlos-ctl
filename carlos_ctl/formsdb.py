@@ -198,7 +198,7 @@ def import_problems(query, schema: str) -> List[str]:
     present = _present(query, schema)
     problems = engine_records(query, schema)
     if SOURCE_TABLE in present:
-        for key, tables in query("SELECT source_key, JSON_COMPACT(JSON_EXTRACT(relations, '$.*.table')) FROM "
+        for key, tables in query("SELECT source_key, IFNULL(JSON_COMPACT(JSON_EXTRACT(relations, '$.*.table')), '[]') FROM "
                                  f"{quoted(schema)}.{SOURCE_TABLE} ORDER BY source_key"):
             missing = sorted(set(json.loads(tables)) - present)
             if missing:
