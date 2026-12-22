@@ -2045,8 +2045,73 @@ def write_adaptation_ledger(ctx, report: Dict) -> Optional[Dict]:
     return ledger
 
 
+def copy_refusal_findings(ctx, findings: Sequence[Dict]) -> List[Dict]:
+    """One blocker for everything that P4 would refuse before its first write.
+
+    The sign-offs that the findings so far ask for count as given: they are
+    reported on their own, and the question here is what stops the import
+    when the operator has given them all."""
+    granted = set(ctx["accepted"]) | {f["accept"] for f in findings if f.get("accept")}
+    named = {f["detail"] for f in findings}
+    try:
+        problems = o19etl.copy_refusals(dict(ctx, accepted=granted, src_schema=STAGING_SCHEMA,
+                                             archive_schema=ARCHIVE_SCHEMA))
+    except (RuntimeError, ValueError) as exc:
+        return [o19_preflight.finding(
+            "copy-checks", o19_preflight.BLOCKER, "the checks before the copy could not be made",
+            "A real import makes the same checks and would stop: " + o19etl._query_reason(exc))]
+    problems = [line for line in problems if line not in named]
+    if not problems:
+        return []
+    return [o19_preflight.finding(
+        "copy-checks", o19_preflight.BLOCKER, "the import would stop before it copies anything", "\n".join(problems))]
+
+
+#: What only a real import finds.
+NOT_REHEARSED = (
+    "Not checked, because it shows only when the import writes: consent decisions that need a privacy review "
+    "(--accept review-consent), two rows that a unique key of CARLOS does not allow side by side, a free provider "
+    "number for the new administrator, and whether the server takes the archive columns of a very wide table.")
+
+
+def content_transfer_findings(content: Dict) -> List[Dict]:
+    """The sign-offs that a real import asks for after it has compared the restored dump."""
+    findings: List[Dict] = []
+    granted: Set[str] = set()
+    while True:
+        refusal = content_transfer_refusal(content, granted)
+        if refusal is None:
+            return findings
+        accept = next((name for name in ("content-transfer", "no-content-digests") if name not in granted
+                       and content_transfer_refusal(content, granted | {name}) != refusal), None)
+        findings.append(o19_preflight.finding(
+            "content-digests", o19_preflight.BLOCKER, "the content of the restored dump is not verified",
+            refusal, accept=accept))
+        if accept is None:
+            return findings
+        granted.add(accept)
+
+
+def consent_review_findings(ctx) -> List[Dict]:
+    """The clinic learns before the change-over that a person has to review consent decisions."""
+    try:
+        count = o19etl.consent_review_count(dict(ctx, src_schema=STAGING_SCHEMA))
+    except (RuntimeError, ValueError) as exc:
+        return [o19_preflight.finding("consent-review", o19_preflight.ADVISORY,
+                                      "the consent records could not be counted", o19etl._query_reason(exc))]
+    if not count:
+        return []
+    return [o19_preflight.finding(
+        "consent-review", o19_preflight.ADVISORY, "at least {0} consent record(s) need a privacy review".format(count),
+        "The import stops for it after it has begun to copy, names the records in a private file and goes on with "
+        "--resume --accept review-consent. Plan the reviewer for the day of the change-over.")]
+
+
 def run_p2(ctx) -> Dict:
     """P2 preflight -- assess the staged dump and record the verdict.
+
+    ctx["rehearse"] also asks what P4 would refuse before its first write. The
+    two verbs that only assess set it. A real import reaches those checks itself.
 
     Returns a dict carrying `verdict`, `exit_code`, `acknowledged` and
     `required_accepts`; the `o19-preflight` verb turns that exit code
@@ -2168,6 +2233,12 @@ def run_p2(ctx) -> Dict:
             title, "\n".join(widths)))
     elif verified:
         ctx["verified_width_sql"] = verified
+    if ctx.get("rehearse"):
+        report["findings"].extend(copy_refusal_findings(ctx, report["findings"]))
+        report["findings"].extend(consent_review_findings(ctx))
+        log("comparing the restored dump with the digests of the clinic")
+        content = content_transfer_check(ctx)
+        report["findings"].extend(content_transfer_findings(content))
     verdict, code, acknowledged, outstanding = o19_preflight.preflight_verdict(
         report["findings"], ctx["accepted"])
     report.update(verdict=verdict, exit_code=code, acknowledged=acknowledged,
@@ -2203,7 +2274,8 @@ def run_p2(ctx) -> Dict:
         # content check runs here too, and reports rather than refuses:
         # telling an operator their transfer is intact BEFORE the cutover
         # window is most of what a dry run is for.
-        content = content_transfer_check(ctx)
+        if not ctx.get("rehearse"):
+            content = content_transfer_check(ctx)
         report_content_transfer(ctx, content)
         log("dry run: content transfer — " + content["summary"])
         log("dry run: preflight verdict is '{0}'".format(report["verdict"]))
@@ -5337,10 +5409,11 @@ def _cmd_o19_preflight(argv) -> int:
     # verdict or a persisted sign-off; the exit code IS the verdict
     # (_make_ctx refuses a mid-import workspace before touching it)
     ctx = _make_ctx(args, import_mode=False)
-    ctx["dry_run"] = True
+    ctx["dry_run"] = ctx["rehearse"] = True
     run_p0_capacity(ctx)
     run_p1(ctx)
     report = run_p2(ctx)
+    log(NOT_REHEARSED)
     log("preflight verdict: {0} — report in {1}/preflight.txt".format(
         report["verdict"], ctx["state_dir"]))
     return int(report["exit_code"])
@@ -5459,11 +5532,13 @@ def _cmd_import_o19(argv) -> int:
     if not args.dry_run:
         run_p3(ctx)  # the rollback point exists before any clinic SQL runs
     run_p1(ctx)
+    ctx["rehearse"] = args.dry_run
     report = run_p2(ctx)
     if args.dry_run:
         from . import o19props
         o19props.run_props(ctx)  # report-only in dry-run (fragment flagged)
         run_phones_dry_run(ctx)
+        log(NOT_REHEARSED)
         log("dry run complete — reports in {0}; nothing was written beyond "
             "the throwaway staging schema".format(ctx["state_dir"]))
         return int(report["exit_code"])

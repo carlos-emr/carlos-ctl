@@ -867,6 +867,22 @@ last phase. A busy lock is refused without changing the workspace or database;
 wait for its owner to finish, then retry. The lock is released on return or
 process termination; never delete its file to bypass a running operation.
 .PP
+A dry run also makes the checks that a real import makes before it copies
+the first row. Everything that would stop it there is one blocker in the
+verdict, and no
+.B \-\-accept
+option clears it. Give the dry run the same
+.B \-\-admin-user
+and
+.B \-\-role-template
+that the import will get.
+These checks only read. They can take long on a large dump, and a line is
+printed when a group of them starts.
+The verdict also lists
+.B no-content-digests
+when the clinic sent no content digests. At its end the dry run names what
+only a real import can show.
+.PP
 A dry run checks staged document references against the source archive
 and lists affected records in
 .IR preflight-documents-details.txt .

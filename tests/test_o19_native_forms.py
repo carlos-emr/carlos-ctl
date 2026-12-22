@@ -216,9 +216,9 @@ class TestNativeFormPrecheck(unittest.TestCase):
         table = "formRourke2009"
         src = {table: {"ID": {}, "source_only": {}}}
         dst = {table: {"ID": {}, "other": {}}}
-        query = counts("SELECT EXISTS", table)
+        query = counts("SELECT COUNT(*)", table)
         issues = o19forms.precheck(query, "stage", src, dst, {}, "bc")
-        self.assertTrue(any("source columns without a clinical destination: 1" in x for x in issues))
+        self.assertTrue(any("1 saved record(s) of this form, and its table has 1 column(s)" in x for x in issues), issues)
         self.assertTrue(o19forms.verify(query, "stage", "live", src, dst, {}, "bc")[1])
         self.assertEqual(o19forms.precheck(counts("absent"), "stage", src, dst, {}, "bc"), [])
         self.assertEqual(o19forms.precheck(query, "stage", src, src, {}, "on"), [])

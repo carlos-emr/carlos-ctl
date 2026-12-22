@@ -95,9 +95,13 @@ def _active(query, src, src_info, dst_info, entries, province):
     # value of the responses. Empty stock tables need no conversion.
     legacy = "formRourke2009"
     unmapped = set(src_info.get(legacy, {})) - set(dst_info.get(legacy, {}))
-    if unmapped and int(query("SELECT EXISTS(SELECT 1 FROM " + _table(src, legacy) + ")")[0][0]):
-        problems.append(f"{legacy}: source columns without a clinical destination: {len(unmapped)}. "
-                        "Keep the source and use a reviewed Rourke 2009 profile")
+    saved = int(query("SELECT COUNT(*) FROM " + _table(src, legacy))[0][0]) if unmapped else 0
+    if saved:
+        problems.append(f"{legacy}: the source has {saved} saved record(s) of this form, and its table has "
+                        f"{len(unmapped)} column(s) that CARLOS does not have. CARLOS could not show those answers, "
+                        "so the import does not start. No --accept option changes this. Keep the complete OSCAR "
+                        "database, and ask the CARLOS maintainers for a mapping of this edition of the form before "
+                        "you plan the change-over")
     active = []
     for name in src_info:
         table = next((t for t in KEYS if t.lower() == name.lower()), None)

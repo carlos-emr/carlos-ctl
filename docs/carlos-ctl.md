@@ -448,6 +448,35 @@ there for review.
 Imports that already started copying billing generations finish under their
 recorded policy. See the application runbook for those mappings. [Legacy billing filename reconciliation](https://github.com/carlos-emr/carlos/blob/main/docs/o19-import-deb.md#historical-ontario-billing-filenames-beta7)
 
+## What the dry run of an OSCAR 19 import checks
+
+`import-o19 --dry-run` and `o19-preflight` restore the dump and give a
+verdict. From 1.6.0 they also make the checks that a real import makes
+before it copies the first row. Everything that would stop it there is in
+one blocker, `the import would stop before it copies anything`: saved forms
+that CARLOS cannot show in full, words in a column that CARLOS stores as a
+number, numbers and dates outside the range of CARLOS, billing file names
+that are too long, and an `--admin-user` that is already a login of the
+clinic. No `--accept` option clears this blocker. Give the dry run the same
+`--admin-user` and `--role-template` that the import will get.
+
+These checks only read the restored dump and the CARLOS database. They look
+at every number and date column, so the dry run takes longer than before
+1.6.0. It prints a line when it starts a group of checks.
+
+The list of `--accept` options at the end of the dry run is the one that the
+import needs. It includes `no-content-digests` when the clinic sent no
+content digests, and the exit status is then 1 until you add it. The import
+itself also asks for `no-pre-backup` when no backup is configured.
+
+A dry run does not check these four things, because they show only when the
+import writes: consent decisions that need a privacy review, two rows that a
+unique key of CARLOS does not allow side by side, a free provider number for
+the new administrator, and whether the server takes the archive columns of a
+very wide table. It counts the consent records that will certainly need the
+review. The import writes those to a private file and asks for
+`--resume --accept review-consent`.
+
 ## OSCAR 19 text encoding
 
 `--accept keep-unrepairable-text` carries the full source value when the
@@ -623,7 +652,8 @@ Invoice uses the reviewed 21-column profile when the source table is
 present. A flag from a different edition requires its own reviewed parent
 mapping. Where the BC Rourke 2009 source has columns missing from the
 destination, any saved row blocks the copy. Preserve the full source,
-including rows with blank answers, for a compatible profile.
+including rows with blank answers, for a compatible profile. The dry run
+reports all of this.
 
 On resume, an interrupted native copy can reuse a committed table only
 if the saved checkpoint records the start and the source and destination

@@ -312,6 +312,124 @@ class TestO19Compatibility(unittest.TestCase):
             self.assertIn(line, saved)
             self.assertIn(line, errors.getvalue())
 
+    def rehearsal(self, accepted=(), rehearse=True, base=None):
+        """The preflight of a dry run over the tables of this test, which are no whole clinic."""
+        base = base or self.base
+        ctx = {"state_dir": self.temp.name, "state": {}, "target_db": self.dst, "query": o19import.make_query(base[1:]),
+               "query_etl": o19import.make_etl_query(base), "dry_run": True, "rehearse": rehearse, "accepted": {"no-content-digests", *accepted},
+               "province": "bc", "deploy_properties": str(self.deployed_properties)}
+        asked = {"schema_map_version": "test", "findings": [
+            pf.finding("FAKE-sign-off", pf.BLOCKER, "a sign-off that is still missing", accept="dropped-columns")]}
+        with patch.object(pf, "run_checks", return_value=asked), \
+                patch.object(o19import, "STAGING_SCHEMA", self.src), contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(o19import, "log", side_effect=o19import.log) as said, \
+                patch("carlos_ctl.util.log", side_effect=said):
+            report = o19import.run_p2(ctx)
+        self.said = [call.args[0] for call in said.call_args_list]
+        return report
+
+    def test_a_dry_run_names_what_would_stop_the_copy(self):
+        # The database of OSCAR 19 for BC creates another edition of this form. A clinic with saved
+        # records must learn it from the dry run, not on the day of the change-over.
+        self.q("CREATE TABLE {0}.formRourke2009 (ID INT PRIMARY KEY, c_pName VARCHAR(60), only_there TINYINT); "
+               "CREATE TABLE {1}.formRourke2009 (ID INT PRIMARY KEY, c_pName VARCHAR(60)); "
+               "CREATE TABLE {0}.appointment (appointment_no INT PRIMARY KEY, duration VARCHAR(10)); "
+               "CREATE TABLE {1}.appointment (appointment_no INT PRIMARY KEY, duration INT)".format(self.src, self.dst))
+        entries = {"formRourke2009": {"class": "copy", "cols": ["ID", "c_pName"], "twin_exempt": "FAKE"},
+                   "appointment": {"class": "copy", "cols": ["appointment_no", "duration"]}}
+        with patch.object(o19import.o19map_schema, "TABLES", entries):
+            clean = self.rehearsal()
+            self.assertEqual([f["id"] for f in clean["findings"]], ["FAKE-sign-off", "content-digests"])
+            self.assertEqual(clean["exit_code"], 1)
+            self.q("INSERT INTO {0}.formRourke2009 VALUES (1, 'FAKE-Child', NULL); "
+                   "INSERT INTO {0}.appointment VALUES (1, 'FAKE-word')".format(self.src))
+            before = self.q("SELECT * FROM {0}.formRourke2009".format(self.src))
+            report = self.rehearsal()
+            self.assertEqual(len([line for line in self.said if "checks before the copy" in line]), 4, self.said)
+            silent = self.rehearsal(rehearse=False)
+        self.assertEqual((report["verdict"], report["exit_code"]), ("no-go", 2))
+        self.assertFalse([line for line in self.said if "checks before the copy" in line])
+        found, = [f for f in report["findings"] if f["id"] == "copy-checks"]
+        self.assertNotIn("accept", found)
+        lines = found["detail"].splitlines()
+        self.assertEqual(len(lines), 2, lines)
+        self.assertRegex(lines[0], "^formRourke2009: the source has 1 saved .* 1 column.s. that CARLOS does not have")
+        self.assertRegex(lines[1], r"^appointment\.duration: 1 non-numeric value")
+        saved = Path(self.temp.name, "preflight.txt").read_text(encoding="utf-8")
+        self.assertNotIn("FAKE-Child", saved + found["detail"])
+        self.assertEqual(self.q("SELECT * FROM {0}.formRourke2009".format(self.src)), before)
+        self.assertEqual(self.q("SELECT COUNT(*) FROM {0}.formRourke2009".format(self.dst)), [["0"]])
+        self.assertNotIn("copy-checks", [f["id"] for f in silent["findings"]])
+
+    def test_a_dry_run_only_reads(self):
+        # The account of this run can read the two databases and nothing else: no table, no temporary table,
+        # no archive database, no rename. A clinic on Windows writes every table name in small letters.
+        self.q("CREATE TABLE {0}.formrourke2009 (ID INT PRIMARY KEY, only_there TINYINT); "
+               "CREATE TABLE {1}.formRourke2009 (ID INT PRIMARY KEY); "
+               "CREATE TABLE {0}.allergies (id INT PRIMARY KEY, note VARCHAR(20), gone INT); "
+               "CREATE TABLE {1}.allergies (id INT PRIMARY KEY, note VARCHAR(20)); "
+               "INSERT INTO {0}.formrourke2009 VALUES (1, NULL); INSERT INTO {0}.allergies VALUES (1, 'FAKE', 1); "
+               "CREATE USER '{2}'@localhost; GRANT BINLOG ADMIN ON *.* TO '{2}'@localhost; "
+               "GRANT SELECT ON {0}.* TO '{2}'@localhost; GRANT SELECT ON {1}.* TO '{2}'@localhost"
+               .format(self.src, self.dst, "nf_ctl_" + self.src[-20:]))
+        user = "nf_ctl_" + self.src[-20:]
+        self.addCleanup(self.q, "DROP USER '{0}'@localhost".format(user))
+        reader = ["--user=" + user if arg == "--user=root" else arg for arg in self.base]
+        with self.assertRaisesRegex(RuntimeError, "denied"):
+            o19import.make_etl_query(reader)("CREATE TEMPORARY TABLE {0}.t (id INT)".format(self.dst))
+        entries = {"formRourke2009": {"class": "copy", "cols": ["ID"], "twin_exempt": "FAKE"},
+                   "allergies": {"class": "copy", "cols": ["id", "note"], "src_only": ["gone"], "charset_scan": ["note"]}}
+        listed = "SELECT TABLE_SCHEMA, TABLE_NAME, CREATE_TIME, UPDATE_TIME FROM information_schema.TABLES ORDER BY 1, 2"
+        before = [row for row in self.q(listed) if self.src in row[0]]
+        with patch.object(o19import.o19map_schema, "TABLES", entries):
+            report = self.rehearsal(base=reader)
+        self.assertEqual([row for row in self.q(listed) if self.src in row[0]], before)
+        found, = [f for f in report["findings"] if f["id"] == "copy-checks"]
+        self.assertRegex(found["detail"], "^formRourke2009: the source has 1 saved")
+        self.assertEqual(len(found["detail"].splitlines()), 1, found["detail"])
+        self.assertFalse(Path(self.temp.name, "etl-progress.json").exists())
+
+    def test_a_dry_run_refuses_to_send_a_statement_that_writes(self):
+        sent = []
+        read = o19etl.reader(sent.append, "stage", {"Consent": "consent"})
+        read("SELECT * FROM `stage`.`Consent` s JOIN `stage`.other o JOIN `live`.`Consent` c")
+        self.assertEqual(sent, ["SELECT * FROM `stage`.`consent` s JOIN `stage`.`other` o JOIN `live`.`Consent` c"])
+        for sql in ("CREATE TEMPORARY TABLE t (id INT)", "RENAME TABLE a TO b", "SET @x = 1"):
+            with self.assertRaises(RuntimeError):
+                read(sql)
+        self.assertEqual(len(sent), 1)
+
+    def test_a_dry_run_lists_the_sign_off_for_a_dump_that_nobody_measured(self):
+        with patch.object(o19import.o19map_schema, "TABLES", {}):
+            report = self.rehearsal()
+            found, = [f for f in report["findings"] if f["id"] == "content-digests"]
+            self.assertEqual((found["accept"], report["acknowledged"]), ("no-content-digests", ["content-digests"]))
+            with patch.object(o19import, "content_transfer_check", return_value={
+                    "status": "compared", "summary": "FAKE", "failed": [["allergies", "differs"]], "unverified": [["log", "denied"]]}):
+                report = self.rehearsal()
+        self.assertEqual(report["required_accepts"], ["content-transfer", "dropped-columns"])
+        self.assertEqual(report["exit_code"], 1)
+
+    def test_a_dry_run_counts_the_consent_records_that_need_a_review(self):
+        self.q("CREATE TABLE {0}.consent (id INT PRIMARY KEY, demographic_no INT, consent_type_id INT, "
+               "`explicit` TINYINT, optout TINYINT, deleted TINYINT)".format(self.src))
+        ctx = {"src_schema": self.src, "query": self.q}
+        self.assertEqual(o19etl.consent_review_count(ctx), 0)
+        # 1 to 3: one patient and type, two are too many. 4: deleted. 5: another patient. 6: no decision. 7: no patient.
+        self.q("INSERT INTO {0}.consent VALUES (1, 1, 1, 1, 0, 0), (2, 1, 1, 1, 0, 0), (3, 1, 1, 1, 1, 0), "
+               "(4, 1, 1, 1, 0, 1), (5, 2, 1, 1, 0, 0), (6, 3, 1, 1, NULL, 0), (7, NULL, 1, 1, 0, 0), "
+               "(8, NULL, 1, 1, 0, 0)".format(self.src))
+        self.assertEqual(o19etl.consent_review_count(ctx), 3)
+        with patch.object(o19import, "STAGING_SCHEMA", self.src):
+            found, = o19import.consent_review_findings(ctx)
+        self.assertEqual((found["severity"], found["title"]), ("advisory", "at least 3 consent record(s) need a privacy review"))
+
+    def test_a_dry_run_says_when_the_checks_before_the_copy_fail(self):
+        with patch.object(o19etl, "copy_refusals", side_effect=o19etl.QueryError("ERROR 1030 (HY000): FAKE")):
+            report = self.rehearsal()
+        self.assertEqual(report["exit_code"], 2)
+        self.assertIn("could not be made", [f for f in report["findings"] if f["id"] == "copy-checks"][0]["title"])
+
     def test_text_foreign_key_width_is_checked_when_its_parent_map_exists(self):
         for db in (self.src, self.dst):
             self.q("CREATE TABLE {0}.validations (id INT PRIMARY KEY); "

@@ -13,6 +13,12 @@ carlos-ctl (1.6.0) resolute; urgency=medium
     an explicit confirmation.
   * Refuse import-o19 and db-baseline over saved native forms. Check the
     native forms in check and in backup verify.
+  * Name in the dry run of import-o19 and in o19-preflight what would stop
+    a real import before it copies the first row. Until now only the real
+    import tested this, for example saved Rourke 2009 records with columns
+    that CARLOS does not have. The dry run now also asks for --accept
+    no-content-digests, counts consent records that need a privacy review,
+    and names what it cannot check.
 
  -- CARLOS EMR Maintainers <michael@maplecreekmedical.ca>  Tue, 22 Dec 2026 03:45:21 +0000
 
