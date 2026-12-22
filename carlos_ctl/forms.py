@@ -271,17 +271,18 @@ def _verify(options) -> int:
     with _opened(options.package, root.schemas) as packages:
         formsplan.refuse_repeats(packages)
         inventory, items = _in_use(root)
-        known = {item["key"] for item in inventory["sources"]}
+        known = {item["key"]: item for item in inventory["sources"]}
         database = _database()
         if database is not None:
-            known |= set(formsdb.sources(database))
-        unknown = sorted({key for package in packages for key in package.sources} - known)
+            known = {**{key: source.item() for key, source in formsdb.sources(database).items()}, **known}
+        wanted = sorted({key for package in packages for key in package.sources})
+        unknown = [key for key in wanted if key not in known]
         lacks = "which this site does not know"
         if database is None:
             lacks = "not checked, because the database did not answer"
         # A package is judged by itself. That this site lacks a source is said beside the source.
-        inventory = {**inventory, "sources": [*inventory["sources"], *(
-            {"key": key, "label": key, "relations": {"record": {"table": "unknown"}}} for key in unknown)]}
+        inventory = {**inventory, "sources": [known.get(key) or {
+            "key": key, "label": key, "relations": {"record": {"table": "unknown"}}} for key in wanted]}
         pairs = [({"id": package.id, "release": package.release, "manifest": package.digest, "path": package.directory,
                    "state": "active", "operations": list(package.operations),
                    **{grant.member: list(getattr(package, grant.member)) for grant in formsplan.GRANTS}}, package)

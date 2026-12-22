@@ -116,6 +116,30 @@ class InstallTest(FormsTestCase):
         self.assertFalse(os.path.exists(self.path))
         self.assertFalse(os.path.exists(self.application.asked[0]))
 
+    def test_a_file_that_was_changed_after_packing(self):
+        """One other character in one file: the length and the manifest stay as they were."""
+        good, changed = self.package("fake-good"), self.package("fake-changed", name="changed")
+        path = os.path.join(changed, "assets", "questionnaire.json")
+        with open(path, "r+b") as fh:
+            data = fh.read()
+            fh.seek(0)
+            fh.write(data.replace(b"FAKE", b"FAKF", 1))
+        self.assertEqual(os.path.getsize(path), len(data))
+        archive = shutil.make_archive(os.path.join(self.temporary, "sent"), "zip", changed)
+        says = ": assets/questionnaire.json does not have the digest that the manifest lists\n"
+        for before in ("no form is installed", "a form is installed"):
+            content = tree(self.path) if os.path.exists(self.path) else None
+            asked = len(self.application.asked)
+            for package in (changed, archive):
+                with self.subTest(before, package=os.path.basename(package)):
+                    self.refused("verify", package, says=says)
+                    self.refused("install", package, "--dry-run", says=says)
+                    # A good package of the same command is not installed either.
+                    self.refused("install", good, package, "--yes", says=says)
+                    self.assertEqual(tree(self.path) if os.path.exists(self.path) else None, content)
+            self.assertEqual(len(self.application.asked), asked)
+            self.install(good)
+
     def test_nothing_happens_without_a_confirmation(self):
         with mock.patch.object(provision, "_interactive", lambda: False):
             self.assertEqual(self.forms("install", self.package()), forms.NOT_CONFIRMED)
@@ -291,6 +315,29 @@ class InventoryPreflightTest(FormsTestCase):
     def status_problems(self):
         self.assertEqual(self.forms("status"), 1, self.output)
         return self.output
+
+
+    def test_a_source_that_only_the_database_knows(self):
+        self.known("formFakeHistory", "formFakeOther")
+        self.tables.append("formFakeOther")
+        self.sources["formFakeOther"].relations["record"]["table"] = "formFakeOther"
+        package = self.package("fake-second", storage=self.storage("formFakeOther"))
+        self.assertIn("fake-second 1.0.0  AVAILABLE", self.ok("verify", package))
+        self.install(package, "formFakeOther")
+        self.assertEqual({item["key"] for item in self.root.inventory(self.root.current())["sources"]},
+                         {"formFakeHistory", "formFakeOther"})
+
+    def test_everything_that_is_missing_is_said_at_once(self):
+        packages = [self.package(name, storage=self.storage(key))
+                    for name, key in (("fake-a", "nowhere"), ("fake-b", "neither"))]
+        self.refused("install", *packages, "--grant-source", "nowhere", "--grant-source", "neither", "--yes",
+                     says="does not have:\n  fake-a 1.0.0: nowhere\n  fake-b 1.0.0: neither\n")
+        self.known("nowhere", "neither")
+        for item in self.sources.values():
+            item.write = "none"
+        self.assertIn("  fake-b 1.0.0: neither needs write mode 'append'; it is 'none'\n",
+                      self.refused("install", *packages, "--grant-source", "nowhere", "--grant-source", "neither",
+                                   "--yes", says="  fake-a 1.0.0: nowhere needs write mode 'append'; it is 'none'\n"))
 
 
 class AddressTest(FormsTestCase):

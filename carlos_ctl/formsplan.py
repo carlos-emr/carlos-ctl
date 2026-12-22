@@ -283,12 +283,15 @@ def _added(text: str, new: dict, old: dict, member: str) -> List[str]:
 def _check_sources(plan: Plan, packages: Sequence[Package], site: Site) -> None:
     """Every granted source must be known, and one source is written by one form."""
     known = {item["key"] for item in plan.inventory["sources"]}
+    missing = [f"  {package.id} {package.release}: {key}" for package in packages for key in package.sources
+               if key not in site.sources]
+    if missing:
+        raise FormsError("these packages ask for a source which this site does not have:\n" + "\n".join(missing)
+                         + "\n'carlos-ctl forms inventory apply FILE' registers historical sources"
+                         + ("." if site.references is not None else "; the database did not answer."))
+    modes = []
     for package in packages:
         for key in package.sources:
-            if key not in site.sources:
-                raise FormsError(f"{package.id} asks for the source {key}, which this site does not have. "
-                                 "'carlos-ctl forms inventory apply FILE' registers historical sources"
-                                 + ("." if site.references is not None else "; the database did not answer."))
             if key not in known:
                 # The generation then describes everything that it grants.
                 plan.inventory = {**plan.inventory, "sources": [*plan.inventory["sources"], site.sources[key]]}
@@ -301,15 +304,17 @@ def _check_sources(plan: Plan, packages: Sequence[Package], site: Site) -> None:
                              f"which belongs to {', '.join(source['provinces'])} and not to this site")
         expected = "append" if package.backend == "mapped" else "frozen"
         if source.get("write", "none") != expected:
-            raise FormsError(f"{package.id} needs the source {package.stores_in} with write mode '{expected}'; "
-                             f"it is '{source.get('write', 'none')}'. Review and change it with "
-                             "'carlos-ctl forms inventory apply FILE'.")
+            modes.append(f"  {package.id} {package.release}: {package.stores_in} needs write mode '{expected}'; "
+                         f"it is '{source.get('write', 'none')}'")
         for digest, item in plan.items.items():
             other = plan.packages.get(digest)
             if (item["state"] == "active" and other is not None and other.id != package.id
                     and other.stores_in == package.stores_in):
                 raise FormsError(f"{package.id} and {other.id} both want to keep their records in the source "
                                  f"{package.stores_in}; only one active form can")
+    if modes:
+        raise FormsError("these packages cannot keep their records in their source yet:\n" + "\n".join(modes)
+                         + "\nReview and change it with 'carlos-ctl forms inventory apply FILE'.")
 
 
 def _drop_unused(plan: Plan, installed: Installed, site: Site) -> None:

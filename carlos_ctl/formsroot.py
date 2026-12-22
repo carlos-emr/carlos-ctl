@@ -203,27 +203,38 @@ class Root:
     @contextlib.contextmanager
     def locked(self) -> Iterator[None]:
         """One change at a time. Also removes what an interrupted change left behind."""
-        self._prepare()
-        fd = os.open(self._at("generations"), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        made = self._prepare()
+        generations = self._at("generations")
+        fd = os.open(generations, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise FormsError("another 'carlos-ctl forms' change is running; nothing was done") from None
-            for entry in os.listdir(self._at("generations")):
+            if not (os.path.isdir(generations) and os.path.samestat(os.fstat(fd), os.stat(generations))):
+                raise FormsError("another 'carlos-ctl forms' change has just ended; repeat the command")
+            for entry in os.listdir(generations):
                 if entry.startswith((_STAGING, _DELETED)):
                     shutil.rmtree(self._at("generations", entry))
-            yield
+            try:
+                yield
+            finally:
+                # A first install that was refused leaves nothing. A directory with content stays.
+                for path in reversed(made):
+                    with contextlib.suppress(OSError):
+                        os.rmdir(path)
         finally:
             os.close(fd)
 
-    def _prepare(self) -> None:
-        """Create the root, or finish what an interrupted first install began."""
+    def _prepare(self) -> List[str]:
+        """Create the root, or finish what an interrupted first install began. Returns what was not there."""
         uid, gid = owner()
+        made = []
         for path in (self.path, self._at("generations")):
             try:
                 if not os.path.lexists(path):
                     os.mkdir(path, 0o700)
+                    made.append(path)
                 info = os.lstat(path)
                 if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o022:
                     raise FormsError(f"{path} must be a directory that only root can write to")
@@ -234,6 +245,7 @@ class Root:
                     sync_directory(os.path.dirname(path))
             except OSError as exc:
                 raise FormsError(f"cannot prepare {path}: {exc.strerror}") from None
+        return made
 
     def create(self, packages: Sequence[Tuple[dict, Package]], inventory: dict) -> str:
         """Write a complete new generation and return its name. It is not in use yet.
