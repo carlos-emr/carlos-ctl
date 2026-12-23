@@ -742,6 +742,27 @@ class TestO19Compatibility(unittest.TestCase):
                 self.assertEqual([(row[0], row[-1]) for row in rows[1:]], [("1", late[1]), ("2", late[2]), ("3", late[0])])
         self.assertEqual(self.q("SELECT @@GLOBAL.sort_buffer_size"), shared)
 
+    def test_the_export_of_a_narrow_table_keeps_its_order(self):
+        # The order by all columns is the order of the clinic's earlier file. Rows that MariaDB finds
+        # equal had none; they now have one, whatever the order in which they were stored.
+        self.q("CREATE TABLE {0}.narrow (ID INT, note TEXT, kind VARCHAR(20), at DATE) DEFAULT CHARSET=utf8mb3".format(self.src))
+        rows = [[str(n % 7), "FAKE " + note, kind, day] for n, (note, kind, day) in enumerate(
+            (note, kind, day) for note in ("b", "a", "", "é") for kind in ("z", "y") for day in ("2020-01-02", "2019-05-06"))]
+        def fill(values):
+            self.q("SET NAMES utf8mb4; TRUNCATE {0}.narrow; INSERT INTO {0}.narrow VALUES {1}".format(
+                self.src, ", ".join("({0}, '{1}', '{2}', '{3}')".format(*row) for row in values)))
+        fill(rows)
+        before = o19import.make_query(self.base[1:])("SELECT * FROM {0}.narrow ORDER BY 1, 2, 3, 4".format(self.src))
+        self.assertEqual(len(before), 16)
+        self.assertEqual(self.exported("narrow")[1:], before)
+        same = [["1", "FAKE " + "x" * 1500 + end, "z", "2020-01-02"] for end in "cab"] + [["1", "FAKE", kind, "2020-01-02"] for kind in "Zz"]
+        found = []
+        for values in (same, same[::-1], same[2:] + same[:2]):
+            fill(values)
+            found.append(self.exported("narrow")[1:])
+        self.assertEqual(sorted(found[0]), sorted(same))
+        self.assertEqual(found[1:], found[:1] * 2)
+
     def test_dump_cannot_disable_note_diagnostics(self):
         import io
         source = b"/*!40111 SET @OLD_SQL_NOTES=@@SQL_NOTES, SQL_NOTES=0 */; SELECT @@session.sql_notes;"
