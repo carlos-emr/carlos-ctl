@@ -36,7 +36,8 @@ carlos-ctl (1.6.0) resolute; urgency=medium
     leave carlos-emr as it is, then repeat the import command with
     --resume. It writes the files and verifies the import, and does not
     copy again. If carlos-emr was updated too, the import can refuse to
-    go on, and you restore the snapshot from before the import.
+    go on, and you restore the snapshot from before the import. Without a
+    snapshot, set the server up again (see docs/carlos-ctl.md).
   * Give rows of an archived table that are equal for the sort of the
     database a fixed order in its CSV file.
 

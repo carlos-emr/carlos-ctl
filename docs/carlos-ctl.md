@@ -647,6 +647,13 @@ skips the copy, writes the CSV files and verifies the import. An import
 continues only with the manifests it began with. If a newer carlos-emr brought
 other manifests, restore the pre-import snapshot and start again.
 
+An import that ran with `--accept no-pre-backup` has no snapshot to restore. Set
+the server up again instead: `carlos-ctl destroy-data`, `carlos-ctl db-users`
+and `carlos-ctl db-migrate`, then a new import. An import only starts on a new
+installation, so CARLOS held no records of its own before it. Keep the export of
+the clinic outside `/var/lib/carlos-emr/o19-import`, because `destroy-data`
+deletes that directory.
+
 1.6.0 raises `sort_buffer_size` to 64 MB for the one connection that writes
 these files. The setting of the server is not changed.
 
