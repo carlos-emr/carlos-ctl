@@ -10,6 +10,7 @@ Example in an Ubuntu 26.04 test container after installing carlos-ctl:
   python3 -m unittest -v test_o19_compat_mariadb.py
 """
 import contextlib
+import csv
 import io
 import json
 import os
@@ -694,6 +695,52 @@ class TestO19Compatibility(unittest.TestCase):
                "INSERT INTO `{0}`.utc_value VALUES('2026-01-02 03:04:05')".format(self.src))
         self.assertEqual(list(stream("SELECT value FROM `{0}`.utc_value".format(self.src))),
                          [["2026-01-02 03:04:05"]])
+
+    # The columns of two tables of OSCAR 19 for BC that an import archives, by type and number.
+    WIDE = {
+        "formIntakeHx": [("int(10) NOT NULL", 2), ("int(10)", 1), ("date", 1), ("timestamp NULL", 1), ("text(50)", 35),
+                         ("tinyint(1)", 8), ("text(50)", 98), ("text", 1), ("text(50)", 85), ("text(250)", 6), ("text(50)", 4),
+                         ("text", 15), ("text(50)", 19), ("text", 18)],
+        "formovulation": [("bigint(11) NOT NULL", 2), ("bigint(11)", 1), ("date", 1), ("timestamp NULL", 1), ("text(30)", 2),
+                          ("text(16)", 1), ("text(24)", 1), ("text(18)", 3), ("text(24)", 19), ("text(255)", 4), ("text(24)", 6),
+                          ("char(3)", 1), ("text(5)", 3), ("text(24)", 18), ("text(16)", 12), ("text(8)", 12), ("text(12)", 72),
+                          ("text(8)", 72), ("text(24)", 72), ("text(12)", 12), ("text(255)", 49)]}
+
+    def exported(self, table, base=None):
+        """The lines of the CSV of one archived table, written as P5 writes it."""
+        out = Path(self.temp.name, "export")
+        base = base or self.base[1:]
+        o19docs.export_archive_csv(o19import.make_query(base), self.src, str(out), stream=o19import.make_row_stream(base))
+        with open(out / (table + ".csv"), encoding="utf-8", newline="") as fh:
+            return list(csv.reader(fh))
+
+    def test_archived_tables_with_hundreds_of_texts_are_exported(self):
+        # MariaDB refuses to sort by so many texts with the 4 MB of the packaged server, also when the
+        # table has no row. The account may only read: a value for the own session needs no right.
+        user = "nf_ctl_" + self.src[-20:]
+        self.q("CREATE USER '{1}'@localhost; GRANT SELECT ON {0}.* TO '{1}'@localhost".format(self.src, user))
+        self.addCleanup(self.q, "DROP USER '{0}'@localhost".format(user))
+        reader = ["--user=" + user if arg == "--user=root" else arg for arg in self.base[1:]]
+        self.assertEqual(o19import.make_query(reader)("SELECT CURRENT_USER()"), [[user + "@localhost"]])
+        shared = self.q("SELECT @@GLOBAL.sort_buffer_size")
+        late = ["FAKE " + "x" * 1500 + end for end in ("a", "b", "c")]
+        for table, runs in self.WIDE.items():
+            types = [kind for kind, number in runs for _ in range(number)]
+            names = ["ID", "demographic_no", "provider_no"] + ["c{0}".format(n) for n in range(3, len(types))]
+            self.assertEqual(len(types), {"formIntakeHx": 294, "formovulation": 364}[table])
+            self.q("SET SESSION innodb_strict_mode=0; CREATE TABLE {0}.{1} ({2}, PRIMARY KEY (ID)) DEFAULT CHARSET=utf8mb3".format(
+                self.src, table, ", ".join(name + " " + kind for name, kind in zip(names, types))))
+            old = "SET SESSION sort_buffer_size=4194304; SELECT * FROM {0}.{1} ORDER BY {2}".format(self.src, table, ", ".join(names))
+            with self.subTest(table=table):
+                with self.assertRaisesRegex(RuntimeError, "ERROR 1038"):
+                    o19import.make_query(reader)(old)
+                self.assertEqual(self.exported(table, reader), [names])
+                last = names[-1]
+                self.q("ALTER TABLE {0}.{1} MODIFY {2} text; INSERT INTO {0}.{1} (ID, demographic_no, {2}) VALUES "
+                       "(3, 41, '{3}'), (1, 41, '{4}'), (2, 41, '{5}')".format(self.src, table, last, *late))
+                rows = self.exported(table, reader)
+                self.assertEqual([(row[0], row[-1]) for row in rows[1:]], [("1", late[1]), ("2", late[2]), ("3", late[0])])
+        self.assertEqual(self.q("SELECT @@GLOBAL.sort_buffer_size"), shared)
 
     def test_dump_cannot_disable_note_diagnostics(self):
         import io

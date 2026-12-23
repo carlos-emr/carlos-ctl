@@ -465,6 +465,13 @@ def decode_batch_stream(chunks) -> Iterator[List[str]]:
                tail.decode("utf-8", "replace").split("\t")]
 
 
+#: The archive export sorts by every column. MariaDB refuses a sort whose buffer does not hold 15
+#: keys (ERROR 1038), even of an empty table, and one text takes 1 KB (max_sort_length). The 294
+#: columns of formIntakeHx are too many for the 4 MB of the packaged server. This is enough for
+#: 4096 columns, the most that a table can have, and only the connection of the export gets it.
+SORT_BUFFER = 64 * 1024 * 1024
+
+
 def make_row_stream(mariadb_args: Optional[List[str]],
                     statement_timeout: int = 0) -> Callable:
     """stream(sql, db=None) -> iterator of decoded rows, one at a time.
@@ -491,7 +498,8 @@ def make_row_stream(mariadb_args: Optional[List[str]],
 
     def stream(sql, db=None):
         argv = list(base) + list(CLIENT_COMMON_ARGS) + ["--quick"]
-        initial = "SET NAMES utf8mb4 COLLATE utf8mb4_general_ci; SET SESSION time_zone='+00:00'"
+        initial = ("SET NAMES utf8mb4 COLLATE utf8mb4_general_ci; SET SESSION time_zone='+00:00'; "
+                   f"SET SESSION sort_buffer_size=GREATEST(@@SESSION.sort_buffer_size, {SORT_BUFFER})")
         if statement_timeout:
             initial += "; " + statement_timeout_prelude(statement_timeout)
         argv.append("--init-command=" + initial)
