@@ -94,13 +94,14 @@ class TestEnvelope(unittest.TestCase):
     def test_the_required_keys_are_what_the_shipped_manifests_carry(self):
         # The current generator includes PHONE_CONVERSION. phones.py handles
         # this optional section separately because older packages omit it.
+        # O19_STABLE_SOURCE_COMMIT only names a source of the map, and nothing reads it.
         for kind, filename in o19manifest.MANIFEST_FILES.items():
             with open(os.path.join(MANIFEST_FIXTURES, filename), encoding="utf-8") as fh:
                 keys = {k for k in json.load(fh)
                         if k not in ("format", "kind", "generator")}
             expected = set(o19manifest.REQUIRED_KEYS[kind])
             if kind == "o19map-schema":
-                expected.add("PHONE_CONVERSION")
+                expected |= {"PHONE_CONVERSION", "O19_STABLE_SOURCE_COMMIT"}
             self.assertEqual(keys, expected, kind)
 
     def test_a_missing_file_names_carlos_emr_as_the_provider(self):
