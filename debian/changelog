@@ -8,6 +8,8 @@ carlos-ctl (1.6.0) resolute; urgency=medium
     option, or by a reviewed file that names the digest of the package.
     Packages for another province can be left out with --fitting.
     Historical sources are compared with the database first.
+    After an update of CARLOS the commands name each installed release
+    that it refuses, and how to open the records saved with it.
   * Add forms inventory apply for the historical sources of a site, and
     forms convert-engine, which converts one MyISAM table to Aria after
     an explicit confirmation.

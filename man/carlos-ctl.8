@@ -313,6 +313,14 @@ index on the patient or with the engine MyISAM, and about records that an earlie
 test version of the forms wrote. A form for their table can open those.
 .B \-\-quick
 neither asks CARLOS nor counts historical rows.
+.IP
+A newer CARLOS can refuse a package that was installed before. The command then
+names the release and the reason. If saved records need it, they cannot be opened
+until a release that opens them is installed, and the command prints the
+.B forms install
+command with
+.B \-\-opens
+and the digest.
 .TP
 .BR "forms verify" " [" \-\-grants " \fIfile\fR] \fIdirectory\fR|\fIarchive\fR..."
 Check packages without installing them: the exact set of files, their digests,

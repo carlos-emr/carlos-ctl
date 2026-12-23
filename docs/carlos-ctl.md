@@ -275,6 +275,36 @@ records of that release, and a rollback does not undo that; `--unrevoke` does.
 `forms rollback` keeps the current inventory, and the releases of records that
 were saved since.
 
+### After an update of CARLOS
+
+The installed CARLOS decides which packages it can use. A newer CARLOS can refuse a
+package that the one before it accepted, so update the packages together with it, and
+ask afterwards:
+
+```bash
+sudo carlos-ctl forms status
+```
+
+- The command names each installed release that this CARLOS refuses, with the reason,
+  and ends with exit status 1. With `--quick` it does not ask CARLOS, so it does not
+  find a refused release.
+- A refused release opens no record. Its saved records stay in the database unchanged.
+  If there are any, the command says so and prints the command that is needed:
+
+  ```bash
+  sudo carlos-ctl forms install PACKAGE --opens <sha256 of the refused manifest>
+  ```
+
+  `--opens` states that somebody reviewed the new release for these records. Without
+  it the new release is installed for new records only, and the saved ones stay closed.
+  The install then ends with the same command and the path of the new release.
+- A changed package needs a new release number. With the old number it is refused,
+  because one release number has one content.
+- The other forms can be used and changed as before.
+- `forms install` with a package that is installed already asks CARLOS again. It ends
+  with exit status 1 if CARLOS now refuses that package. `forms verify PACKAGE` also
+  says when the installed release of the same form is refused.
+
 ### Permissions from a reviewed file
 
 A repository of packages can keep the permissions of its packages in one file, so
