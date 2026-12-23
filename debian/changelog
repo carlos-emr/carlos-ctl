@@ -25,6 +25,20 @@ carlos-ctl (1.6.0) resolute; urgency=medium
     2017 form, for example those of Rourke 2020, and copy the others.
     Such answers no longer stop the import. The dry run and the report
     give their number for each form name.
+  * Finish import-o19 for a database with the standard tables of OSCAR 19
+    for BC. carlos-ctl 1.5.5, tested with such a database, stops after the
+    copy with "ERROR 1038: Out of sort memory", before the verification,
+    and stops there again with --resume. It could not write the CSV files
+    of two archived tables with several hundred text columns. The standard
+    Ontario tables are not affected.
+    If your import stopped there, all rows are copied but their values are
+    not yet verified, so do not start CARLOS. Update carlos-ctl and
+    leave carlos-emr as it is, then repeat the import command with
+    --resume. It writes the files and verifies the import, and does not
+    copy again. If carlos-emr was updated too, the import can refuse to
+    go on, and you restore the snapshot from before the import.
+  * Give rows of an archived table that are equal for the sort of the
+    database a fixed order in its CSV file.
 
  -- CARLOS EMR Maintainers <michael@maplecreekmedical.ca>  Tue, 22 Dec 2026 03:45:21 +0000
 

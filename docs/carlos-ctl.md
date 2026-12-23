@@ -633,6 +633,23 @@ The report of the import names every such column and the number of its rows unde
 "values CARLOS requires, supplied by the server". The tables of the next section
 are an exception: they are copied without any change.
 
+### A BC import that stopped with "Out of sort memory"
+
+carlos-ctl 1.5.5 stops an import of the standard OSCAR 19 tables for BC after
+the copy, in the documents phase (P5), with `ERROR 1038 (HY001): Out of sort
+memory`. MariaDB refuses to sort a table with so many text columns, also when it
+is empty: `formIntakeHx` has 294 columns and `formovulation` 364.
+
+At that point every row is copied and counted. The value checks of P7 are
+still to come, so do not start CARLOS. Update carlos-ctl to 1.6.0, leave
+carlos-emr at its version, and repeat the import command with `--resume`. It
+skips the copy, writes the CSV files and verifies the import. An import
+continues only with the manifests it began with. If a newer carlos-emr brought
+other manifests, restore the pre-import snapshot and start again.
+
+1.6.0 raises `sort_buffer_size` to 64 MB for the one connection that writes
+these files. The setting of the server is not changed.
+
 ### Native form history from OSCAR Galaxy 19
 
 Use the matching CARLOS schema manifest format 8 and carlos-ctl 1.5.5 for
