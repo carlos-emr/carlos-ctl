@@ -138,6 +138,42 @@ class BackupTest(FormsTestCase):
         self.assertIn("note: this host has no files of a form release that CARLOS used before: fake-before", output)
         self.assertNotIn("the backup lacks", output)
 
+    def test_v1_java_option_does_not_shadow_structured_forms_root(self):
+        used = self.before("")
+        self.install(self.package())
+        self.set("ENV_FILE", "CARLOS_JAVA_OPTS", f"-Dcarlos.forms.root={self.path}")
+        self.assertEqual(formsroot.earlier_manifests(used), [f"{self.temporary}/before/fake-before/manifest.json"])
+
+    def test_decoy_path_outside_configured_root_does_not_satisfy_backup(self):
+        package = self.package()
+        digest = self.saved(package, records=2)
+        decoy = f"/etc/carlos-emr/generations/20261225000000-aaaaaaaaaaaa/packages/fake-visit/1.0.0-{digest[:12]}/manifest.json\n"
+        missing, gone = forms.missing_from_backup(self.references, decoy)
+        self.assertEqual(len(missing), 1)
+        self.assertEqual(gone, [])
+
+    def test_oscar19_pin_installed_in_v1_root_must_be_in_backup(self):
+        package = self.package()
+        self.install(package)
+        digest = digest_of(package)
+        self.references[digest] = formsdb.Reference(
+            digest, "fake-visit", records=1, earlier=("formFakeHistory",), origins=("OSCAR19",))
+        # Empty backup listing: the package IS installed on this host, so it must be reported missing, not gone.
+        missing, gone = forms.missing_from_backup(self.references, "")
+        self.assertEqual(len(missing), 1)
+        self.assertEqual(gone, [])
+        # Full listing including the installed v1 generation satisfies the check.
+        status, output = self.drill()
+        self.assertEqual(status, 0, output)
+
+    def test_unregistered_mounted_ledger_row_fails_backup_check(self):
+        digest = "d" * 64
+        self.references[digest] = formsdb.Reference(
+            digest, "fake-visit", records=1, earlier=("formFakeHistory",), origins=("MOUNTED",))
+        missing, gone = forms.missing_from_backup(self.references, "")
+        self.assertEqual(len(missing), 1)
+        self.assertEqual(gone, [])
+
     def test_a_failed_drill_stays_failed(self):
         self.assertEqual(self.drill(4)[0], 4)
         self.assertEqual(len(self.commands), 1)

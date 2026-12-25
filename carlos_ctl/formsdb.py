@@ -122,6 +122,8 @@ class Reference:
     #: The tables with these records, if the forms that CARLOS had before this engine wrote
     #: them. Those releases have their own directory and are in no generation.
     earlier: Tuple[str, ...] = ()
+    #: Distinct native_form_ledger.origin values referencing this release (e.g. MOUNTED, OSCAR19, CARLOS).
+    origins: Tuple[str, ...] = ()
 
 
 def references(database: Database) -> Dict[str, Reference]:
@@ -144,11 +146,13 @@ def references(database: Database) -> Dict[str, Reference]:
     if "native_form_ledger" in tables:
         # This engine registers its release with every save and is alone in keeping drafts.
         own = set(found)
-        for digest, form, table, count in database.rows(
-                ["HEX(manifest_sha256)", "form_key", "native_table", "COUNT(*)"],
-                "FROM native_form_ledger GROUP BY manifest_sha256, form_key, native_table"):
+        for digest, form, table, origin, count in database.rows(
+                ["HEX(manifest_sha256)", "form_key", "native_table", "origin", "COUNT(*)"],
+                "FROM native_form_ledger GROUP BY manifest_sha256, form_key, native_table, origin"):
             entry = reference(digest, form)
             entry.records += int(count)
+            if origin:
+                entry.origins = tuple(sorted({*entry.origins, origin}))
             if entry.digest not in own:
                 entry.earlier = tuple(sorted({*entry.earlier, table}))
     return found

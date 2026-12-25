@@ -770,11 +770,43 @@ def check_lines() -> List[Tuple[str, str]]:
     return lines + [("note", text) for text in result["notes"]]
 
 
+def _kept_packages(listing: str) -> Set[Tuple[str, str]]:
+    """(form_id, digest[:12]) pairs backed up under the configured forms root's generations/ tree."""
+    roots = []
+    try:
+        configured = formsroot.configured_root().rstrip("/")
+    except FormsError:
+        configured = ""
+    for candidate in (configured, os.path.realpath(configured) if configured else ""):
+        if candidate and candidate not in roots:
+            roots.append(candidate)
+    if not roots:
+        return set(re.findall(r"/generations/[^/\n]+/packages/([^/\n]+)/[^/\n]+-([0-9a-f]{12})/manifest\.json$",
+                              listing, re.MULTILINE))
+    prefixes = tuple(f"{root}/generations/" for root in roots)
+    pattern = re.compile(r"^[^/\n]+/packages/([^/\n]+)/[^/\n]+-([0-9a-f]{12})/manifest\.json$")
+    kept: Set[Tuple[str, str]] = set()
+    for line in listing.splitlines():
+        for prefix in prefixes:
+            if line.startswith(prefix):
+                match = pattern.match(line[len(prefix):])
+                if match:
+                    kept.add((match.group(1), match.group(2)))
+                break
+    return kept
+
+
+def _host_has_package(digest: str) -> bool:
+    try:
+        return formsroot.Root().find(digest) is not None
+    except FormsError:
+        return False
+
+
 def missing_from_backup(references: Dict[str, formsdb.Reference], listing: str) -> Tuple[List[str], List[str]]:
     """Releases that restored records need and a listing of the backed up files lacks,
     and those that this host itself no longer has, so that no backup can have them."""
-    kept = set(re.findall(r"/generations/[^/\n]+/packages/([^/\n]+)/[^/\n]+-([0-9a-f]{12})/manifest\.json$",
-                          listing, re.MULTILINE))
+    kept = _kept_packages(listing)
     archived = set(re.findall(r"\.archive/([0-9a-f]{64})/[^/\n]+/manifest\.json$", listing, re.MULTILINE))
     files = set(listing.splitlines())
     missing, gone = [], []
@@ -785,10 +817,17 @@ def missing_from_backup(references: Dict[str, formsdb.Reference], listing: str) 
                 f"and {entry.drafts} drafts")
         if not entry.earlier:
             missing.append(text)
+        elif _host_has_package(digest):
+            # An OSCAR19/CARLOS imported ledger pin whose v1 package IS installed on this host
+            # must be present in the backup snapshot.
+            missing.append(text)
         elif digest not in archived:
             here = formsroot.earlier_manifests(digest)
             if not here:
-                gone.append(text)
+                if "MOUNTED" in entry.origins:
+                    missing.append(text)
+                else:
+                    gone.append(text)
             elif files.isdisjoint(here):
                 missing.append(text)
     return missing, gone

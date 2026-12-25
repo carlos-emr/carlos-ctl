@@ -72,18 +72,34 @@ def _java_option() -> str:
     return next((option[len(start):] for option in reversed(options.split()) if option.startswith(start)), "")
 
 
+def _is_v1_root(path: str) -> bool:
+    return os.path.exists(os.path.join(path, "CURRENT")) or os.path.isdir(os.path.join(path, "generations"))
+
+
 def earlier_manifests(digest: str) -> List[str]:
     """Where this host has a release of the forms that CARLOS had before this engine.
 
     Those have no generations. The release in use is <root>/<id>, and an older one
     is <root>.archive/<sha256>/<id>.
     """
-    root = (_java_option() or _property(EARLIER_PROPERTY)).rstrip("/")
-    if not os.path.isabs(root):
-        return []
-    used = [path for path in glob.glob(os.path.join(glob.escape(root), "*", "manifest.json"))
-            if _sha256(path) == digest]
-    return used + glob.glob(os.path.join(glob.escape(f"{root}.archive"), digest, "*", "manifest.json"))
+    candidates = []
+    earlier = _property(EARLIER_PROPERTY).rstrip("/")
+    if earlier and os.path.isabs(earlier):
+        candidates.append(earlier)
+    option = _java_option().rstrip("/")
+    if option and os.path.isabs(option) and option not in candidates and not _is_v1_root(option):
+        candidates.append(option)
+    found: List[str] = []
+    seen = set()
+    for root in candidates:
+        used = [path for path in glob.glob(os.path.join(glob.escape(root), "*", "manifest.json"))
+                if _sha256(path) == digest]
+        archived = glob.glob(os.path.join(glob.escape(f"{root}.archive"), digest, "*", "manifest.json"))
+        for path in used + archived:
+            if path not in seen:
+                seen.add(path)
+                found.append(path)
+    return found
 
 
 def _sha256(path: str) -> Optional[str]:
