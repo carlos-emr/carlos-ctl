@@ -1,3 +1,12 @@
+carlos-ctl (1.6.1) resolute; urgency=medium
+
+  * Decouple native form root configuration parsing (formsroot.py) from the
+    OSCAR 19 importer properties module so importing or invoking carlos-ctl
+    (--help, check, finish-install) never loads /usr/share/carlos-emr/o19-manifest
+    at import time before carlos-emr is installed.
+
+ -- CARLOS EMR Maintainers <michael@maplecreekmedical.ca>  Sat, 26 Dec 2026 00:57:00 +0000
+
 carlos-ctl (1.6.0) resolute; urgency=medium
 
   * Add the forms commands, which install, check, update, remove and roll

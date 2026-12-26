@@ -130,6 +130,35 @@ class TestNoArgumentVerbs(unittest.TestCase):
             self.assertIn("carlos-emr.service", text)
         self.assertEqual(cli._verb_usage("stat"), "  carlos-ctl stat")
 
+    def test_cli_imports_without_o19_manifests(self):
+        # Installing or invoking carlos-ctl before carlos-emr ships
+        # /usr/share/carlos-emr/o19-manifest must never fail at import time;
+        # o19 modules are loaded lazily only by the importer verbs.
+        import os
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        repo_root = str(Path(__file__).resolve().parents[1])
+        env = {k: v for k, v in os.environ.items() if k != "CARLOS_SRC"}
+        env["CARLOS_O19_MANIFEST_DIR"] = "/nonexistent-carlos-o19-manifests"
+        env["PYTHONPATH"] = repo_root
+        probe = (
+            "import sys; "
+            "from carlos_ctl import cli, forms, provision, validate; "
+            "assert 'carlos_ctl.o19map_props' not in sys.modules; "
+            "assert cli.main(['--help']) == 0; "
+            "assert cli.main(['check', '--help']) == 0"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", probe],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
