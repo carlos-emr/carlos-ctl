@@ -28,7 +28,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
-from . import formsjson, formspackage, o19props, util
+from . import formsjson, formspackage, util
 from .formsjson import FormsError
 from .formspackage import Package
 
@@ -61,7 +61,7 @@ def _property(name: str) -> str:
     """Read as CARLOS reads it: '=', ':' or white space may stand after the name."""
     try:
         with open(util.PROPERTIES, encoding=util.PROPERTIES_ENCODING, newline="") as fh:
-            return dict(o19props.parse_properties_text(fh.read())).get(name, "").strip()
+            return dict(util.parse_properties_text(fh.read())).get(name, "").strip()
     except OSError:
         return ""
 

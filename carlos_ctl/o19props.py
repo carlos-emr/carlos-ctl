@@ -34,7 +34,10 @@ import time
 from typing import Dict, List, Optional, Tuple
 
 from . import o19map_props
-from .util import PROPERTIES, STATE, prop_get
+from .util import (
+    PROPERTIES, STATE, _UNESCAPE, _join_surrogates, _unescape_property,
+    parse_properties_text, prop_get,
+)
 
 DOCUMENTS_ROOT = os.path.join(STATE, "CarlosDocument")
 TARGET_CTX = "carlos"
@@ -45,116 +48,14 @@ MASK = "********"
 # --------------------------------------------------------------------------
 # parsing / dispatch (pure)
 # --------------------------------------------------------------------------
-
-_UNESCAPE = {"n": "\n", "t": "\t", "r": "\r", "f": "\f"}
-
-
-def _unescape_property(text: str) -> str:
-    """java.util.Properties escape handling for a key or value."""
-    out = []
-    i = 0
-    n = len(text)
-    while i < n:
-        c = text[i]
-        if c == "\\" and i + 1 < n:
-            nxt = text[i + 1]
-            if nxt == "u":
-                if not re.match(r"[0-9A-Fa-f]{4}$", text[i + 2:i + 6]):
-                    # java.util.Properties rejects the file outright;
-                    # silently "fixing" it would carry a changed value
-                    raise ValueError("malformed \\uXXXX escape in "
-                                     "properties text")
-                out.append(chr(int(text[i + 2:i + 6], 16)))
-                i += 6
-                continue
-            out.append(_UNESCAPE.get(nxt, nxt))
-            i += 2
-            continue
-        out.append(c)
-        i += 1
-    return _join_surrogates("".join(out))
-
-
-def _join_surrogates(text: str) -> str:
-    """Two adjacent \\uXXXX escapes forming a UTF-16 pair decode to one
-    character (the same rule java.util.Properties applies)."""
-    if not any(0xD800 <= ord(c) <= 0xDFFF for c in text):
-        return text
-    # pair only an adjacent high+low surrogate; an unpaired surrogate is
-    # kept as-is (java.util.Properties preserves it too) rather than
-    # aborting the whole properties file
-    out = []
-    i = 0
-    while i < len(text):
-        cp = ord(text[i])
-        if (0xD800 <= cp <= 0xDBFF and i + 1 < len(text)
-                and 0xDC00 <= ord(text[i + 1]) <= 0xDFFF):
-            out.append(chr(0x10000 + ((cp - 0xD800) << 10)
-                           + ord(text[i + 1]) - 0xDC00))
-            i += 2
-        else:
-            out.append(text[i])
-            i += 1
-    return "".join(out)
-
-
-def parse_properties_text(text: str) -> List[Tuple[str, str]]:
-    """Ordered active key/value pairs with java.util.Properties semantics:
-    `=`, `:` or whitespace separate key and value; leading whitespace is
-    skipped but TRAILING whitespace in a value is significant (a
-    credential ending in a space must survive); a trailing unescaped
-    backslash continues the logical line; `\\n`, `\\t`, `\\uXXXX` and
-    `\\x` escapes are decoded. A repeated key keeps its LAST value but its
-    first position."""
-    order: List[str] = []
-    values: Dict[str, str] = {}
-    logical: List[str] = []
-    # java.util.Properties ends a line at \n, \r or \r\n only (never at
-    # \f, \x85 — the Windows-1252 ellipsis read through latin-1 — or the
-    # other characters str.splitlines() honours) and strips only space,
-    # tab and form feed; a continuation backslash on the last line still
-    # yields the record, hence the empty sentinel line
-    physical = re.split(r"\r\n|\r|\n", text) + [""]
-    i = 0
-    while i < len(physical):
-        line = physical[i].lstrip(" \t\f")
-        i += 1
-        if not logical and (not line or line[0] in ("#", "!")):
-            continue
-        # continuation: an odd number of trailing backslashes — the LAST
-        # one continues the line, the others are escaped backslashes that
-        # belong to the value
-        if (len(line) - len(line.rstrip("\\"))) % 2 == 1:
-            logical.append(line[:-1])
-            continue
-        logical.append(line)
-        full = "".join(logical)
-        logical = []
-        # key ends at the first unescaped '=', ':' or whitespace
-        j = 0
-        key_chars: List[str] = []
-        while j < len(full):
-            c = full[j]
-            if c == "\\" and j + 1 < len(full):
-                key_chars.append(full[j:j + 2])
-                j += 2
-                continue
-            if c in "=: \t\f":
-                break
-            key_chars.append(c)
-            j += 1
-        key = _unescape_property("".join(key_chars))
-        if not key:
-            continue
-        rest = full[j:]
-        rest = rest.lstrip(" \t\f")
-        if rest[:1] in ("=", ":"):
-            rest = rest[1:].lstrip(" \t\f")
-        value = _unescape_property(rest)
-        if key not in values:
-            order.append(key)
-        values[key] = value
-    return [(k, values[k]) for k in order]
+# parse_properties_text and its helpers live in util so non-importer modules
+# (such as formsroot) can read carlos.properties without loading o19 manifests.
+__all__ = [
+    "_UNESCAPE",
+    "_join_surrogates",
+    "_unescape_property",
+    "parse_properties_text",
+]
 
 
 def _escape_non_latin1(text: str) -> str:
