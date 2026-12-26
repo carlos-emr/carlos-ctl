@@ -1,0 +1,298 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 CARLOS Contributors
+"""Guard OSCAR 19 native form imports, including their complete history.
+
+The normal ETL allows column intersections, repairs and acknowledged
+differences. Clinical form revisions require an exact, linked copy. All
+queries here are read-only and return counts, never chart data. Only
+`unlinked_records` returns keys, for a file that only root can read.
+"""
+import re
+
+RULE = "verbatim-v1"
+ROURKE = ("formRourke2017", "form_boolean_value")
+BCAR = ("formBCAR2020", "formBCAR2020Data", "formBCAR2020Text")
+INVOICE = ("formInvoice",)
+#: names the saved forms and answers that stopped an import, with their patient numbers
+UNLINKED = "form-links-details.txt"
+KEYS = {INVOICE[0]: ("ID",), ROURKE[0]: ("ID",), ROURKE[1]: ("form_name", "form_id", "field_name"),
+        BCAR[0]: ("id",), BCAR[1]: ("form_id", "page_no", "field"),
+        BCAR[2]: ("form_id", "page_no", "field")}
+SIZES = dict(zip(ROURKE + BCAR + INVOICE, (161, 4, 5, 6, 6, 21)))
+
+
+def _ident(value):
+    return "`" + value.replace("`", "``") + "`"
+
+
+def _table(schema, name):
+    return _ident(schema) + "." + _ident(name)
+
+
+def copied_rows(table, entry, src):
+    """Which rows of a source table (alias s) the copy takes, or None for all of them.
+
+    Only the shared answer table has a choice. A row is copied when it names formRourke2017
+    exactly, that saved form is in the source, and the question has a name. OSCAR Pro keeps
+    the answers of formRourke2020 here too, and both programs can leave answers behind whose
+    form was never saved: they commit the answers first. The copy has no form for such rows, and
+    a form that CARLOS saves later can get the same number, so they are archived. The condition is never NULL: NOT gives exactly the other rows."""
+    if table != ROURKE[1] or entry.get("native_form") != RULE:
+        return None
+    return (f"(BINARY s.form_name <=> BINARY '{ROURKE[0]}' AND COALESCE(TRIM(s.field_name),'')<>'' "
+            f"AND EXISTS (SELECT 1 FROM {_table(src, ROURKE[0])} p WHERE p.ID=s.form_id))")
+
+
+def other_answers(query, src, entries):
+    """[(count, description)] of the answers that are archived and not copied, by form name."""
+    copied = copied_rows(ROURKE[1], entries.get(ROURKE[1], {}), src)
+    if copied is None:
+        return []
+    counts = {}
+    for name, unnamed, count in query(
+            f"SELECT HEX(BINARY s.form_name), COALESCE(TRIM(s.field_name),'')='', COUNT(*) "
+            f"FROM {_table(src, ROURKE[1])} s WHERE NOT {copied} GROUP BY 1, 2"):
+        name = bytes.fromhex(name).decode("utf-8", "replace")
+        if name == ROURKE[0]:
+            what = f"under {name} without the name of a question" if int(unnamed) else (
+                f"under {name} without their saved form")
+        elif re.fullmatch(r"[A-Za-z0-9_]{1,50}", name):
+            what = f"under the form name {name}"
+        else:
+            what = "under something that is not a form name"
+        counts[what] = counts.get(what, 0) + int(count)
+    return [(count, what) for what, count in sorted(counts.items())]
+
+
+def _legacy_ontario(tables, province):
+    """Older Ontario profiles have no clinical BC-AR destination."""
+    return province == "on" and not any(table in tables for table in BCAR)
+
+
+def manifest_problems(tables, source_tables, province):
+    """P2 runs before the ETL normalizes restored table names."""
+    names = {name.lower() for name in source_tables}
+    problems = []
+    for family in (ROURKE, BCAR, INVOICE):
+        if family == BCAR and _legacy_ontario(tables, province):
+            # P4 checks whether these installations actually contain answers.
+            continue
+        if not any(table.lower() in names for table in family):
+            continue
+        for table in family:
+            if table.lower() not in names:
+                problems.append(table + ": missing table in the source form history")
+                continue
+            entry = tables.get(table, {})
+            cols = entry.get("cols", [])
+            if (entry.get("class") != "copy" or entry.get("native_form") != RULE
+                    or set(entry) - {"class", "cols", "native_form", "charset_scan"}
+                    or len(cols) != SIZES[table] or len(set(cols)) != len(cols)
+                    or not set(KEYS[table]).issubset(cols)):
+                problems.append(table + ": incomplete native form copy rule. "
+                                "Install matching carlos-emr and carlos-ctl packages")
+    return problems
+
+
+def _compatible(left, right):
+    """Integer display widths vary between MySQL and MariaDB."""
+    def signature(info):
+        kind = re.sub(r"^((?:tiny)?int)\(\d+\)", r"\1", info["column_type"].lower())
+        return info["type"], kind, info["nullable"]
+
+    src, dst = left.get("charset"), right.get("charset")
+    return (signature(left) == signature(right) and not right.get("generated")
+            and (src == dst or (src in ("utf8", "utf8mb3") and dst in ("utf8mb3", "utf8mb4"))))
+
+
+def _key_collation(info):
+    # Galaxy uses utf8mb3 and the target utf8mb4. Key equivalence must
+    # survive the encoding upgrade before a case-sensitive dump is copied.
+    return re.sub(r"^utf8(?:mb[34])?_", "utf8_", info.get("collation") or "")
+
+
+def province_problems(query, src, source_tables, province, entries):
+    """Never offer archive-only handling for populated antenatal records."""
+    if not _legacy_ontario(entries, province):
+        return []
+    problems = []
+    for name in source_tables:
+        if name.lower() in {t.lower() for t in BCAR}:
+            if int(query("SELECT EXISTS(SELECT 1 FROM " + _table(src, name) + ")")[0][0]):
+                problems.append(name + ": populated antenatal records require a clinical destination. "
+                                "Upgrade the package pair")
+    return problems
+
+
+def _active(query, src, src_info, dst_info, entries, province):
+    problems = manifest_problems(entries, src_info, province)
+    problems.extend(province_problems(query, src, src_info, province, entries))
+    # Galaxy BC carries a different edition with 288 columns that do not
+    # exist in CARLOS. An archive preserves bytes but cannot display them.
+    # Test the actual profile and presence of revisions, never the truth
+    # value of the responses. Empty stock tables need no conversion.
+    legacy = "formRourke2009"
+    unmapped = set(src_info.get(legacy, {})) - set(dst_info.get(legacy, {}))
+    saved = int(query("SELECT COUNT(*) FROM " + _table(src, legacy))[0][0]) if unmapped else 0
+    if saved:
+        problems.append(f"{legacy}: the source has {saved} saved record(s) of this form, and its table has "
+                        f"{len(unmapped)} column(s) that CARLOS does not have. CARLOS could not show those answers, "
+                        "so the import does not start. No --accept option changes this. Keep the complete OSCAR "
+                        "database, and ask the CARLOS maintainers for a mapping of this edition of the form before "
+                        "you plan the change-over")
+    active = []
+    for name in src_info:
+        table = next((t for t in KEYS if t.lower() == name.lower()), None)
+        if table is None:
+            continue
+        if table in BCAR and _legacy_ontario(entries, province):
+            continue
+        cols = entries.get(table, {}).get("cols", [])
+        if (name != table or set(src_info[name]) != set(cols)
+                or set(dst_info.get(table, {})) != set(cols)):
+            problems.append(table + ": source, manifest and destination columns must match exactly")
+            continue
+        if any(not _compatible(src_info[table][c], dst_info[table][c]) for c in cols):
+            problems.append(table + ": incompatible native form column types or nullability")
+        if any(_key_collation(src_info[table][c]) != _key_collation(dst_info[table][c])
+               for c in KEYS[table] if c in cols):
+            problems.append(table + ": incompatible answer key collations")
+        active.append(table)
+    return active, problems
+
+
+def _check_links(query, schema, info, active, *, source, records=None):
+    """Validate all keys on their own side of the migration.
+
+    `records` is a list that takes a line for each form or answer without its link."""
+    problems = []
+    for table in active:
+        relation = _table(schema, table)
+        key = ", ".join(_ident(c) for c in KEYS[table])
+        if int(query(f"SELECT EXISTS(SELECT 1 FROM {relation} GROUP BY {key} HAVING COUNT(*) > 1)")[0][0]):
+            problems.append(table + ": duplicate form revision or answer key")
+        if table in (ROURKE[0], BCAR[0], INVOICE[0]):
+            if "demographic_no" not in info.get("demographic", {}):
+                rows, absent = f"{relation} s", "1"
+            else:
+                absent = "p.demographic_no IS NULL"
+                patient = _table(schema, "demographic")
+                rows = (f"{relation} s LEFT JOIN {patient} p "
+                        f"ON s.demographic_no=p.demographic_no WHERE s.{key} IS NULL "
+                        f"OR s.{key} <= 0 OR s.demographic_no <= 0 OR p.demographic_no IS NULL")
+        else:
+            absent = ""
+            if table == ROURKE[1]:
+                # Other editions can have the same numeric id. Only attach a flag
+                # to the exact parent the source declared: copied_rows takes no
+                # other row, and what it leaves is archived.
+                if source:
+                    continue
+                owner = "BINARY s.form_name <=> BINARY 'formRourke2017'"
+                parent = ROURKE[0]
+                criteria = f"({owner}) AND (p.ID IS NULL OR COALESCE(TRIM(s.field_name),'')='')"
+            else:
+                parent = BCAR[0]
+                criteria = ("p.id IS NULL OR s.page_no IS NULL OR s.page_no NOT BETWEEN 0 AND 6 "
+                            "OR COALESCE(TRIM(s.field),'')=''")
+            rows = (f"{relation} s LEFT JOIN {_table(schema, parent)} p "
+                    f"ON s.form_id=p.id WHERE {criteria}")
+        count = int(query(f"SELECT COUNT(*) FROM {rows}")[0][0])
+        if count:
+            problems.append(f"{table}: {count} invalid form, patient or answer links")
+            if records is not None:
+                records.extend(unlinked_records(query, table, rows, absent))
+    return problems
+
+
+def unlinked_records(query, table, rows, absent):
+    """One line for each saved form in `rows`, or for each form number of the answers in it.
+
+    `absent` is the SQL condition for a form whose patient is not in the database.
+    The lines join a form to a patient number, so they go to UNLINKED and never to the
+    report, the terminal or a log."""
+    if "form_id" in KEYS[table]:
+        return [f"{table}: {count} answer(s) with the form number {form}: the saved form is missing, "
+                "or the page number or the name of the question is not valid"
+                for form, count in query(f"SELECT IFNULL(s.form_id,'NULL'), COUNT(*) FROM {rows} "
+                                         "GROUP BY s.form_id ORDER BY s.form_id")]
+    key = "s." + KEYS[table][0]
+    lines = []
+    reasons = ("the form number is not valid", "the form names no patient", "this patient is not in the source")
+    for form, patient, *found in query(
+            f"SELECT IFNULL({key},'NULL'), IFNULL(s.demographic_no,'NULL'), NOT IFNULL({key} > 0,0), "
+            f"NOT IFNULL(s.demographic_no > 0,0), IFNULL(s.demographic_no > 0,0) AND {absent} "
+            f"FROM {rows} ORDER BY {key}"):
+        lines.append(f"{table}: form {form}, patient number {patient}: "
+                     + ", and ".join(why for why, yes in zip(reasons, found) if int(yes)))
+    return lines
+
+
+def precheck(query, src, src_info, dst_info, entries, province, records=None):
+    """Refuse a partial or unowned form history before the first live write.
+
+    `records` is a list that takes a line for each form or answer without its link."""
+    active, problems = _active(query, src, src_info, dst_info, entries, province)
+    return problems or _check_links(query, src, src_info, active, source=True, records=records)
+
+
+def _equal(column, info):
+    left, right = "s." + _ident(column), "d." + _ident(column)
+    if info["type"] in ("varchar", "char", "text"):
+        left = f"BINARY CONVERT({left} USING utf8mb4)"
+        right = f"BINARY CONVERT({right} USING utf8mb4)"
+    return f"({left} <=> {right})"
+
+
+def changed_rows(query, src, dst, table, columns, *, where=None, name=None):
+    """Count missing or changed source rows with every key and value compared.
+
+    `where` limits the source rows (alias s). `name` is the table on the other side, if it
+    differs."""
+    keys = KEYS[table]
+    join = " AND ".join(f"s.{_ident(c)}=d.{_ident(c)}" for c in keys)
+    same = " AND ".join(_equal(c, info) for c, info in columns.items())
+    sql = (f"SELECT COUNT(*) FROM {_table(src, table)} s LEFT JOIN {_table(dst, name or table)} d "
+           f"ON {join} WHERE (d.{_ident(keys[0])} IS NULL OR NOT ({same}))")
+    if where:
+        sql += " AND " + where
+    return int(query(sql)[0][0])
+
+
+def committed_copy(query, src, dst, table, columns, started, where=None):
+    """Recognize a single-statement copy committed before its checkpoint.
+
+    The source is frozen and its clinical keys were checked by precheck.
+    A destination with any other rows must never be cleared to retry.
+    """
+    present = int(query("SELECT COUNT(*) FROM " + _table(dst, table))[0][0])
+    if not present:
+        return False
+    source = f"SELECT COUNT(*) FROM {_table(src, table)} s" + (f" WHERE {where}" if where else "")
+    if started is True and present == int(query(source)[0][0]):
+        if not changed_rows(query, src, dst, table, columns, where=where):
+            return True
+    raise ValueError(table + ": native destination contains unconfirmed or conflicting history. "
+                     "Preserve both copies and reconcile before resuming")
+
+
+def verify(query, src, dst, src_info, dst_info, entries, province):
+    """P4 and P7 compare raw values independently of the copy expressions.
+
+    The standard row parity check also forbids extra rows. Use destination
+    indexes for the join and compare every textual key again in binary to
+    detect differences masked by database collation.
+    """
+    active, bad = _active(query, src, src_info, dst_info, entries, province)
+    ok = []
+    if bad:
+        return ok, bad
+    bad.extend(_check_links(query, dst, dst_info, active, source=False))
+    for table in active:
+        count = changed_rows(query, src, dst, table, src_info[table],
+                             where=copied_rows(table, entries[table], src))
+        if count:
+            bad.append(f"{table}: {count} missing or changed native form rows")
+        else:
+            ok.append(table + ": all native form values match")
+    return ok, bad

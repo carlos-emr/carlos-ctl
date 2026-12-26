@@ -1,4 +1,4 @@
-.TH CARLOS-CTL 8 "2026-09-26" "carlos-ctl" "System Administration"
+.TH CARLOS-CTL 8 "2026-12-22" "carlos-ctl" "System Administration"
 .SH NAME
 carlos\-ctl \- administer a CARLOS EMR host installed from the carlos\-emr package
 .SH SYNOPSIS
@@ -289,6 +289,115 @@ Resume blocking.
 .B waf reload
 Apply hand\-edited policy or exclusion files. Config\-tested first; on
 failure the running rules keep serving and the command says so.
+.SS Native forms
+A native form is a package of data files.
+.B carlos\-emr
+reads the packages below
+.IR /var/lib/carlos\-emr/native\-forms ;
+these commands decide which ones are there. Every change writes and checks a
+complete new generation and then switches to it in one step. An interruption
+leaves the old generation in use, and CARLOS needs no restart. Commands that
+change something show the change and ask;
+.B \-\-dry\-run
+stops after that and
+.B \-\-yes
+does not ask.
+.TP
+.BR "forms status" " [" \-\-json "] [" \-\-quick ]
+Show the generation in use, every form with its state and number of saved
+records, the historical sources without a form, and everything that is wrong.
+Counts and names only, never the content of a record. Exit status 0: in order;
+1: a problem was found; 3: something could not be checked. A note changes neither
+the status nor the table that it names. There are notes about form tables without an
+index on the patient or with the engine MyISAM, and about records that an earlier
+test version of the forms wrote. A form for their table can open those.
+.B \-\-quick
+neither asks CARLOS nor counts historical rows.
+.IP
+A newer CARLOS can refuse a package that was installed before. The command then
+names the release and the reason. If saved records need it, they cannot be opened
+until a release that opens them is installed, and the command prints the
+.B forms install
+command with
+.B \-\-opens
+and the digest.
+.TP
+.BR "forms verify" " [" \-\-grants " \fIfile\fR] \fIdirectory\fR|\fIarchive\fR..."
+Check packages without installing them: the exact set of files, their digests,
+and whether the installed CARLOS can use them. What this site does not allow yet
+is named and does not change the exit status.
+.B \-\-grants
+also checks that the file gives the packages what they ask for, and nothing else.
+.TP
+.BR "forms install" " [\fIoptions\fR] \fIdirectory\fR|\fIarchive\fR..."
+Install or update forms. The release that is replaced stays installed for the
+records that were saved with it. A historical source that does not match the
+database stops the installation. If MariaDB does not answer, this is reported as
+not checked, and a dry run ends with exit status 3.
+.B \-\-grant\-source
+.I key
+lets the package read and use a historical source;
+.B \-\-grant\-setting
+.I name
+lets it read a setting of the site or of the user;
+.B \-\-grant\-address
+.I path
+lets it answer this address of CARLOS instead of the page that is there;
+.B \-\-grant\-name
+.I name
+opens it for this original form name or form class; without these four options the
+command names what the package asks for and stops;
+.B \-\-grants
+.I file
+takes these permissions from a reviewed file, which names the id, the release and
+the SHA\-256 of the manifest of each package and lists exactly what the package
+asks for. Permissions for the same form with another digest stop the command. The
+plan shows each of them;
+.B \-\-fitting
+leaves out the packages whose historical source this site does not have, and names
+them;
+.B \-\-required
+refuses a later removal;
+.B \-\-history
+installs an older release only for its saved records;
+.B \-\-opens
+.I sha256
+states that the release was reviewed to present the records of that earlier
+manifest; and
+.B \-\-unrevoke
+installs a release that was revoked here.
+.TP
+.BR "forms remove" " [" \-\-release " \fIrelease\fR] [" \-\-revoke "] [" \-\-allow\-required "] \fIid\fR"
+Stop new records of a form. Saved records stay readable, unless
+.B \-\-revoke
+withdraws the release altogether.
+.TP
+.BR "forms rollback" " [\fIgeneration\fR]"
+Go back to the previous generation, or to the one named. Revoked releases stay
+revoked, and the releases of records that were saved since stay installed.
+.TP
+.BR "forms list\-generations" " [" \-\-json ]
+List the generations on this host.
+.TP
+.BR "forms prune" " [" \-\-keep " \fIN\fR]"
+Delete all but the newest
+.I N
+generations (5). A release that a saved record needs is never lost.
+.TP
+.BI "forms inventory apply " file
+Register the reviewed historical sources of this site. The file is checked
+against the live database, and nothing is removed by leaving it out.
+.TP
+.BR "forms convert\-engine " "\fItable\fR " "\-\-to Aria" " [" \-\-dry\-run "|" \-\-confirm " \fItable\fR [" \-\-revert | \-\-finish ]]
+Convert the MyISAM table of a historical source to Aria while CARLOS is stopped.
+The table is exported and copied, and the copies are compared with it by row
+count, checksum, definition and a digest over every value before the names are
+exchanged. The original stays in the database until
+.B \-\-finish
+deletes it;
+.B \-\-revert
+puts it back as long as nothing was saved. After an interruption run the command
+again.
 .SS Backups
 .TP
 .B backup full
@@ -299,7 +408,8 @@ sandbox and its read capability. The job itself executes as the
 user, never as root.
 .TP
 .B backup verify
-Restore the newest dump into the scratch database and check that it loaded.
+Restore the newest dump into the scratch database and check that it loaded, and
+that the file backup has every form release that the restored records need.
 .TP
 .B backup status
 When the last backup and the last restore drill succeeded.
@@ -764,6 +874,22 @@ before setup, excluding package configure and provisioning through the
 last phase. A busy lock is refused without changing the workspace or database;
 wait for its owner to finish, then retry. The lock is released on return or
 process termination; never delete its file to bypass a running operation.
+.PP
+A dry run also makes the checks that a real import makes before it copies
+the first row. Everything that would stop it there is one blocker in the
+verdict, and no
+.B \-\-accept
+option clears it. Give the dry run the same
+.B \-\-admin-user
+and
+.B \-\-role-template
+that the import will get.
+These checks only read. They can take long on a large dump, and a line is
+printed when a group of them starts.
+The verdict also lists
+.B no-content-digests
+when the clinic sent no content digests. At its end the dry run names what
+only a real import can show.
 .PP
 A dry run checks staged document references against the source archive
 and lists affected records in
@@ -1309,8 +1435,12 @@ and the root\-only
 .I verify-documents-details.txt
 (P7's document source-provenance, stock collision, or service-account read
 failures, with the affected paths),
-and the root\-only
-.I billing-files-details.txt
+the root\-only
+.IR billing-files-details.txt ,
+the root\-only
+.I form-links-details.txt
+(the saved forms whose patient is not in the source, with form number and
+patient number)
 and
 .I o19-archive-export/
 (the CSV export of the archived tables; its

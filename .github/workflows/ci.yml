@@ -105,7 +105,8 @@ jobs:
             tests.test_import_ownership_lock tests.test_etl_mariadb \
             tests.test_billing_filenames_mariadb tests.test_exact_charset_mariadb \
             tests.test_o19_compat_mariadb tests.test_schema_contract \
-            tests.test_clinic_wins_mariadb
+            tests.test_clinic_wins_mariadb tests.test_o19_native_forms_mariadb \
+            tests.test_forms_mariadb tests.test_forms_engine_mariadb
       - name: Installed CDS root/service-user delegation boundary
         run: |
           set -euo pipefail

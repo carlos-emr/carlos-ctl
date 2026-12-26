@@ -37,7 +37,7 @@ import time
 from contextlib import nullcontext
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
-from . import o19billing, o19debug, o19digest, o19map_schema, o19_preflight, schema_contract
+from . import o19billing, o19debug, o19digest, o19forms, o19map_schema, o19_preflight, schema_contract
 from .util import sql_escape, warn
 
 # Version 7 requires consent approval before copy and explicit administrative role grants.
@@ -830,7 +830,6 @@ def copy_statement(table: str, entry: dict, src_schema: str,
     the columns whose double-encoded text this run rewrites."""
     refuse_write_without_archive(table, entry, archive_schema)
     cols = entry["cols"]
-    archived = entry.get("archived_cols") or {}
     supplied = primitive_supplied_columns(entry, dst_cols)
     targets = ", ".join(
         "`{0}`".format(c) for c in cols + [c for c, _ in supplied])
@@ -839,13 +838,7 @@ def copy_statement(table: str, entry: dict, src_schema: str,
     # and sanitizing anyway would rewrite a zero date to NULL and make
     # the archive differ from what the clinic had
     exprs = ", ".join(
-        [source_expr(entry, c, repaired, archive_schema,
-                     dst_cols[c]["nullable"])
-         if c in archived else
-         sanitize_expr(source_expr(entry, c, repaired, archive_schema,
-                                   dst_cols[c]["nullable"]),
-                       dst_cols[c])
-         for c in cols]
+        [written_expr(entry, c, dst_cols, repaired, archive_schema) for c in cols]
         # a column CARLOS added after the fork and maps as a Java
         # primitive: no source to select, and NULL is a row the
         # application cannot load
@@ -855,6 +848,9 @@ def copy_statement(table: str, entry: dict, src_schema: str,
     conditions = []
     if entry.get(o19billing.GENERATION_FILES):
         conditions.append(o19billing.retained_predicate(table, archive_schema))
+    copied = o19forms.copied_rows(table, entry, src_schema)
+    if copied:
+        conditions.append(copied)
     if window:
         chunk = entry["chunk_by"]
         conditions.append("s.`{0}` > {1} AND s.`{0}` <= {2}".format(chunk, *window))
@@ -1745,6 +1741,14 @@ def consent_source_live(src_cols: Dict[str, dict],
     return "({0})".format(" AND ".join(parts) or "1 = 1")
 
 
+def consent_null_flag(src_cols: Dict[str, dict]) -> str:
+    """Predicate over the staging alias `s`: one of the three flags of the row is empty."""
+    flags = [consent_source_col(src_cols, c) for c in ("explicit", "optout", "deleted")]
+    if flags[1] is None:
+        return "1 = 1"   # no source decision exists at this patch level
+    return " OR ".join("{0} IS NULL".format(f) for f in flags if f)
+
+
 def consent_live_statements(entry: dict, src_schema: str,
                             archive_schema: str,
                             dst_cols: Dict[str, dict],
@@ -1782,9 +1786,7 @@ def consent_live_statements(entry: dict, src_schema: str,
 
     flags = [consent_source_col(src_cols, c)
              for c in ("explicit", "optout", "deleted")]
-    null_flag = " OR ".join("{0} IS NULL".format(f) for f in flags if f)
-    if flags[1] is None:
-        null_flag = "1 = 1"   # no source decision exists at this patch level
+    null_flag = consent_null_flag(src_cols)
     name = consent_live_table()
 
     def build(scratch: str) -> List[str]:
@@ -1820,7 +1822,7 @@ def consent_live_statements(entry: dict, src_schema: str,
                 src_schema, CONSENT_TABLE,
                 CONSENT_NULL_FLAG, CONSENT_DUPLICATE,
                 flags[0] or "NULL", flags[1] or "NULL",
-                flags[2] or "NULL", null_flag or "0"),
+                flags[2] or "NULL", null_flag),
         ]
     return rebuild_statements(archive_schema, name, build)
 
@@ -2002,7 +2004,8 @@ def rebuild_statements(archive_schema: str, final: str,
 
 def archive_statements(table: str, src_schema: str,
                        archive_schema: str,
-                       dest_table: Optional[str] = None) -> List[str]:
+                       dest_table: Optional[str] = None,
+                       where: Optional[str] = None) -> List[str]:
     # unknown (unclassified) tables reach here under the dump's own
     # names: quoted, never trusted
     """DROP/CREATE/INSERT that copy one staging table verbatim into
@@ -2017,7 +2020,7 @@ def archive_statements(table: str, src_schema: str,
     Called twice per preserved table: once into `o19_archive` under the
     source name (the verification copy), once into the live schema under
     `import_archived_<table>` (the copy the clinic keeps and the nightly
-    backup dumps)."""
+    backup dumps). `where` limits the rows (alias s)."""
     src = ident(table)
     dest = dest_table or table
 
@@ -2027,13 +2030,14 @@ def archive_statements(table: str, src_schema: str,
             "CREATE TABLE `{0}`.{1} LIKE `{2}`.{3}".format(
                 archive_schema, name, src_schema, src),
             "INSERT INTO `{0}`.{1} SELECT * FROM `{2}`.{3}".format(
-                archive_schema, name, src_schema, src),
+                archive_schema, name, src_schema, src)
+            + (" s WHERE " + where if where else ""),
         ]
     return rebuild_statements(archive_schema, dest, build)
 
 
 def preserve_statements(table: str, src_schema: str, archive_schema: str,
-                        dst_schema: str) -> List[str]:
+                        dst_schema: str, where: Optional[str] = None) -> List[str]:
     """Both copies of one preserved table: `o19_archive`.`<table>` and
     `<target>`.`import_archived_<table>`.
 
@@ -2041,9 +2045,9 @@ def preserve_statements(table: str, src_schema: str, archive_schema: str,
     swap, so neither is ever absent while it is the only copy; running
     the archive half first means the live twin is built while a second
     copy already exists outside staging."""
-    return (archive_statements(table, src_schema, archive_schema)
+    return (archive_statements(table, src_schema, archive_schema, where=where)
             + archive_statements(table, src_schema, dst_schema,
-                                 archived_table(table)))
+                                 archived_table(table), where))
 
 
 def _context_cols(entry: dict) -> List[str]:
@@ -4168,127 +4172,11 @@ def clinical_default_findings(ctx, plain, schema, src_info):
     return mandatory, changes
 
 
-def etl_precheck_problems(ctx, plain, query, src_schema: str,
-                          arch_schema: str,
-                          src_info: Dict[str, Dict[str, dict]],
-                          dst_info: Dict[str, Dict[str, dict]],
-                          effective: Dict[str, dict],
-                          repairs: Dict[str, set],
-                          admin_user: str) -> List[str]:
-    """Every reason to refuse P4, gathered BEFORE the first write.
-
-    Returns the refusal lines; an empty list means the copy may start.
-    Collecting rather than dying on the first problem is deliberate: an
-    operator who has to re-export a dump wants the whole list, not one
-    round trip per defect. The caller owns the die() so the phase's
-    control flow stays in one place.
-
-    Read-only by contract -- it counts and introspects, never writes,
-    because the pristine-target guarantee P0 established still holds
-    while it runs. The one apparent exception, `twin_capacity_problems`,
-    keeps it: its probe is a TEMPORARY table, which lives and dies with
-    the client invocation that creates it and is invisible to every
-    other connection and to the schema.
-    """
+def login_problems(ctx, plain, src: str, src_info: Dict[str, Dict[str, dict]]) -> List[str]:
+    """What the dump lacks so that nobody could log in, and live credentials without a sign-off.
+    The preflight has a finding for each of these."""
     from . import o19roles  # imports this module; resolved lazily
-    src, arch = src_schema, arch_schema
     problems = []
-    problems.extend(unknown_manifest_classes(o19map_schema.TABLES))
-    problems.extend(o19billing.precheck(query, src, dst_info, src_info, effective,
-                                      province=ctx.get("province", "on")))
-    # only a ranked COPY applies the rule: a merge never builds the
-    # helper, so a Consent entry of any other shape is refused too
-    consent = effective.get(CONSENT_TABLE)
-    if consent and not (consent["class"] == "copy"
-                        and consent_live_ranked(consent)):
-        problems.append(
-            "{0}: the manifest's entry does not carry the one-live-record "
-            "rule (a copy reading `deleted` from {1}.{2}). Imported "
-            "without it, a consent deleted in OSCAR 19 would arrive live "
-            "and one with no recorded decision as an opt-in. The installed "
-            "carlos-emr manifest and carlos-ctl are incompatible for this "
-            "import. Install the fixed package pair; unchanged package "
-            "files can also carry this older mapping".format(
-                CONSENT_TABLE, arch, consent_live_table()))
-    if admin_user == o19map_schema.SEED_USER_NAME:
-        problems.append("--admin-user must not be the seeded login '{0}'"
-                        .format(admin_user))
-    elif "security" in src_info and int(plain(
-            admin_user_conflicts_sql(src, admin_user))[0][0]):
-        problems.append("--admin-user '{0}' is already a clinic login in "
-                        "the dump (security.user_name is unique) — choose "
-                        "another name".format(admin_user))
-    for table in sorted(effective):
-        entry = effective[table]
-        if table not in dst_info:
-            problems.append("{0}: missing from target schema".format(table))
-            continue
-        # a manifest column the target lacks (a manifest built against a
-        # different Flyway level than the one installed) would be a bare
-        # KeyError inside the copy loop, after the seed block wrote
-        absent = [c for c in entry.get("cols", []) if c not in dst_info[table]]
-        if absent:
-            problems.append("{0}: manifest column(s) not in the target "
-                            "schema: {1}".format(table, ", ".join(absent)))
-            continue
-        # a column the adaptive rule fills, declared on this target so
-        # that a value would change, or generated, so that the copy
-        # cannot write it at all (adaptive_target_refusal)
-        problems.extend(adaptive_target_refusals(table, entry,
-                                                 dst_info[table]))
-        gone = missing_merge_keys(entry, src_info[table])
-        if gone:
-            problems.append(
-                "{0}: merge key column(s) absent from this dump: {1}. A "
-                "merge is an anti-join on the natural key; merging on a "
-                "partial key would fold distinct rows together or append "
-                "duplicates. Re-export from a patch level that has them."
-                .format(table, ", ".join(gone)))
-        required = missing_required_columns(entry, dst_info[table])
-        if required:
-            problems.append(
-                "{0}: NOT NULL target column(s) without default or "
-                "value_exprs: {1}".format(table, ", ".join(required)))
-        problems.extend(width_problems(query, table, entry, src, dst_info[table], src_info[table],
-                                       repairs.get(table), verified=ctx.get("verified_width_sql"),
-                                       diagnostics=ctx.get("diagnostics"), target_schema=ctx.get("target_db")))
-        for col, sql in coercion_precheck_sql(
-                table, entry, src, dst_info[table], src_info[table]):
-            n = int(query(sql)[0][0])
-            if n:
-                problems.append(
-                    "{0}.{1}: {2} non-numeric value(s) in a column CARLOS "
-                    "stores as a number — the copy would store 0 for them; "
-                    "curate a value_exprs entry or fix the source"
-                    .format(table, col, n))
-        for col, sql in numeric_capacity_precheck_sql(
-                table, entry, src, dst_info[table], src_info[table],
-                repairs.get(table)):
-            n = int(query(sql)[0][0])
-            if n:
-                problems.append("{0}.{1}: {2} value(s) exceed the target numeric range, scale or precision — refusing a lossy conversion"
-                                .format(table, col, n))
-        for col, sql in temporal_capacity_precheck_sql(
-                table, entry, src, dst_info[table], repairs.get(table)):
-            n = int(query(sql)[0][0])
-            if n:
-                problems.append("{0}.{1}: {2} value(s) exceed the target temporal range or precision — refusing a lossy conversion"
-                                .format(table, col, n))
-    # the roles post-step's own preconditions, predicted from staging (the
-    # tables involved are id-intact copies): refuse here, before the first
-    # write, rather than after the whole copy
-    # every plain-client statement interpolates values with backslash
-    # escaping; a server mode that disables it (or ANSI_QUOTES) would turn
-    # a quoted clinic value into SQL. The ETL executor pins only
-    # NO_AUTO_VALUE_ON_ZERO, preserving normal backslash escaping;
-    # the plain client runs under the server's own, so it is checked once
-    mode = plain("SELECT @@SESSION.sql_mode")[0][0].upper()
-    for flag in ("NO_BACKSLASH_ESCAPES", "ANSI_QUOTES"):
-        if flag in mode:
-            problems.append("the server's sql_mode carries {0}; the import "
-                            "quotes clinic values with backslash escapes "
-                            "and refuses to run under it — clear it for "
-                            "the import".format(flag))
     # tables the roles post-step reads from staging: a dump without them
     # is not an OSCAR 19 clinic dump, and the copy loop would skip the
     # absent ones, leaving CARLOS's seeded rows standing in for the
@@ -4324,6 +4212,166 @@ def etl_precheck_problems(ctx, plain, query, src_schema: str,
                         "rotate/verify them before go-live".format(
                             ", ".join("{0}: {1} row(s)".format(t, n)
                                       for t, n in carried)))
+    return problems
+
+
+def counted(query, checks):
+    """(column, count) for every (column, COUNT statement). Up to 50 go into one statement: the
+    client program is started for each statement, and a province has thousands of columns."""
+    for first in range(0, len(checks), 50):
+        part = checks[first:first + 50]
+        row = query("SELECT " + ", ".join("({0})".format(sql) for _, sql in part))[0]
+        for (column, _), count in zip(part, row, strict=True):
+            yield column, int(count)
+
+
+def etl_precheck_problems(ctx, plain, query, src_schema: str,
+                          arch_schema: str,
+                          src_info: Dict[str, Dict[str, dict]],
+                          dst_info: Dict[str, Dict[str, dict]],
+                          effective: Dict[str, dict],
+                          repairs: Dict[str, set],
+                          admin_user: Optional[str],
+                          preflighted: bool = False) -> List[str]:
+    """Every reason to refuse P4, gathered BEFORE the first write.
+
+    `preflighted` is a dry run: the preflight has just measured the widths and
+    looked at the tables and rows that a login needs, so they are left out here
+    and not reported twice. A dry run may also have no admin_user yet.
+
+    Returns the refusal lines; an empty list means the copy may start.
+    Collecting rather than dying on the first problem is deliberate: an
+    operator who has to re-export a dump wants the whole list, not one
+    round trip per defect. The caller owns the die() so the phase's
+    control flow stays in one place.
+
+    Read-only by contract -- it counts and introspects, never writes,
+    because the pristine-target guarantee P0 established still holds
+    while it runs. The one apparent exception, `twin_capacity_problems`,
+    keeps it: its probe is a TEMPORARY table, which lives and dies with
+    the client invocation that creates it and is invisible to every
+    other connection and to the schema. A dry run leaves even that out.
+    """
+    from . import o19roles  # imports this module; resolved lazily
+    from .util import log
+    src, arch = src_schema, arch_schema
+    problems = []
+    problems.extend(unknown_manifest_classes(o19map_schema.TABLES))
+    log("checks before the copy: saved forms and billing files")
+    problems.extend(o19billing.precheck(query, src, dst_info, src_info, effective,
+                                      province=ctx.get("province", "on")))
+    unlinked = []
+    problems.extend(o19forms.precheck(plain, src, src_info, dst_info, o19map_schema.TABLES,
+                                      ctx.get("province", "on"), unlinked))
+    if ctx.get("state_dir"):
+        from . import o19import  # imports this module; resolved lazily
+        path = os.path.join(ctx["state_dir"], o19forms.UNLINKED)
+        o19import.write_private(path, "\n".join(unlinked or ["clean"]) + "\n")
+        if unlinked:
+            problems.append("The saved forms with these links are named, with form number and patient number, in "
+                            + path + ". A person has to decide about each of them before a new export: a form "
+                            "is not imported without its patient, and no --accept option changes this")
+    for table in o19forms.KEYS:
+        if repairs.get(table):
+            problems.append(table + ": native form history cannot be rewritten by charset repair")
+    # only a ranked COPY applies the rule: a merge never builds the
+    # helper, so a Consent entry of any other shape is refused too
+    consent = effective.get(CONSENT_TABLE)
+    if consent and not (consent["class"] == "copy"
+                        and consent_live_ranked(consent)):
+        problems.append(
+            "{0}: the manifest's entry does not carry the one-live-record "
+            "rule (a copy reading `deleted` from {1}.{2}). Imported "
+            "without it, a consent deleted in OSCAR 19 would arrive live "
+            "and one with no recorded decision as an opt-in. The installed "
+            "carlos-emr manifest and carlos-ctl are incompatible for this "
+            "import. Install the fixed package pair; unchanged package "
+            "files can also carry this older mapping".format(
+                CONSENT_TABLE, arch, consent_live_table()))
+    if admin_user == o19map_schema.SEED_USER_NAME:
+        problems.append("--admin-user must not be the seeded login '{0}'"
+                        .format(admin_user))
+    elif admin_user and "security" in src_info and int(plain(
+            admin_user_conflicts_sql(src, admin_user))[0][0]):
+        problems.append("--admin-user '{0}' is already a clinic login in "
+                        "the dump (security.user_name is unique) — choose "
+                        "another name".format(admin_user))
+    log("checks before the copy: columns, numbers and dates of {0} tables, which can take long".format(len(effective)))
+    for table in sorted(effective):
+        entry = effective[table]
+        if table not in dst_info:
+            problems.append("{0}: missing from target schema".format(table))
+            continue
+        # a manifest column the target lacks (a manifest built against a
+        # different Flyway level than the one installed) would be a bare
+        # KeyError inside the copy loop, after the seed block wrote
+        absent = [c for c in entry.get("cols", []) if c not in dst_info[table]]
+        if absent:
+            problems.append("{0}: manifest column(s) not in the target "
+                            "schema: {1}".format(table, ", ".join(absent)))
+            continue
+        # a column the adaptive rule fills, declared on this target so
+        # that a value would change, or generated, so that the copy
+        # cannot write it at all (adaptive_target_refusal)
+        problems.extend(adaptive_target_refusals(table, entry,
+                                                 dst_info[table]))
+        gone = missing_merge_keys(entry, src_info[table])
+        if gone:
+            problems.append(
+                "{0}: merge key column(s) absent from this dump: {1}. A "
+                "merge is an anti-join on the natural key; merging on a "
+                "partial key would fold distinct rows together or append "
+                "duplicates. Re-export from a patch level that has them."
+                .format(table, ", ".join(gone)))
+        required = missing_required_columns(entry, dst_info[table])
+        if required:
+            problems.append(
+                "{0}: NOT NULL target column(s) without default or "
+                "value_exprs: {1}".format(table, ", ".join(required)))
+        if not preflighted:
+            problems.extend(width_problems(query, table, entry, src, dst_info[table], src_info[table],
+                                           repairs.get(table), verified=ctx.get("verified_width_sql"),
+                                           diagnostics=ctx.get("diagnostics"), target_schema=ctx.get("target_db")))
+        words = set()
+        for col, sql in coercion_precheck_sql(
+                table, entry, src, dst_info[table], src_info[table]):
+            n = int(query(sql)[0][0])
+            if n:
+                words.add(col)
+                problems.append(
+                    "{0}.{1}: {2} non-numeric value(s) in a column CARLOS "
+                    "stores as a number — the copy would store 0 for them; "
+                    "curate a value_exprs entry or fix the source"
+                    .format(table, col, n))
+        # a column with words is reported above; to compare a word as a number only fails with a server warning
+        for col, n in counted(query, [check for check in numeric_capacity_precheck_sql(
+                table, entry, src, dst_info[table], src_info[table],
+                repairs.get(table)) if check[0] not in words]):
+            if n:
+                problems.append("{0}.{1}: {2} value(s) exceed the target numeric range, scale or precision — refusing a lossy conversion"
+                                .format(table, col, n))
+        for col, n in counted(query, temporal_capacity_precheck_sql(
+                table, entry, src, dst_info[table], repairs.get(table))):
+            if n:
+                problems.append("{0}.{1}: {2} value(s) exceed the target temporal range or precision — refusing a lossy conversion"
+                                .format(table, col, n))
+    # the roles post-step's own preconditions, predicted from staging (the
+    # tables involved are id-intact copies): refuse here, before the first
+    # write, rather than after the whole copy
+    # every plain-client statement interpolates values with backslash
+    # escaping; a server mode that disables it (or ANSI_QUOTES) would turn
+    # a quoted clinic value into SQL. The ETL executor pins only
+    # NO_AUTO_VALUE_ON_ZERO, preserving normal backslash escaping;
+    # the plain client runs under the server's own, so it is checked once
+    mode = plain("SELECT @@SESSION.sql_mode")[0][0].upper()
+    for flag in ("NO_BACKSLASH_ESCAPES", "ANSI_QUOTES"):
+        if flag in mode:
+            problems.append("the server's sql_mode carries {0}; the import "
+                            "quotes clinic values with backslash escapes "
+                            "and refuses to run under it — clear it for "
+                            "the import".format(flag))
+    if not preflighted:
+        problems.extend(login_problems(ctx, plain, src, src_info))
     if ctx.get("role_templates") and "secRole" in src_info:
         stage_roles = [r[0] for r in plain(
             "SELECT role_name FROM `{0}`.secRole".format(src))]
@@ -4333,6 +4381,7 @@ def etl_precheck_problems(ctx, plain, query, src_schema: str,
             stage_roles, stage_rows, o19map_schema.STOCK_ROLE_NAMES)
         problems.extend(o19roles.validate_role_templates(
             ctx["role_templates"], customs, o19map_schema.STOCK_ROLE_NAMES))
+    log("checks before the copy: names and sizes of the columns that the archive adds")
     # every name requirement B is about to create, checked before the
     # first write: an ALTER or CREATE that overflows MySQL's identifier
     # limit halfway through the loop would leave a half-preserved import
@@ -4356,8 +4405,9 @@ def etl_precheck_problems(ctx, plain, query, src_schema: str,
             wide = oversized_rows(table, dst_info[table], plans[table])
             if wide:
                 problems.append(wide)
-    problems.extend(twin_capacity_problems(
-        query, ctx["target_db"], plans, dst_info))
+    if not preflighted:
+        problems.extend(twin_capacity_problems(
+            query, ctx["target_db"], plans, dst_info))
     return problems
 
 
@@ -4850,6 +4900,21 @@ def write_merge_differences(state_dir: str,
     return path
 
 
+def etl_other_answers(run: 'EtlRun', table: str, copied: str, tstate: dict) -> None:
+    """Archive the answers that the copy leaves out, before the copy (o19forms.copied_rows)."""
+    if "archived_rows" in tstate:
+        return
+    others = o19forms.other_answers(run.plain, run.src, o19map_schema.TABLES)
+    if others:
+        for sql in preserve_statements(table, run.src, run.arch, run.dst, "NOT " + copied):
+            run.query(sql)
+        run.kept["form_answers"] = [
+            "{0}: {1} answer(s) {2}, preserved at {3}.{0} and {4}.{5}".format(
+                table, count, what, run.arch, run.dst, archived_table(table)) for count, what in others]
+    tstate["archived_rows"] = sum(count for count, _ in others)
+    save_progress(run.state_dir, run.progress)
+
+
 def etl_copy_table(run: 'EtlRun', table: str, entry: dict, tstate: dict,
                    dcols: Dict[str, dict], repaired) -> None:
     """Copy a table id-intact, in one statement or in id-range windows.
@@ -4879,6 +4944,25 @@ def etl_copy_table(run: 'EtlRun', table: str, entry: dict, tstate: dict,
         return o19debug.operation(diagnostics, "P4", name, context if fields is None else fields,
                                   entry.get("chunk_by"), window, tstate.get("done_through"), scope=scope)
 
+    if entry.get("native_form") == o19forms.RULE:
+        # Precheck admits only an unfiltered, single-statement native copy.
+        # Never use the generic retry DELETE for clinical histories.
+        copied = o19forms.copied_rows(table, entry, src)
+        if copied:
+            with operation("archive answers outside the copy", fields=source, scope="whole table"):
+                etl_other_answers(run, table, copied, tstate)
+        if not tstate.get("done"):
+            with operation("verify native target before checkpoint", fields=target, scope="whole table"):
+                try:
+                    committed = o19forms.committed_copy(
+                        plain, src, dst, table, run.src_info[table], tstate.get("started"), copied)
+                except ValueError as exc:
+                    raise QueryError(str(exc)) from exc
+            if committed:
+                tstate["done"] = True
+                save_progress(state_dir, progress)
+                counts["copy"] += 1
+                return
     if not hasattr(run, "copy_primary_keys"):
         with operation("read target primary keys", fields={"target_schema": dst}, scope="schema metadata"):
             run.copy_primary_keys = primary_key_columns(plain, dst)
@@ -4984,7 +5068,7 @@ def etl_copy_table(run: 'EtlRun', table: str, entry: dict, tstate: dict,
                 with operation("clear replaceable target rows", fields=target):
                     query(seed_group_retry_delete(
                         table, dst, admin_user, admin_pn or "", dcols))
-            elif entry.get("replace_seed") or tstate.get("started"):
+            elif entry.get("native_form") != o19forms.RULE and (entry.get("replace_seed") or tstate.get("started")):
                 with operation("clear replaceable target rows", fields=target, scope="whole table"):
                     query("DELETE FROM `{0}`.`{1}`".format(dst, table))
             tstate["started"] = True
@@ -5368,6 +5452,10 @@ def report_etl_findings(run: 'EtlRun') -> None:
     if unknown_lines:
         report("unknown (unclassified) tables:\n  "
                + "\n  ".join(unknown_lines))
+    if run.kept.get("form_answers"):
+        report("saved answers that belong to no form of the copy. CARLOS does "
+               "not show them, and every column of them is preserved:\n  "
+               + "\n  ".join(run.kept["form_answers"]))
     if drop_lines:
         report("removed-module tables: no CARLOS home, nothing orphaned "
                "either — their rows are preserved, not deleted:\n  "
@@ -5430,6 +5518,88 @@ def report_etl_findings(run: 'EtlRun') -> None:
                "working): " + ", ".join(token_tables))
 
 
+def fitted_entries(src_info, dst_info, protect_residuals: bool = True):
+    """What the copy does with every mapped table of this dump: the manifest's entries fitted
+    to the columns that the dump has, with the report's lines about each difference."""
+    src_tables = set(src_info)
+    effective: Dict[str, dict] = {}
+    patch_notes: List[str] = []
+    adaptive_lines: List[str] = []
+    drift_lines: List[str] = []
+    for table, entry in o19map_schema.TABLES.items():
+        if entry["class"] in ("copy", "merge") and table in src_info:
+            adjusted, notes = effective_entry(table, entry,
+                                              src_info[table], src_tables, protect_residuals)
+            effective[table] = adjusted
+            patch_notes.extend(notes)
+            adaptive_lines.extend(adaptive_report_lines(table, entry, src_info[table]))
+            drift_lines.extend(adaptive_drift_lines(table, adjusted,
+                                                    dst_info.get(table) or {}))
+    return effective, patch_notes, adaptive_lines, drift_lines
+
+
+def reader(query, schema: str, staged: Dict[str, str]):
+    """`query` for a dry run. It sends SELECT statements only, so nothing is written, not even
+    a temporary table. It finds a staged table under the name that the dump gave it: P4 renames
+    such a table to the manifest's spelling, and a dry run does not."""
+    name = re.compile(r"(`{0}`\.)(`?)([A-Za-z0-9_$]+)\2".format(re.escape(schema)))
+
+    def read(sql):
+        if not sql.lstrip().upper().startswith("SELECT "):
+            raise RuntimeError("a dry run only reads, and this check would write")
+        return query(name.sub(lambda m: m[1] + ident(staged.get(m[3], m[3])), sql))
+    return read
+
+
+def copy_refusals(ctx) -> List[str]:
+    """What P4 would refuse before its first write, for a dry run.
+
+    A real import asks this itself, but only after the services are stopped and the
+    snapshot is taken: on the day of the change-over. ctx["accepted"] holds every sign-off
+    that the operator has given or can still give."""
+    from .util import log
+    src, dst, arch = ctx["src_schema"], ctx["target_db"], ctx["archive_schema"]
+    src_info = introspect_columns(ctx["query"], src)
+    if unsafe_identifiers(src_info):
+        return []  # the preflight names them, and no statement may carry such a name
+    spelling = {table.lower(): table for table in o19map_schema.TABLES}
+    staged = {spelling[live.lower()]: live for live in src_info
+              if live.lower() in spelling and spelling[live.lower()] not in src_info}
+    for table, live in staged.items():
+        src_info[table] = src_info.pop(live)
+    plain, query = (reader(ctx[name], src, staged) for name in ("query", "query_etl"))
+    dst_info = introspect_columns(plain, dst)
+    effective = fitted_entries(src_info, dst_info)[0]
+    log("checks before the copy: text encoding")
+    # the preflight asks for the two sign-offs about text encoding itself
+    repairs = detect_repairs(plain, src, {"charset-repair", o19_preflight.KEEP_UNREPAIRABLE_TEXT})
+    return etl_precheck_problems(ctx, plain, query, src, arch, src_info, dst_info, effective, repairs,
+                                 ctx.get("admin_user"), preflighted=True)
+
+
+def consent_review_count(ctx) -> int:
+    """How many consent records P4 will certainly store differently, and so asks a person to review:
+    those with an empty flag, and surplus live ones of one patient and type. More can come when
+    two consent types of the dump become one."""
+    src = ctx["src_schema"]
+    names = [t for t in schema_tables(ctx["query"], src) if t.lower() == CONSENT_TABLE.lower()]
+    if len(names) != 1:
+        return 0
+    query = reader(ctx["query"], src, {CONSENT_TABLE: names[0]})
+    columns = introspect_columns(ctx["query"], src)[names[0]]
+    empty, live = consent_null_flag(columns), consent_source_live(columns)
+    pair = [consent_source_col(columns, c) for c in ("demographic_no", "consent_type_id")]
+    table = "`{0}`.`{1}` s".format(src, CONSENT_TABLE)
+    total = int(query("SELECT COUNT(*) FROM {0} WHERE {1}".format(table, empty))[0][0])
+    if all(pair):
+        # one of each pair stays live; those with an empty flag are counted above
+        total += int(query(
+            "SELECT IFNULL(SUM(n - 1), 0) FROM (SELECT COUNT(*) AS n FROM {0} WHERE {1} AND NOT ({4}) "
+            "AND {2} IS NOT NULL AND {3} IS NOT NULL GROUP BY {2}, {3}) k"
+            .format(table, live, pair[0], pair[1], empty))[0][0])
+    return total
+
+
 def run_etl(ctx, make_password_hash: Callable[[], Tuple[str, str, str]]):
     """Execute P4. make_password_hash() -> (password, bcrypt_hash, pin)
     so the crypto (and its bcrypt dependency) stays injectable."""
@@ -5461,26 +5631,13 @@ def run_etl(ctx, make_password_hash: Callable[[], Tuple[str, str, str]]):
                + "\n  ".join(renamed))
         src_info = introspect_columns(plain, src)
     dst_info = introspect_columns(plain, dst)
-    src_tables = set(src_info)
     progress = load_progress(state_dir, ctx.get("dump_sha256"),
                              o19map_schema.SCHEMA_MAP_VERSION, ETL_CONTRACT_VERSION)
     # Run and verify a partial copy with its original repair policy.
     protect_residuals = progress.setdefault(
         PROTECT_CHARSET_RESIDUALS, not (progress["tables"] or progress.get("admin_provider_no")))
 
-    patch_notes: List[str] = []
-    adaptive_lines: List[str] = []
-    drift_lines: List[str] = []
-    effective: Dict[str, dict] = {}
-    for table, entry in o19map_schema.TABLES.items():
-        if entry["class"] in ("copy", "merge") and table in src_info:
-            adjusted, notes = effective_entry(table, entry,
-                                              src_info[table], src_tables, protect_residuals)
-            effective[table] = adjusted
-            patch_notes.extend(notes)
-            adaptive_lines.extend(adaptive_report_lines(table, entry, src_info[table]))
-            drift_lines.extend(adaptive_drift_lines(table, adjusted,
-                                                    dst_info.get(table) or {}))
+    effective, patch_notes, adaptive_lines, drift_lines = fitted_entries(src_info, dst_info, protect_residuals)
     if patch_notes:
         report("patch-level variance ({0} note(s)):\n  ".format(
             len(patch_notes)) + "\n  ".join(patch_notes))
@@ -6062,7 +6219,8 @@ def written_expr(entry: dict, col: str, dst_cols: Dict[str, dict],
     must not be sanitized here either."""
     e = source_expr(entry, col, repaired, archive_schema,
                     dst_cols[col]["nullable"])
-    if col in (entry.get("archived_cols") or {}):
+    # Preserve zero dates as well as SQL NULL in the original form history.
+    if entry.get("native_form") == o19forms.RULE or col in (entry.get("archived_cols") or {}):
         return e
     return sanitize_expr(e, dst_cols[col])
 
@@ -6142,6 +6300,9 @@ def copy_value_mismatch_sql(table: str, entry: dict, src_schema: str,
         predicate = "(d.{0} IS NULL OR {1})".format(ident(key[0]), predicate)
     if entry.get(o19billing.GENERATION_FILES):
         predicate += " AND " + o19billing.retained_predicate(table, archive_schema)
+    copied = o19forms.copied_rows(table, entry, src_schema)
+    if copied:
+        predicate += " AND " + copied
     predicate += window_filter(entry.get("chunk_by"), window)
     return ("SELECT {0} FROM `{1}`.`{2}` s {6}JOIN `{3}`.`{2}` d ON {4} "
             "WHERE {5}".format(select or "COUNT(*)", src_schema, table, dst_schema,
@@ -7212,6 +7373,38 @@ def preserved_parity(plain_query, src_schema: str, dst_schema: str,
     return ok, bad
 
 
+def other_answers_parity(plain_query, src_schema: str, dst_schema: str,
+                         archive_schema: str, src_info: Dict[str, Dict[str, dict]]
+                         ) -> Tuple[List[str], List[str]]:
+    """(ok_lines, mismatch_lines): both archives hold exactly the answers that the copy
+    left out (`etl_other_answers`), compared row by row and value by value."""
+    table = o19forms.ROURKE[1]
+    copied = o19forms.copied_rows(table, o19map_schema.TABLES.get(table, {}), src_schema)
+    if copied is None or not set(o19forms.ROURKE) <= set(src_info):
+        return [], []
+    others = "NOT " + copied
+    expected = int(plain_query("SELECT COUNT(*) FROM `{0}`.`{1}` s WHERE {2}".format(
+        src_schema, table, others))[0][0])
+    if not expected:
+        return [], []
+    bad = []
+    for schema, name in ((archive_schema, table), (dst_schema, archived_table(table))):
+        place = "{0}.{1}".format(schema, name)
+        if name not in schema_tables(plain_query, schema):
+            bad.append("{0}: {1} answer(s) outside the copy, and no archive at {2}".format(table, expected, place))
+            continue
+        held = int(plain_query("SELECT COUNT(*) FROM `{0}`.`{1}`".format(schema, name))[0][0])
+        changed = o19forms.changed_rows(plain_query, src_schema, schema, table, src_info[table], where=others,
+                                        name=name)
+        if held != expected or changed:
+            bad.append("{0}: {1} answer(s) outside the copy, but {2} holds {3}, and {4} are missing or "
+                       "changed".format(table, expected, place, held, changed))
+    if bad:
+        return [], bad
+    return ["{0}: {1} answer(s) outside the copy -> {2}.{0}, {3}.{4}, every value matches".format(
+        table, expected, archive_schema, dst_schema, archived_table(table))], []
+
+
 def archived_column_exclusions(table: str,
                                pruned_property_prefixes: Sequence[str] = (),
                                pruned_property_keys: Sequence[str] = ()
@@ -7477,6 +7670,12 @@ def row_parity(plain_query, src_schema: str, dst_schema: str,
             expected = int(plain_query("SELECT COUNT(*) FROM {0}.{1}".format(
                 ident(archive_schema), ident(o19billing.helper(table))))[0][0])
             note = " ({0} source generation row(s) archive-only)".format(src_n - expected)
+        copied = o19forms.copied_rows(table, entry, src_schema) if staged else None
+        if copied:
+            expected = int(plain_query("SELECT COUNT(*) FROM `{0}`.`{1}` s WHERE {2}".format(
+                src_schema, table, copied))[0][0])
+            if expected != src_n:
+                note = " ({0} other answer(s) archived)".format(src_n - expected)
         if admin_user and admin_provider_no:
             sql = admin_row_count_sql(table, dst_schema, admin_user,
                                       admin_provider_no)

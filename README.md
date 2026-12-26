@@ -45,6 +45,11 @@ real conversion needs CARLOS stopped and a backup first; all of it is off
 beside a CARLOS without the `PHONE_CONVERSION` marker. See
 [docs/carlos-ctl.md](docs/carlos-ctl.md).
 
+Native forms: `forms` installs, checks, updates and rolls back form packages, and
+keeps every release that a saved record needs. A package is data; the operator
+decides on its access to historical records. See
+[docs/carlos-ctl.md](docs/carlos-ctl.md#native-forms-1).
+
 Every carlos release re-attaches the pinned `carlos-ctl` package
 (`debian/carlos-ctl.pin` in carlos). Download the three `.deb` files from
 one release into an empty directory. The application package includes the

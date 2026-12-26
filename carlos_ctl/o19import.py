@@ -50,7 +50,7 @@ import time
 from typing import (Callable, Dict, Iterator, List, Optional,
                     Sequence, Set, Tuple)
 
-from . import (o19_preflight, o19billing, o19bundle, o19debug, o19digest, o19docs,
+from . import (formsdb, o19_preflight, o19billing, o19bundle, o19debug, o19digest, o19docs, o19forms,
                o19etl, o19host, o19ledger, o19manifest, o19map_props, o19map_schema,
                o19report, o19sql, o19sources, phones, schema_contract)
 from .util import (die, genpw, genrandom, log, run, warn)
@@ -465,6 +465,13 @@ def decode_batch_stream(chunks) -> Iterator[List[str]]:
                tail.decode("utf-8", "replace").split("\t")]
 
 
+#: The archive export sorts by every column. MariaDB refuses a sort whose buffer does not hold 15
+#: keys (ERROR 1038), even of an empty table, and one text takes 1 KB (max_sort_length). The 294
+#: columns of formIntakeHx are too many for the 4 MB of the packaged server. This is enough for
+#: 4096 columns, the most that a table can have, and only the connection of the export gets it.
+SORT_BUFFER = 64 * 1024 * 1024
+
+
 def make_row_stream(mariadb_args: Optional[List[str]],
                     statement_timeout: int = 0) -> Callable:
     """stream(sql, db=None) -> iterator of decoded rows, one at a time.
@@ -491,7 +498,8 @@ def make_row_stream(mariadb_args: Optional[List[str]],
 
     def stream(sql, db=None):
         argv = list(base) + list(CLIENT_COMMON_ARGS) + ["--quick"]
-        initial = "SET NAMES utf8mb4 COLLATE utf8mb4_general_ci; SET SESSION time_zone='+00:00'"
+        initial = ("SET NAMES utf8mb4 COLLATE utf8mb4_general_ci; SET SESSION time_zone='+00:00'; "
+                   f"SET SESSION sort_buffer_size=GREATEST(@@SESSION.sort_buffer_size, {SORT_BUFFER})")
         if statement_timeout:
             initial += "; " + statement_timeout_prelude(statement_timeout)
         argv.append("--init-command=" + initial)
@@ -1089,6 +1097,7 @@ def prepare_pre_copy_upgrade(ctx, actual):
     counts = gather_copy_counts(query, target)
     startup = startup_row_counts(query, target)
     problems = pristine_violations(tolerate_startup_rows(counts, startup))
+    problems += formsdb.engine_records(query, target)
     users = query("SELECT user_name FROM `{0}`.security".format(target))
     if users != [[o19map_schema.SEED_USER_NAME]]:
         problems.append("the target no longer has only the seeded login")
@@ -1279,6 +1288,9 @@ def run_p0(ctx) -> None:
         getattr(o19map_schema, "PRISTINE_TOLERATED_TABLES", ())
         if counts.get(t)}
     violations = pristine_violations(tolerate_startup_rows(counts, startup))
+    # Not in the manifest, because OSCAR 19 has no such table and the copy
+    # would leave these rows behind under other patients.
+    violations += formsdb.engine_records(query, ctx["target_db"])
     identity_rows = query(
         "SELECT user_name FROM `{0}`.security".format(ctx["target_db"]))
     users = sorted(r[0] for r in identity_rows if r)
@@ -2041,8 +2053,96 @@ def write_adaptation_ledger(ctx, report: Dict) -> Optional[Dict]:
     return ledger
 
 
+def other_answer_findings(query, staged_names: Dict[str, str]) -> List[Dict]:
+    """The numbers of the Rourke answers that the import archives and does not copy."""
+    names = {table: staged_names.get(table.lower()) for table in o19forms.ROURKE}
+    if not all(names.values()):
+        return []
+    try:
+        others = o19forms.other_answers(o19etl.reader(query, STAGING_SCHEMA, names), STAGING_SCHEMA,
+                                        o19map_schema.TABLES)
+    except (RuntimeError, ValueError) as exc:
+        return [o19_preflight.finding(
+            "form-answers-archived", o19_preflight.ADVISORY, "the answers outside the copy could not be counted",
+            o19etl._query_reason(exc))]
+    if not others:
+        return []
+    return [o19_preflight.finding(
+        "form-answers-archived", o19_preflight.ADVISORY,
+        "{0} saved answer(s) belong to no form that the import copies".format(sum(n for n, _ in others)),
+        "\n".join("{0}: {1} answer(s) {2}".format(o19forms.ROURKE[1], n, what) for n, what in others)
+        + "\nThe import copies the answers of the saved formRourke2017 forms. It keeps these others with all "
+          "columns at {0}.{1} and in the CARLOS database as {2}, and CARLOS does not show them.".format(
+              ARCHIVE_SCHEMA, o19forms.ROURKE[1], o19etl.archived_table(o19forms.ROURKE[1])))]
+
+
+def copy_refusal_findings(ctx, findings: Sequence[Dict]) -> List[Dict]:
+    """One blocker for everything that P4 would refuse before its first write.
+
+    The sign-offs that the findings so far ask for count as given: they are
+    reported on their own, and the question here is what stops the import
+    when the operator has given them all."""
+    granted = set(ctx["accepted"]) | {f["accept"] for f in findings if f.get("accept")}
+    named = {f["detail"] for f in findings}
+    try:
+        problems = o19etl.copy_refusals(dict(ctx, accepted=granted, src_schema=STAGING_SCHEMA,
+                                             archive_schema=ARCHIVE_SCHEMA))
+    except (RuntimeError, ValueError) as exc:
+        return [o19_preflight.finding(
+            "copy-checks", o19_preflight.BLOCKER, "the checks before the copy could not be made",
+            "A real import makes the same checks and would stop: " + o19etl._query_reason(exc))]
+    problems = [line for line in problems if line not in named]
+    if not problems:
+        return []
+    return [o19_preflight.finding(
+        "copy-checks", o19_preflight.BLOCKER, "the import would stop before it copies anything", "\n".join(problems))]
+
+
+#: What only a real import finds.
+NOT_REHEARSED = (
+    "Not checked, because it shows only when the import writes: consent decisions that need a privacy review "
+    "(--accept review-consent), two rows that a unique key of CARLOS does not allow side by side, a free provider "
+    "number for the new administrator, and whether the server takes the archive columns of a very wide table.")
+
+
+def content_transfer_findings(content: Dict) -> List[Dict]:
+    """The sign-offs that a real import asks for after it has compared the restored dump."""
+    findings: List[Dict] = []
+    granted: Set[str] = set()
+    while True:
+        refusal = content_transfer_refusal(content, granted)
+        if refusal is None:
+            return findings
+        accept = next((name for name in ("content-transfer", "no-content-digests") if name not in granted
+                       and content_transfer_refusal(content, granted | {name}) != refusal), None)
+        findings.append(o19_preflight.finding(
+            "content-digests", o19_preflight.BLOCKER, "the content of the restored dump is not verified",
+            refusal, accept=accept))
+        if accept is None:
+            return findings
+        granted.add(accept)
+
+
+def consent_review_findings(ctx) -> List[Dict]:
+    """The clinic learns before the change-over that a person has to review consent decisions."""
+    try:
+        count = o19etl.consent_review_count(dict(ctx, src_schema=STAGING_SCHEMA))
+    except (RuntimeError, ValueError) as exc:
+        return [o19_preflight.finding("consent-review", o19_preflight.ADVISORY,
+                                      "the consent records could not be counted", o19etl._query_reason(exc))]
+    if not count:
+        return []
+    return [o19_preflight.finding(
+        "consent-review", o19_preflight.ADVISORY, "at least {0} consent record(s) need a privacy review".format(count),
+        "The import stops for it after it has begun to copy, names the records in a private file and goes on with "
+        "--resume --accept review-consent. Plan the reviewer for the day of the change-over.")]
+
+
 def run_p2(ctx) -> Dict:
     """P2 preflight -- assess the staged dump and record the verdict.
+
+    ctx["rehearse"] also asks what P4 would refuse before its first write. The
+    two verbs that only assess set it. A real import reaches those checks itself.
 
     Returns a dict carrying `verdict`, `exit_code`, `acknowledged` and
     `required_accepts`; the `o19-preflight` verb turns that exit code
@@ -2112,6 +2212,15 @@ def run_p2(ctx) -> Dict:
                 "access-changes", o19_preflight.BLOCKER,
                 "configured access may change after the import", "\n".join(access_changes),
                 accept=o19etl.ACCESS_CHANGES_ACCEPT))
+    form_problems = o19forms.manifest_problems(o19map_schema.TABLES, staged_tables, ctx["province"])
+    form_problems.extend(o19forms.province_problems(query, STAGING_SCHEMA, staged_tables,
+                                                     ctx["province"], o19map_schema.TABLES))
+    for problem in form_problems:
+        report["findings"].append(o19_preflight.finding(
+            "native-form-package-contract", o19_preflight.BLOCKER,
+            "incompatible native form migration", problem))
+    if not form_problems:
+        report["findings"].extend(other_answer_findings(query, staged_names))
     billing_problems = o19billing.manifest_problems(
         o19map_schema.TABLES,
         [name for name in o19billing.TABLES
@@ -2157,6 +2266,12 @@ def run_p2(ctx) -> Dict:
             title, "\n".join(widths)))
     elif verified:
         ctx["verified_width_sql"] = verified
+    if ctx.get("rehearse"):
+        report["findings"].extend(copy_refusal_findings(ctx, report["findings"]))
+        report["findings"].extend(consent_review_findings(ctx))
+        log("comparing the restored dump with the digests of the clinic")
+        content = content_transfer_check(ctx)
+        report["findings"].extend(content_transfer_findings(content))
     verdict, code, acknowledged, outstanding = o19_preflight.preflight_verdict(
         report["findings"], ctx["accepted"])
     report.update(verdict=verdict, exit_code=code, acknowledged=acknowledged,
@@ -2192,7 +2307,8 @@ def run_p2(ctx) -> Dict:
         # content check runs here too, and reports rather than refuses:
         # telling an operator their transfer is intact BEFORE the cutover
         # window is most of what a dry run is for.
-        content = content_transfer_check(ctx)
+        if not ctx.get("rehearse"):
+            content = content_transfer_check(ctx)
         report_content_transfer(ctx, content)
         log("dry run: content transfer — " + content["summary"])
         log("dry run: preflight verdict is '{0}'".format(report["verdict"]))
@@ -2535,6 +2651,13 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
     # accepted content differences: cleanup would otherwise lose originals.
     ok.extend(billing_ok)
     bad.extend(billing_bad)
+    form_ok, form_bad = o19forms.verify(
+        ctx["query"], STAGING_SCHEMA, ctx["target_db"], src_info, dst_info,
+        o19map_schema.TABLES, ctx.get("province", "on"))
+    other_ok, other_bad = o19etl.other_answers_parity(
+        ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive, src_info)
+    ok.extend(form_ok + other_ok)
+    bad.extend(form_bad + other_bad)
     # the KEYS of every differing row, for the private details file. A
     # primary key joins straight back to a patient, an appointment or a
     # bill, so the report gets the count and this file gets the keys.
@@ -3217,6 +3340,7 @@ def import_report(ctx, progress: Dict, parity_ok: Sequence[str],
                  + _ledger_lines(progress, "merge")
                  + _ledger_lines(progress, "drop")
                  + _ledger_lines(progress, "unknown")
+                 + _ledger_lines(progress, "form_answers")
                  + _ledger_lines(progress, "archived_cols"))
     if problems:
         body = list(problems)[:REPORT_PROBLEM_LINES]
@@ -3539,6 +3663,11 @@ def run_p7(ctx) -> None:
                 problems.append("final document verification could not run — see "
                                 "verify-documents-details.txt")
 
+    form_problems = formsdb.import_problems(query, dst)
+    problems.extend(form_problems)
+    if not form_problems:
+        lines.append("no CARLOS form was saved during the import; every historical form source has its tables")
+
     ok, bad = _row_parity(ctx, placeholders, phase="P7")
     # three counts, never one: NOT CHECKED lines and acknowledged
     # mismatches travel in `ok` so that the phase does not fail on
@@ -3819,12 +3948,16 @@ def _cleanup_home_parity(ctx) -> Tuple[List[str], List[str]]:
         ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive, archived_copy_tables=generations)
     content_ok, content_bad = o19etl.preserved_content_parity(
         ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive, archived_copy_tables=generations)
+    src_info = o19etl.introspect_columns(ctx["query"], STAGING_SCHEMA)
     billing_ok, billing_bad = o19billing.verify(
         ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive,
-        o19etl.introspect_columns(ctx["query"], STAGING_SCHEMA),
+        src_info,
         o19etl.introspect_columns(ctx["query"], ctx["target_db"]),
         o19map_schema.TABLES, live=False, generation_tables=generations)
-    return kept_ok + content_ok + billing_ok, kept_bad + content_bad + billing_bad
+    form_ok, form_bad = o19etl.other_answers_parity(
+        ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive, src_info)
+    return (kept_ok + content_ok + billing_ok + form_ok,
+            kept_bad + content_bad + billing_bad + form_bad)
 
 
 def cleanup_data_refusal(started: bool,
@@ -4055,7 +4188,7 @@ RUN_FILES = ("report.txt", "import-report.txt", "import-report.json", o19debug.F
              "roles-details.txt", "privilege-diff.txt",
              "verify-details.txt", "verify-documents-details.txt", PRISTINE_DETAILS,
              "documents-details.txt", o19docs.DOCUMENT_PREFLIGHT_DETAILS, "billing-files-details.txt",
-             CONTENT_DETAILS, VERIFY_PROBLEMS, "preflight.txt",
+             o19forms.UNLINKED, CONTENT_DETAILS, VERIFY_PROBLEMS, "preflight.txt",
              # the ledger, and what a P2 stopped while writing it leaves
              *LEDGER_FILES, *LEDGER_STAGING,
              o19etl.MERGE_DIFFERENCES_FILE, o19etl.CONSENT_REVIEW, o19etl.CONSENT_REVIEW + ".tmp",
@@ -5316,10 +5449,11 @@ def _cmd_o19_preflight(argv) -> int:
     # verdict or a persisted sign-off; the exit code IS the verdict
     # (_make_ctx refuses a mid-import workspace before touching it)
     ctx = _make_ctx(args, import_mode=False)
-    ctx["dry_run"] = True
+    ctx["dry_run"] = ctx["rehearse"] = True
     run_p0_capacity(ctx)
     run_p1(ctx)
     report = run_p2(ctx)
+    log(NOT_REHEARSED)
     log("preflight verdict: {0} — report in {1}/preflight.txt".format(
         report["verdict"], ctx["state_dir"]))
     return int(report["exit_code"])
@@ -5438,11 +5572,13 @@ def _cmd_import_o19(argv) -> int:
     if not args.dry_run:
         run_p3(ctx)  # the rollback point exists before any clinic SQL runs
     run_p1(ctx)
+    ctx["rehearse"] = args.dry_run
     report = run_p2(ctx)
     if args.dry_run:
         from . import o19props
         o19props.run_props(ctx)  # report-only in dry-run (fragment flagged)
         run_phones_dry_run(ctx)
+        log(NOT_REHEARSED)
         log("dry run complete — reports in {0}; nothing was written beyond "
             "the throwaway staging schema".format(ctx["state_dir"]))
         return int(report["exit_code"])

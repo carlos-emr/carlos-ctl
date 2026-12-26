@@ -153,10 +153,26 @@ it. Everything runs with `sudo`.
 | Verb | What it does |
 |---|---|
 | `backup full` | Take a backup now |
-| `backup verify` | Restore the newest backup into a scratch database — the proof the pipeline works |
+| `backup verify` | Restore the newest backup into a scratch database — the proof the pipeline works. Fails also when the file backup lacks a form release that the restored records need |
 | `backup status` | When backups and restore drills last succeeded |
 | `backup snapshots` | List what is in the repository |
 | `backup restic <args>` | Raw restic against the configured repository |
+
+### Native forms
+
+See [Native forms](#native-forms-1) for how these work together.
+
+| Verb | What it does |
+|---|---|
+| `forms status [--json] [--quick]` | The generation in use, every form with its state and number of saved records, historical sources without a form, and everything that is wrong. Exit status 0: in order; 1: a problem; 3: something could not be checked, for example because MariaDB did not answer. `--quick` neither asks CARLOS nor counts historical rows |
+| `forms verify DIR\|ARCHIVE...` | Check packages without installing them. `--grants FILE` also compares a file of reviewed permissions with them |
+| `forms install DIR\|ARCHIVE...` | Install or update forms. Shows the change and asks (`--dry-run`, `--yes`). `--grants FILE`, `--grant-source KEY`, `--grant-setting NAME`, `--grant-address PATH`, `--grant-name NAME`, `--fitting`, `--required`, `--history`, `--opens SHA256`, `--unrevoke` |
+| `forms remove ID` | Stop new records of a form. Saved records stay readable, unless `--revoke` is given. `--release`, `--allow-required` |
+| `forms rollback [GENERATION]` | Go back to the previous generation, or to the one named |
+| `forms list-generations [--json]` | The generations on this host |
+| `forms prune [--keep N]` | Delete old generations that no saved record needs |
+| `forms inventory apply FILE` | Register the reviewed historical sources of this site |
+| `forms convert-engine TABLE --to Aria` | Convert the MyISAM table of a historical source, with CARLOS stopped |
 
 ### Provisioning
 
@@ -185,6 +201,219 @@ profile. The OntarioMD engine has passed installed root-delegated clinical
 export/download and authenticated asynchronous browser qualification checks.
 The [export command contract](cds-export-command.md) records the shared process
 transport, exact delegation scope, lifecycle, compatibility and completion rules.
+
+## Native forms
+
+A native form is a package of data files: questions, layout, rules and texts.
+CARLOS reads the packages; `carlos-ctl` decides which ones are there. A package
+contains no code that runs, and it cannot give itself access to anything. The
+operator sees what it asks for, and decides.
+
+Packages are installed below `/var/lib/carlos-emr/native-forms`. The property
+`carlos.forms.root` changes that, and `-Dcarlos.forms.root=` in `CARLOS_JAVA_OPTS`
+of `carlos-emr.env` comes before the property, as in CARLOS. Root owns the files and CARLOS can only read
+them:
+
+```
+CURRENT                       name of the generation in use
+HISTORY                       one line for each change: time, action, from, to
+generations/<name>/policy.json     which packages, their digests and permissions
+generations/<name>/inventory.json  historical sources of this site
+generations/<name>/packages/...    complete copies of the packages
+```
+
+Every change writes a complete new generation beside the others, checks it with
+the installed CARLOS, and then replaces `CURRENT` in one step. An interruption
+at any point leaves the old generation in use. CARLOS notices a change within
+seconds and needs no restart.
+
+### Installing and updating
+
+```bash
+sudo carlos-ctl forms verify ./my-form-1.2.0.zip
+sudo carlos-ctl forms install --dry-run ./my-form-1.2.0.zip
+sudo carlos-ctl forms install ./my-form-1.2.0.zip
+```
+
+- A package is a directory, a zip or a tar archive. Links, unlisted files, wrong
+  digests, paths that lead out of the package and oversized archives are refused.
+- The plan shows what the package may do. In an update, `(NEW)` marks what the
+  release before it could not do.
+- Four things are never given silently. Without a permission the command stops,
+  names each one, and shows the options to add. `forms verify` shows the same
+  beforehand. An update keeps the permissions of the release before it.
+
+  | Option | Permission |
+  |---|---|
+  | `--grant-source KEY` | Read a historical source, and write to it if the form keeps its records there |
+  | `--grant-setting NAME` | Read this setting of the site or of the signed-in user. CARLOS refuses a setting that looks like a credential, also with a permission |
+  | `--grant-address PATH` | Answer this address of CARLOS, such as `/form/formexample`, instead of the page that is there, for everyone. Refuse any that is not a former page of this form |
+  | `--grant-name NAME` | Open for this original form name or form class |
+
+  A release that is only installed for its saved records needs no address and no name.
+- For many packages the permissions can come from a file, see [below](#permissions-from-a-reviewed-file).
+- The historical sources of the site are compared with the database first. Another
+  key for a table that the database has registered, a missing table or a missing
+  column stops the installation, because CARLOS would refuse the source and the
+  form would answer with an error. The message names the key to use: the key of an
+  existing table is the name of the table. If MariaDB does not answer, the command
+  says `not checked`, and a dry run ends with exit status 3.
+- A repository can hold the forms of several provinces. `--fitting` leaves out the
+  packages whose historical source this site does not have, and names each of them
+  with the reason. Without it such a package stops the command.
+- One release number has one content. An older release is refused, unless
+  `--history` installs it for the records that were saved with it.
+- The release that an update replaces stays installed, because its records open
+  with exactly that release. It is dropped by a later install, when no saved
+  record or draft refers to it and the generation has been in use for a day.
+  Without an answer from MariaDB nothing is dropped.
+- `--opens SHA256` states that the new release was reviewed for the records of an
+  earlier manifest. It has to be repeated for each later release.
+
+`forms remove` stops new records. `forms remove --revoke` also stops opening the
+records of that release, and a rollback does not undo that; `--unrevoke` does.
+`forms rollback` keeps the current inventory, and the releases of records that
+were saved since.
+
+### After an update of CARLOS
+
+The installed CARLOS decides which packages it can use. A newer CARLOS can refuse a
+package that the one before it accepted, so update the packages together with it, and
+ask afterwards:
+
+```bash
+sudo carlos-ctl forms status
+```
+
+- The command names each installed release that this CARLOS refuses, with the reason,
+  and ends with exit status 1. With `--quick` it does not ask CARLOS, so it does not
+  find a refused release.
+- A refused release opens no record. Its saved records stay in the database unchanged.
+  If there are any, the command says so and prints the command that is needed:
+
+  ```bash
+  sudo carlos-ctl forms install PACKAGE --opens <sha256 of the refused manifest>
+  ```
+
+  `--opens` states that somebody reviewed the new release for these records. Without
+  it the new release is installed for new records only, and the saved ones stay closed.
+  The install then ends with the same command and the path of the new release.
+- A changed package needs a new release number. With the old number it is refused,
+  because one release number has one content.
+- The other forms can be used and changed as before.
+- `forms install` with a package that is installed already asks CARLOS again. It ends
+  with exit status 1 if CARLOS now refuses that package. `forms verify PACKAGE` also
+  says when the installed release of the same form is refused.
+
+### Permissions from a reviewed file
+
+A repository of packages can keep the permissions of its packages in one file, so
+that a change of them is reviewed like a change of a package:
+
+```bash
+sudo carlos-ctl forms install --grants grants.json --fitting packed/* --dry-run
+```
+
+```json
+{"format": 1, "packages": [
+ {"id": "my-form", "release": "1.2.0", "manifest": "<sha256 of manifest.json>",
+  "sources": ["formExample"], "settings": ["site.setting.clinic_no"],
+  "addresses": ["/form/formexample"], "names": ["Example"]}]}
+```
+
+- An entry counts for the package with exactly this digest. An entry for the same
+  form with another digest or release stops the command, because the package
+  changed after the review.
+- An entry lists what the package asks for and nothing else. More than that stops
+  the command, less is refused as without a file. An empty list can be left out.
+- The command names the file with its digest and the number of permissions, and the
+  plan shows every one of them before the question. Entries for packages that this
+  command does not install or check are left out, and it says how many.
+- `--grants` can be repeated and combined with the `--grant` options.
+  `forms verify --grants FILE` compares a file with packages and changes nothing.
+
+The file is as good as its review. Take it from the same place as the packages, and
+read the addresses, the names and the sources in the plan.
+
+### Historical sources
+
+A historical source tells CARLOS in which table earlier records are. Migrations
+register the form tables of a site by themselves. A reviewed inventory file adds
+what a migration cannot know, such as the tables with the rows of a record:
+
+```bash
+sudo carlos-ctl forms inventory apply --dry-run site-inventory.json
+sudo carlos-ctl forms inventory apply site-inventory.json
+```
+
+The file is checked against the live database: every table and identifying column
+must exist, a table that receives new records must use InnoDB, and a source keeps
+the table that it had. Columns that the file leaves out keep their registered names.
+Nothing is removed by leaving it out, except an installed entry with a wrong key for
+a table that the database has registered. A package only names the key of a source,
+never a table.
+
+The key of an existing table is the name of that table, and a key that is in use
+never changes. If a table was registered under another key by mistake, apply the
+corrected file: the key is replaced as long as no installed package, record or
+unsaved work names it. Otherwise the command refuses and says which key to use.
+
+Every opened chart asks all form tables for the patient. The database migrations
+give the tables that they find an index for that; an import can bring a table
+without one. `forms install`, `forms inventory apply` and `forms status` then name
+the table and the `ALTER TABLE` statement that adds the index. In the same way they
+name a table that uses the engine MyISAM (see the next section). These are notes:
+they stop nothing, and `carlos-ctl` does not change the table.
+
+A source whose records are continued in the new engine is `frozen`: no further rows
+belong in its table. `forms status` reports rows that were added later.
+
+### Converting a MyISAM table to Aria
+
+Some historical tables have too many columns for InnoDB and use MyISAM, which a
+crash can damage. Aria holds the same rows and recovers. No other command
+converts a table. Rehearse on a restored copy first, take a backup, and then:
+
+```bash
+sudo carlos-ctl forms convert-engine formExample --to Aria --dry-run
+sudo carlos-ctl stop
+sudo carlos-ctl forms convert-engine formExample --to Aria --confirm formExample
+sudo carlos-ctl start
+```
+
+1. The checks: the table belongs to a historical source, has a primary key, no
+   triggers, partitions or generated columns, passes `CHECK TABLE EXTENDED`, no
+   other session uses the database, and there is space for the copies.
+2. A backup of the table in `/var/lib/carlos-emr/forms-conversion` (root only). It is
+   loaded into a scratch database and compared before anything else happens. It is
+   not made with `mariadb-dump`, which rounds `FLOAT` values and whose file turns an
+   impossible date into a zero date.
+3. A copy with the engine Aria. The row count, `CHECKSUM TABLE`, the definition, the
+   next identifier and a SHA-256 over every column of every row must be equal.
+4. One `RENAME TABLE` gives the copy the name of the table. Both tables are compared
+   again, and any difference puts the original back.
+
+The original stays in the database as `nfold_...`. After you opened records and took a
+backup, `--finish` deletes it; `--revert` puts it back as long as nothing was saved.
+Both need `--confirm` as well. After an interruption run the same command again: it
+continues or starts over, and never changes the original.
+
+### Backup, restore and import
+
+The nightly backup contains the installed forms if the installed `carlos-emr`
+includes them in its file backup. `backup verify` fails when it does not and saved
+records need them. After a restore, `forms status` names every release that a
+restored record needs and that is not installed.
+
+Earlier test versions of CARLOS had native forms before these packages, and their
+records are in the same tables. Their files are not in a generation but in the directory that
+`structured_forms_root` names and in `<that directory>.archive`. `backup verify`
+looks for them there, and does not blame a backup for a release that this host does
+not have. `forms status` counts such records in a note. A form that stands for their
+table opens them through its columns, so they need neither that release nor `--opens`.
+
+`import-o19` and `db-baseline` refuse a database that already holds saved native
+forms: their patient numbers belong to the patients of another database.
 
 ## Phone and fax numbers
 
@@ -248,6 +477,35 @@ there for review.
 
 Imports that already started copying billing generations finish under their
 recorded policy. See the application runbook for those mappings. [Legacy billing filename reconciliation](https://github.com/carlos-emr/carlos/blob/main/docs/o19-import-deb.md#historical-ontario-billing-filenames-beta7)
+
+## What the dry run of an OSCAR 19 import checks
+
+`import-o19 --dry-run` and `o19-preflight` restore the dump and give a
+verdict. From 1.6.0 they also make the checks that a real import makes
+before it copies the first row. Everything that would stop it there is in
+one blocker, `the import would stop before it copies anything`: saved forms
+that CARLOS cannot show in full, words in a column that CARLOS stores as a
+number, numbers and dates outside the range of CARLOS, billing file names
+that are too long, and an `--admin-user` that is already a login of the
+clinic. No `--accept` option clears this blocker. Give the dry run the same
+`--admin-user` and `--role-template` that the import will get.
+
+These checks only read the restored dump and the CARLOS database. They look
+at every number and date column, so the dry run takes longer than before
+1.6.0. It prints a line when it starts a group of checks.
+
+The list of `--accept` options at the end of the dry run is the one that the
+import needs. It includes `no-content-digests` when the clinic sent no
+content digests, and the exit status is then 1 until you add it. The import
+itself also asks for `no-pre-backup` when no backup is configured.
+
+A dry run does not check these four things, because they show only when the
+import writes: consent decisions that need a privacy review, two rows that a
+unique key of CARLOS does not allow side by side, a free provider number for
+the new administrator, and whether the server takes the archive columns of a
+very wide table. It counts the consent records that will certainly need the
+review. The import writes those to a private file and asks for
+`--resume --accept review-consent`.
 
 ## OSCAR 19 text encoding
 
@@ -384,6 +642,105 @@ Restore its pre-import database, document tree and import state, then run a
 fresh assessment and import with the matched packages. The
 [application runbook](https://github.com/carlos-emr/carlos/blob/main/docs/o19-import-deb.md#beta8-package-pair-and-a-beta7-import-already-in-progress)
 has the complete recovery sequence.
+
+### Values that OSCAR 19 left empty
+
+OSCAR 19 has many columns without a stored value (SQL NULL). Where CARLOS needs
+one, the import stores the zero of the type: `0`, an empty text, or a zero date.
+A required timestamp gets the time of the import. CARLOS needs a value in a
+column that it declares NOT NULL, and in the columns that `PRIMITIVE_COLUMNS` in
+the schema manifest lists. In the Ontario schema 1,169 columns of 55 tables get a
+value only because of that list, 1,079 of them in `formRourke2009`.
+
+- A tick box without a value becomes `0`, which means the same: not ticked. That
+  is so in `formRourke2009`, and for `b_creatinine` and `b_acRatioUrine` in
+  `formLabReq07`.
+- `preventions.refused` and `.never` get an empty text. The dashboards compare
+  `refused` with the number 0, so they count such a prevention as given. In
+  OSCAR 19 the same comparison leaves it out.
+
+The report of the import names every such column and the number of its rows under
+"values CARLOS requires, supplied by the server". The tables of the next section
+are an exception: they are copied without any change.
+
+### A BC import that stopped with "Out of sort memory"
+
+carlos-ctl 1.5.5 stops an import of the standard OSCAR 19 tables for BC after
+the copy, in the documents phase (P5), with `ERROR 1038 (HY001): Out of sort
+memory`. MariaDB refuses to sort a table with so many text columns, also when it
+is empty: `formIntakeHx` has 294 columns and `formovulation` 364.
+
+At that point every row is copied and counted. The value checks of P7 are
+still to come, so do not start CARLOS. Update carlos-ctl to 1.6.0, leave
+carlos-emr at its version, and repeat the import command with `--resume`. It
+skips the copy, writes the CSV files and verifies the import. An import
+continues only with the manifests it began with. If a newer carlos-emr brought
+other manifests, restore the pre-import snapshot and start again.
+
+An import that ran with `--accept no-pre-backup` has no snapshot to restore. Set
+the server up again instead: `carlos-ctl destroy-data`, `carlos-ctl db-users`
+and `carlos-ctl db-migrate`, then a new import. An import only starts on a new
+installation, so CARLOS held no records of its own before it. Keep the export of
+the clinic outside `/var/lib/carlos-emr/o19-import`, because `destroy-data`
+deletes that directory.
+
+1.6.0 raises `sort_buffer_size` to 64 MB for the one connection that writes
+these files. The setting of the server is not changed.
+
+### Native form history from OSCAR Galaxy 19
+
+Use the matching CARLOS schema manifest format 8 and carlos-ctl 1.5.5 for
+Rourke 2017, BC-AR 2020 and the optional native Invoice in both Ontario
+and BC. Form packages and their approved catalogue govern display. Import
+uses the ordinary `import-o19` workflow and needs no activation option.
+Older CLI versions refuse format 8. If copying already started under an
+older mapping, finish with that package pair or restore the pre-import
+snapshot and assess the new pair from the beginning.
+
+A dump can omit an entire optional family. If present, include the Rourke
+parent and flag table together, or the BC-AR header and both child tables.
+Staging checks the mapping and destination province. Before copying, the
+importer checks complete columns, compatible types, answer keys, page
+numbers and the patient link for every version.
+Invoice uses the reviewed 21-column profile when the source table is
+present. Where the BC Rourke 2009 source has columns missing from the
+destination, any saved row blocks the copy. Preserve the full source,
+including rows with blank answers, for a compatible profile. The dry run
+reports all of this. A saved form whose patient is not in the source stops the
+import, and no `--accept` option changes that: the root-only
+`form-links-details.txt` in the import workspace names each one with its form,
+form number and patient number, after a dry run too. A person has to decide
+about it.
+
+`form_boolean_value` holds the checkbox answers of several editions. The
+import copies an answer when it names `formRourke2017` exactly, that saved
+form is in the source, and the question has a name. Every other answer is
+archived with all its columns, at `o19_archive.form_boolean_value` and in the
+CARLOS database as `import_archived_form_boolean_value`. OSCAR Pro, for
+example, keeps the answers of Rourke 2020 in the same table. Both programs can
+also leave answers behind when saving a form fails, because they store the
+answers first. CARLOS does not show archived answers. They never stop the
+import and need no `--accept` option: the dry run and the report of the import
+give their number for each form name. P4, P7 and `--cleanup` compare both
+archives with the source, row by row. carlos-ctl 1.5.5 refused such a source.
+
+On resume, an interrupted native copy can reuse a committed table only
+if the saved checkpoint records the start and the source and destination
+match on every row, key and value. Partial copies or conflicting history
+require reconciliation. The importer never clears these tables for retry.
+
+P4 and P7 check original values as well as counts. Blank text, absent
+answers, SQL NULL, zero dates, notes and author timestamps stay distinct.
+Neither `--accept unknown-as-archive` nor content sign-off can clear a
+native form preservation failure. Retain the staged database and inspect
+the table-level report before retrying with a corrected package pair or
+complete source. Do not change the clinical data to pass a check.
+
+If an older import put these tables in the archive, retain the archive and
+source backup. Assess the live rows against the original in isolation.
+Installing this version does not merge a previous archive into a live
+chart. Do not repeat a fresh import over a database with later edits.
+Follow the CARLOS [native form recovery guidance](https://github.com/carlos-emr/carlos/blob/feature/native-forms-2026.08/docs/native-forms/import-validation.md).
 
 ### Attachments absent from an OSCAR 19 backup
 

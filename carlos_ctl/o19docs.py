@@ -19,6 +19,7 @@ tree -- that tree is owned by the service account, and this export is the
 clinic's readable copy of records that became archive-only.
 """
 
+import contextlib
 import csv
 import errno
 import hashlib
@@ -2019,9 +2020,15 @@ def export_archive_csv(query, archive_schema: str, out_dir: str,
         # passes). It no longer has a second job: the read used to be
         # paged, and a total order was what gave every LIMIT/OFFSET
         # window a well-defined slice.
+        order = ", ".join(str(i) for i in range(1, len(cols) * 2 + 1, 2))
+        # The server compares only the first max_sort_length bytes (1 KB) of
+        # a text, and most collations ignore case and accents. A table
+        # without a key can hold rows that are equal so far and still
+        # differ: the digest of the whole row decides their order.
+        with contextlib.suppress(ValueError):  # a type that it cannot render
+            order += ", " + o19digest.row_hash_expr(cols, dict(columns))
         base = "SELECT {0} FROM {1}.{2} ORDER BY {3}".format(
-            select, o19etl.ident(archive_schema), o19etl.ident(table),
-            ", ".join(str(i) for i in range(1, len(cols) * 2 + 1, 2)))
+            select, o19etl.ident(archive_schema), o19etl.ident(table), order)
         path = os.path.join(out_dir, table + ".csv")
         # created with the final mode: the rows are archived clinical data
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
