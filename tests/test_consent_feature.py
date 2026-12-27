@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+from carlos_ctl.o19manifest import SCHEMA_MANIFEST_FORMAT
+
 from .consent_feature import classify, ConsentFeatureError
 
 
@@ -230,10 +232,8 @@ class TestConsentFeature(unittest.TestCase):
                     classify(self.root)
 
     def test_manifest_format_and_kind_must_match_the_actual_schema_contract(self):
-        # Formats 1-8 are all real schema-manifest formats (3 since the OSCAR 19 beta8 line,
-        # 4 since the clinic-wins merges of carlos issue #6479).
         for field, value in (("format", True), ("format", "1"), ("format", 1.0),
-                             ("format", 0), ("format", 9), ("format", None), ("kind", "wrong"),
+                             ("format", 0), ("format", SCHEMA_MANIFEST_FORMAT + 1), ("format", None), ("kind", "wrong"),
                              ("kind", None)):
             with self.subTest(field=field, value=value):
                 self.fixture()
@@ -245,6 +245,14 @@ class TestConsentFeature(unittest.TestCase):
         self.fixture(True, True, True)
         self.change_manifest(lambda model: model.update({"format": 2}))
         self.assertTrue(classify(self.root))
+
+    def test_current_schema_requires_complete_consent_in_both_provinces(self):
+        self.fixture(True, True, True)
+        self.change_manifest(lambda model: model.update({"format": SCHEMA_MANIFEST_FORMAT}))
+        self.assertTrue(classify(self.root))
+        self.change_manifest(lambda model: model["PROFILES"]["bc"]["TABLES"]["Consent"].pop("value_exprs"))
+        with self.assertRaises(ConsentFeatureError):
+            classify(self.root)
 
     def test_missing_or_unreadable_evidence_is_not_absence(self):
         self.fixture()
