@@ -54,6 +54,18 @@ class DirectoryTest(PackageTestCase):
         self.assertEqual((package.stores_in, package.backend), ("oldWalk", "mapped"))
         self.assertEqual(package.directory, f"packages/2minwalk/1.2.3-{package.digest[:12]}")
 
+    def test_original_packages_use_the_v1_reader_and_explicit_unknown_readers_are_refused(self):
+        self.assertEqual(self.load(self.make()).standard, "carlos-modular 1.0.0 (implicit)")
+        for value in (None, {}, {"type": "other", "version": "1.0.0"},
+                      {"type": "carlos-modular", "version": "2.0.0"}):
+            with self.subTest(standard=value):
+                self.refuse(self.make(name="unsupported", manifest={"formStandard": value}), "/formStandard")
+
+    def test_extensions_are_bounded_opaque_strings(self):
+        for value in ({"ftp://example.org/terms": "text"}, {"https://example.org/terms": {}},
+                      {"https://example.org/terms": "x" * 65537}):
+            self.refuse(self.make(name="unsupported", manifest={"extensions": value}), "/extensions")
+
     def test_the_sources_of_an_alternate_presentation_count(self):
         directory = self.make(extra={"assets/bc/storage.json": b'{"format":1,"backend":"continued","source":"bcHistory"}'})
         self.assertEqual(self.load(directory).sources, ("bcHistory",))

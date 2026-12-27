@@ -363,7 +363,14 @@ installs an older release only for its saved records;
 .B \-\-opens
 .I sha256
 states that the release was reviewed to present the records of that earlier
-manifest; and
+manifest.
+.B \-\-print\-correction
+.I sha256
+offers an optional corrected print for an earlier installed release of this
+form. Saved answers, ordinary prints and FHIR export keep their original
+release. Repeat for each earlier manifest and for each new active release.
+The same manifest cannot be used with
+.BR \-\-opens .
 .B \-\-unrevoke
 installs a release that was revoked here.
 .TP

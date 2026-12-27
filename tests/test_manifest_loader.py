@@ -57,6 +57,11 @@ class TestEnvelope(unittest.TestCase):
         self.env.start()
         self.addCleanup(self.env.stop)
 
+    def test_bc_union_format_and_previous_clinical_map_are_supported(self):
+        for version in (8, 9):
+            _write(self.tmp.name, "o19map-schema", format=version)
+            self.assertEqual(o19manifest.load("o19map-schema", include_format=True)["format"], version)
+
     def test_a_good_file_returns_the_data_keys_only(self):
         _write(self.tmp.name, "o19map-props", KEYS={"a": 1})
         data = o19manifest.load("o19map-props")

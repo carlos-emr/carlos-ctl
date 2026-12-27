@@ -3,7 +3,7 @@
 """One native form package: read it from a directory or an archive, check it
 and write a verified copy.
 
-A package is untrusted until the operator approves its digest. Nothing in it is
+The supplied manifest describes the files and their digests. Nothing in it is
 executed or interpreted here apart from strict JSON. An archive is never handed
 to an extractor: this module reads the entries one by one, accepts only the
 names that a package can have and only regular files, and writes them itself
@@ -60,7 +60,15 @@ class Package:
     stores_in: Optional[str]
     backend: str
     size: int
+    standard: str
+    license: str
     files: Dict[str, str] = field(repr=False, compare=False, default_factory=dict)
+
+    def summary(self) -> str:
+        """What the package declares and brings with it, shown before installation."""
+        images = sum(name.lower().endswith((".jpg", ".jpeg", ".png")) for name in self.files)
+        pdfs = sum(name.lower().endswith(".pdf") for name in self.files)
+        return f"{self.standard}  images: {images}  PDFs: {pdfs}  licence: {self.license}"
 
     @property
     def directory(self) -> str:
@@ -91,6 +99,11 @@ def load(directory: str, schemas: formsjson.Schemas, expected: Optional[str] = N
                          f"(sha256 {digest}, approved {expected})")
     manifest = formsjson.parse(manifest_bytes, MANIFEST)
     schemas.check(manifest, "manifest", f"{directory}/{MANIFEST}")
+    # The installed schema recognizes the supported engines. Only a missing
+    # declaration has the historical v1 meaning.
+    standard = manifest.get("formStandard")
+    label = (f"{standard['type']} {standard['version']}" if standard is not None
+             else "carlos-modular 1.0.0 (implicit)")
     listed = manifest["sha256"]
     missing, extra = sorted(listed.keys() - names), sorted(names - listed.keys() - {MANIFEST})
     if missing or extra:
@@ -120,6 +133,7 @@ def load(directory: str, schemas: formsjson.Schemas, expected: Optional[str] = N
             raise FormsError(f"{directory}: the name {name!a} has a character that cannot be shown")
     stores_in = _member(storage, "source", str) or None
     return Package(path=directory, id=manifest["id"], release=manifest["release"], edition=manifest["edition"],
+                   standard=formsjson.printable(label), license=formsjson.printable(manifest["license"]),
                    title=formsjson.printable(manifest["title"]), language=manifest["language"], digest=digest,
                    operations=tuple(sorted(manifest["requires"]["operations"])),
                    sources=sources, addresses=addresses, names=names,

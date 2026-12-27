@@ -1,3 +1,15 @@
+carlos-ctl (1.6.2) resolute; urgency=medium
+
+  * Read format 9 OSCAR 19 schema maps and retain support for older maps.
+    Preserve Rourke 2009 history in Ontario and both BC layouts, including
+    original nulls, zeros and columns absent from earlier visits.
+  * Import active and archived form histories from OSCAR 19 and OSCAR Pro.
+    Preserve archive status and growth standards. Rejoin Rourke 2009 pages,
+    and attach 2017 and 2020 answers to their own edition and visit.
+  * Report package media and support explicitly approved print corrections.
+
+ -- CARLOS EMR Maintainers <michael@maplecreekmedical.ca>  Sun, 27 Dec 2026 05:37:00 +0000
+
 carlos-ctl (1.6.1) resolute; urgency=medium
 
   * Decouple native form root configuration parsing (formsroot.py) from the

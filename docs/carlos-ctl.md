@@ -166,7 +166,7 @@ See [Native forms](#native-forms-1) for how these work together.
 |---|---|
 | `forms status [--json] [--quick]` | The generation in use, every form with its state and number of saved records, historical sources without a form, and everything that is wrong. Exit status 0: in order; 1: a problem; 3: something could not be checked, for example because MariaDB did not answer. `--quick` neither asks CARLOS nor counts historical rows |
 | `forms verify DIR\|ARCHIVE...` | Check packages without installing them. `--grants FILE` also compares a file of reviewed permissions with them |
-| `forms install DIR\|ARCHIVE...` | Install or update forms. Shows the change and asks (`--dry-run`, `--yes`). `--grants FILE`, `--grant-source KEY`, `--grant-setting NAME`, `--grant-address PATH`, `--grant-name NAME`, `--fitting`, `--required`, `--history`, `--opens SHA256`, `--unrevoke` |
+| `forms install DIR\|ARCHIVE...` | Install or update forms. Shows the change and asks (`--dry-run`, `--yes`). `--grants FILE`, `--grant-source KEY`, `--grant-setting NAME`, `--grant-address PATH`, `--grant-name NAME`, `--fitting`, `--required`, `--history`, `--opens SHA256`, `--print-correction SHA256`, `--unrevoke` |
 | `forms remove ID` | Stop new records of a form. Saved records stay readable, unless `--revoke` is given. `--release`, `--allow-required` |
 | `forms rollback [GENERATION]` | Go back to the previous generation, or to the one named |
 | `forms list-generations [--json]` | The generations on this host |
@@ -204,7 +204,11 @@ transport, exact delegation scope, lifecycle, compatibility and completion rules
 
 ## Native forms
 
-A native form is a package of data files: questions, layout, rules and texts.
+A native form package carries the FHIR R4 Questionnaire, its layout, rules,
+translations, images and PDF templates. No media needs to be installed in
+CARLOS beforehand. A clinic can install a new unsigned package without an
+external catalogue or a list of expected digests. The installer checks the files
+against the supplied manifest. The manifest digest identifies that exact release.
 CARLOS reads the packages; `carlos-ctl` decides which ones are there. A package
 contains no code that runs, and it cannot give itself access to anything. The
 operator sees what it asks for, and decides.
@@ -237,6 +241,12 @@ sudo carlos-ctl forms install ./my-form-1.2.0.zip
 
 - A package is a directory, a zip or a tar archive. Links, unlisted files, wrong
   digests, paths that lead out of the package and oversized archives are refused.
+- The installer shows the declared form standard, counts of images and PDFs,
+  and the licence. A v1 package without `formStandard` uses the original
+  `carlos-modular` reader at version `1.0.0`. The installed CARLOS schema
+  determines which declarations it accepts. Optional manifest `extensions`
+  stay with the package. Their identifiers are never fetched and their contents
+  confer no permissions.
 - The plan shows what the package may do. In an update, `(NEW)` marks what the
   release before it could not do.
 - Four things are never given silently. Without a permission the command stops,
@@ -267,8 +277,36 @@ sudo carlos-ctl forms install ./my-form-1.2.0.zip
   with exactly that release. It is dropped by a later install, when no saved
   record or draft refers to it and the generation has been in use for a day.
   Without an answer from MariaDB nothing is dropped.
-- `--opens SHA256` states that the new release was reviewed for the records of an
-  earlier manifest. It has to be repeated for each later release.
+- `--opens SHA256` states that the new release was reviewed for records saved
+  with an earlier manifest. It can change how clinicians open, edit and
+  print those records. Repeat the review for each later release. FHIR export of an existing
+  versioned response still requires the release that recorded it.
+
+### Offering a corrected print of an earlier record
+
+If a report clips a saved answer, an operator can install a fixed report and
+offer a corrected copy alongside the original. CARLOS renders the PDF when
+the clinician chooses **Print corrected copy**. This cannot recover a value
+that was never saved.
+Find the earlier release of the same form in `forms status --json` and use its full
+`manifest` value. The example assumes `OLD_MANIFEST` contains those 64 hex digits.
+
+```bash
+sudo carlos-ctl forms install ./my-form-1.2.1.zip --print-correction "$OLD_MANIFEST" --dry-run
+sudo carlos-ctl forms install ./my-form-1.2.1.zip --print-correction "$OLD_MANIFEST"
+```
+
+Install one active package at a time for this option. Repeat `--print-correction`
+for each earlier installed release that needs the fix. CARLOS checks compatibility
+before activating the change. A corrected print leaves saved answers, normal
+printing and FHIR export with their original release. The same earlier manifest
+cannot also be listed under `--opens`.
+
+The option only applies to the active release you chose. A subsequent release
+needs an explicit decision again. Revoking or dropping the original release also
+removes its corrected print. `forms status` shows the mappings in effect.
+
+### Removing and restoring releases
 
 `forms remove` stops new records. `forms remove --revoke` also stops opening the
 records of that release, and a rollback does not undo that; `--unrevoke` does.
@@ -648,12 +686,13 @@ has the complete recovery sequence.
 OSCAR 19 has many columns without a stored value (SQL NULL). Where CARLOS needs
 one, the import stores the zero of the type: `0`, an empty text, or a zero date.
 A required timestamp gets the time of the import. CARLOS needs a value in a
-column that it declares NOT NULL, and in the columns that `PRIMITIVE_COLUMNS` in
-the schema manifest lists. In the Ontario schema 1,169 columns of 55 tables get a
-value only because of that list, 1,079 of them in `formRourke2009`.
+column that it declares NOT NULL. Generic transfers also supply values for
+Java primitive fields listed in `PRIMITIVE_COLUMNS`. Verbatim form transfers
+preserve SQL NULL, including the Ontario and BC `formRourke2009` histories
+with schema map format 9. The importer also checks for invented values when
+it resumes an interrupted copy.
 
-- A tick box without a value becomes `0`, which means the same: not ticked. That
-  is so in `formRourke2009`, and for `b_creatinine` and `b_acRatioUrine` in
+- Legacy generic transfers can replace empty checkbox fields with `0`. This affects `b_creatinine` and `b_acRatioUrine` in
   `formLabReq07`.
 - `preventions.refused` and `.never` get an empty text. The dashboards compare
   `refused` with the number 0, so they count such a prevention as given. In
@@ -689,9 +728,10 @@ these files. The setting of the server is not changed.
 
 ### Native form history from OSCAR Galaxy 19
 
-Use the matching CARLOS schema manifest format 8 and carlos-ctl 1.5.5 for
-Rourke 2017, BC-AR 2020 and the optional native Invoice in both Ontario
-and BC. Form packages and their approved catalogue govern display. Import
+Use CARLOS schema map format 9 with carlos-ctl 1.6.2 or later. This adds
+verbatim Rourke 2009 history in Ontario and BC to the format 8 coverage of
+Rourke 2017, BC-AR 2020 and the optional native Invoice.
+Form packages and their approved catalogue govern display. Import
 uses the ordinary `import-o19` workflow and needs no activation option.
 Older CLI versions refuse format 8. If copying already started under an
 older mapping, finish with that package pair or restore the pre-import
@@ -703,26 +743,62 @@ Staging checks the mapping and destination province. Before copying, the
 importer checks complete columns, compatible types, answer keys, page
 numbers and the patient link for every version.
 Invoice uses the reviewed 21-column profile when the source table is
-present. Where the BC Rourke 2009 source has columns missing from the
-destination, any saved row blocks the copy. Preserve the full source,
-including rows with blank answers, for a compatible profile. The dry run
-reports all of this. A saved form whose patient is not in the source stops the
+present.
+
+With schema map format 9, the BC Rourke 2009 destination contains 1,515
+columns. The two source editions have 813 and 1,227 columns, including
+525 in common. A stored zero stays zero. A missing column leaves a NULL,
+even if the original Java model expects a primitive value. The importer
+checks the columns that were present and verifies that no new answer was
+invented for those that were absent. Preserve the full source if a saved
+row cannot be represented on the destination. Review any locally modified
+table separately before proceeding.
+
+After transfer apply the reviewed inventory and keep the history frozen.
+Use the Rourke 2009 package at 3.0.2 to inspect the earlier BC codes.
+The 288 earlier fields retain their original identifiers and values.
+The clinical editor never converts them into contemporary choices.
+
+The dry run checks patient ownership. A saved form whose patient is not in the source stops the
 import, and no `--accept` option changes that: the root-only
 `form-links-details.txt` in the import workspace names each one with its form,
 form number and patient number, after a dry run too. A person has to decide
 about it.
 
-`form_boolean_value` holds the checkbox answers of several editions. The
-import copies an answer when it names `formRourke2017` exactly, that saved
-form is in the source, and the question has a name. Every other answer is
-archived with all its columns, at `o19_archive.form_boolean_value` and in the
-CARLOS database as `import_archived_form_boolean_value`. OSCAR Pro, for
-example, keeps the answers of Rourke 2020 in the same table. Both programs can
-also leave answers behind when saving a form fails, because they store the
-answers first. CARLOS does not show archived answers. They never stop the
-import and need no `--accept` option: the dry run and the report of the import
-give their number for each form name. P4, P7 and `--cleanup` compare both
-archives with the source, row by row. carlos-ctl 1.5.5 refused such a source.
+**Archived chart forms in OSCAR Pro and OSCAR 19.** When a supported
+chart parent carries `archived`, the importer stores a complete copy of
+the original table in `o19_archive` under its original name. Only records
+explicitly marked `0` enter the active chart. Records marked `1` remain
+in the archive. A NULL or unrecognized status stops the import. On
+`formGrowth0_36` with `chart_type`, only active WHO records enter the
+chart. CDC plots remain in the original archive because the chart
+standards differ. An unknown chart type stops the import.
+
+For the reviewed OSCAR Pro layout, stage the five original Rourke 2009
+tables, including all four pages. The joined view is unnecessary.
+An orphan page or conflicting visit number stops the import. The active
+chart receives the named columns from each page. Missing pages leave NULLs.
+The original tables and the complete 2020 parent are retained under their
+original names in `o19_archive`. Review the list before acknowledging
+`unknown-as-archive` for vendor tables. Active formRourke2020 visits also
+populate the native clinical table. The importer checks its 162 source
+fields, their patient links and the additional destination fields.
+
+Back up `o19_archive` separately and retain the full original dump. The
+standard application backup does not dump this database. Restrict access as for the
+original clinical database. It includes active and archived revisions,
+with the original chart IDs, dates, blank answers and extra columns.
+The copy reserves form IDs above the highest source ID for subsequent
+visits. The importer compares the original definitions, rows and values
+before copying active visits, during verification and before cleanup.
+An interrupted copy can reuse verified originals. If verification fails,
+keep the source, archive and active copies for reconciliation.
+
+`form_boolean_value` shares its checkbox keys across editions. Match a
+saved visit by its exact form name and ID. An unmatched flag cannot
+belong to a later visit just because its numeric ID is the same. The
+importer preserves unmatched answers in `o19_archive.form_boolean_value`
+and `import_archived_form_boolean_value` for review.
 
 On resume, an interrupted native copy can reuse a committed table only
 if the saved checkpoint records the start and the source and destination

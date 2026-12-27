@@ -329,6 +329,51 @@ class TestO19Compatibility(unittest.TestCase):
         self.said = [call.args[0] for call in said.call_args_list]
         return report
 
+    def test_rourke_2009_keeps_nulls_and_detects_answers_absent_from_the_bc_source(self):
+        table = o19forms.R2009
+        entry = o19import.o19map_schema.PROFILES["bc"]["TABLES"][table]
+        common, bc, absent = "p1_2ndhandsmoke", "p1_stoolUrine1wNo", "p1_stoolUrine1wNotDiscussed"
+        # Exercise the complete BC destination map with a small source. Only
+        # the header and two flags carry data, all other answers must stay NULL.
+        header = ("ID INT PRIMARY KEY, demographic_no INT, provider_no VARCHAR(6), "
+                  "formCreated DATE, formEdited DATETIME")
+        for db in (self.src, self.dst):
+            self.q(f"CREATE TABLE {db}.demographic (demographic_no INT PRIMARY KEY); "
+                   f"INSERT INTO {db}.demographic VALUES (42)")
+        flags = ", ".join(f"`{name}` TINYINT(1)" for name in entry["cols"][5:])
+        self.q(f"CREATE TABLE {self.src}.{table} ({header}, {common} TINYINT(1), {bc} TINYINT(1)); "
+               f"CREATE TABLE {self.dst}.{table} ({header}, {flags}) ENGINE=MyISAM; "
+               f"INSERT INTO {self.src}.{table} (ID, demographic_no, {common}, {bc}) VALUES "
+               "(1,42,NULL,7), (2,42,0,1), (3,42,1,0), (4,42,7,NULL)")
+        src = o19etl.introspect_columns(self.q, self.src)
+        dst = o19etl.introspect_columns(self.q, self.dst)
+        self.assertTrue(dst[table][common]["primitive"])
+        self.assertTrue(dst[table][absent]["primitive"])
+        checks = src, dst, {table: entry}, "bc"
+        self.assertEqual(o19forms.precheck(self.q, self.src, *checks), [])
+        effective, _ = o19etl.effective_entry(table, entry, src[table])
+        self.q(o19etl.copy_statement(table, effective, self.src, self.dst, dst[table]))
+        self.assertEqual(self.q(f"SELECT {common}, {bc}, {absent} FROM {self.dst}.{table} ORDER BY ID"),
+                         [["NULL", "7", "NULL"], ["0", "1", "NULL"],
+                          ["1", "0", "NULL"], ["7", "NULL", "NULL"]])
+
+        def committed():
+            return o19forms.committed_copy(self.q, self.src, self.dst, table, src[table],
+                                           started=True, destination=dst[table])
+
+        self.assertTrue(committed())
+        self.assertEqual(o19forms.verify(self.q, self.src, self.dst, *checks),
+                         ([table + ": all native form values match"], []))
+        for field, reason in ((common, "missing or changed"), (absent, "absent from the source")):
+            with self.subTest(field=field):
+                self.q(f"UPDATE {self.dst}.{table} SET {field}=0 WHERE ID=1")
+                with self.assertRaises(ValueError):
+                    committed()
+                ok, bad = o19forms.verify(self.q, self.src, self.dst, *checks)
+                self.assertEqual(ok, [])
+                self.assertIn(reason, bad[0])
+                self.q(f"UPDATE {self.dst}.{table} SET {field}=NULL WHERE ID=1")
+
     def test_a_dry_run_names_what_would_stop_the_copy(self):
         # The database of OSCAR 19 for BC creates another edition of this form. A clinic with saved
         # records must learn it from the dry run, not on the day of the change-over.
@@ -779,6 +824,34 @@ class TestO19Compatibility(unittest.TestCase):
         self.assertIsNotNone(refusal)
         self.assertIn("1265", refusal)
         self.assertNotIn("1287", refusal)
+
+    def test_only_an_empty_wide_pro_chart_definition_may_report_row_capacity(self):
+        if int(self.q("SELECT @@innodb_page_size")[0][0]) not in (16384, 32768):
+            self.skipTest("tests the 16 KiB and 32 KiB CARLOS profiles")
+        columns = ", ".join(f"`note{i}` varchar(200) DEFAULT NULL" for i in range(100))
+
+        def restore(table, value):
+            path = Path(self.temp.name) / (table + ".sql")
+            path.write_text("SET SESSION innodb_strict_mode=0;\n"
+                            f"CREATE TABLE `{table}` (\n  `ID` int NOT NULL, {columns},\n"
+                            "  `archived` tinyint(1) NOT NULL DEFAULT 0, PRIMARY KEY (`ID`)\n"
+                            ") ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci;\n"
+                            f"INSERT INTO `{table}` (ID, note1, archived) VALUES (1, 'first', {value});\n"
+                            "-- Dump completed\n")
+            diagnostics = path.with_suffix(".log")
+            argv = self.base + list(o19import.CLIENT_COMMON_ARGS) + [
+                "--init-command=" + o19import.staging_init_command(10), self.src]
+            left, right, _, refusal = o19import._stream_dump(
+                ["cat", str(path)], argv, diagnostics_path=str(diagnostics))
+            self.assertEqual((left, right), (0, 0))
+            self.assertIn("139", o19import.sql_warning_codes(diagnostics.read_text()))
+            return refusal
+
+        self.assertIsNone(restore("formPalliativeCare", 1))
+        self.assertEqual(self.q(f"SELECT ID,note1,archived FROM {self.src}.formPalliativeCare"),
+                         [["1", "first", "1"]])
+        self.assertIn("139", restore("someOtherTable", 1))
+        self.assertIn("1264", restore("formRourke", 999))
 
     def test_staging_preserves_zero_auto_increment_keys_with_or_without_a_mode_header(self):
         headers = ("", "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;\n")
