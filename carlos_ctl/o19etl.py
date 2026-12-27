@@ -37,7 +37,7 @@ import time
 from contextlib import nullcontext
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
-from . import o19billing, o19debug, o19digest, o19forms, o19map_schema, o19_preflight, schema_contract
+from . import o19billing, o19chart, o19debug, o19digest, o19forms, o19map_schema, o19_preflight, schema_contract
 from .util import sql_escape, warn
 
 # Version 7 requires consent approval before copy and explicit administrative role grants.
@@ -2753,6 +2753,7 @@ def unknown_columns(entry: dict, src_cols: Dict[str, dict]) -> List[str]:
              for c in entry.get("cols", [])}
     known.update(c.lower() for c in entry.get("dropped", {}))
     known.update(s.lower() for s, _c in adaptive_columns(entry, src_cols))
+    known.update(c.lower() for c in entry.get(o19chart.HISTORY, ()))
     return sorted(c for c in src_cols if c.lower() not in known)
 
 
@@ -3893,6 +3894,7 @@ def effective_entry(table: str, entry: dict,
     # Early O19 issued access tokens with lifetime -1 before ServiceClient
     # acquired its configurable lifetime column. Restore THAT behavior only for
     # an absent column; a present NULL/zero/positive value must not be rewritten.
+    entry = o19chart.fit(table, entry, src_cols)
     legacy_lifetime = (table == "ServiceClient" and "lifetime" in entry.get("cols", [])
                        and "lifetime" not in {c.lower() for c in src_cols})
     if legacy_lifetime:
@@ -4277,6 +4279,9 @@ def etl_precheck_problems(ctx, plain, query, src_schema: str,
             problems.append("The saved forms with these links are named, with form number and patient number, in "
                             + path + ". A person has to decide about each of them before a new export: a form "
                             "is not imported without its patient, and no --accept option changes this")
+    from . import o19editions, o19split
+    problems.extend(o19editions.precheck(plain, src, src_info, dst_info, o19map_schema.TABLES))
+    problems.extend(o19split.precheck(plain, src, ctx.get("target_db"), src_info, dst_info))
     for table in o19forms.KEYS:
         if repairs.get(table):
             problems.append(table + ": native form history cannot be rewritten by charset repair")
@@ -4910,7 +4915,7 @@ def etl_other_answers(run: 'EtlRun', table: str, copied: str, tstate: dict) -> N
     """Archive the answers that the copy leaves out, before the copy (o19forms.copied_rows)."""
     if "archived_rows" in tstate:
         return
-    others = o19forms.other_answers(run.plain, run.src, o19map_schema.TABLES)
+    others = o19forms.other_answers(run.plain, run.src, o19map_schema.TABLES, run.src_info)
     if others:
         for sql in preserve_statements(table, run.src, run.arch, run.dst, "NOT " + copied):
             run.query(sql)
@@ -4950,11 +4955,19 @@ def etl_copy_table(run: 'EtlRun', table: str, entry: dict, tstate: dict,
         return o19debug.operation(diagnostics, "P4", name, context if fields is None else fields,
                                   entry.get("chunk_by"), window, tstate.get("done_through"), scope=scope)
 
-    if entry.get("native_form") == o19forms.RULE:
-        # Precheck admits only an unfiltered, single-statement native copy.
+    chart = o19chart.HISTORY in entry
+    if chart:
+        with operation("preserve original chart before active copy", fields=source, scope="whole table"):
+            if o19chart.capture(run, table, entry, tstate, dcols, repaired):
+                tstate["done"] = True
+                save_progress(state_dir, progress)
+                counts["copy"] += 1
+                return
+    elif entry.get("native_form") == o19forms.RULE:
+        # Precheck admits only a single-statement native copy.
         # Never use the generic retry DELETE for clinical histories.
         copied = o19forms.copied_rows(table, entry, src)
-        if copied:
+        if copied and table == o19forms.ROURKE[1]:
             with operation("archive answers outside the copy", fields=source, scope="whole table"):
                 etl_other_answers(run, table, copied, tstate)
         if not tstate.get("done"):
@@ -4975,6 +4988,9 @@ def etl_copy_table(run: 'EtlRun', table: str, entry: dict, tstate: dict,
             run.copy_primary_keys = primary_key_columns(plain, dst)
     key = run.copy_primary_keys.get(table) or []
     pairable = bool(key) and all(column in entry["cols"] and column in dcols for column in key)
+    if chart and (not pairable or [col.lower() for col in key] != ["id"] or entry.get("chunk_by")
+                  or table in seed_group or entry.get("replace_seed")):
+        raise QueryError(f"{table}: chart import requires one unseeded ID-keyed copy")
     if entry.get(o19billing.GENERATION_FILES) and (not pairable or key != ["id"]):
         raise QueryError(table + ": file-backed billing generations require the primary key id")
     if (not pairable and not entry.get("replace_seed")
@@ -5075,7 +5091,8 @@ def etl_copy_table(run: 'EtlRun', table: str, entry: dict, tstate: dict,
                 with operation("clear replaceable target rows", fields=target):
                     query(seed_group_retry_delete(
                         table, dst, admin_user, admin_pn or "", dcols))
-            elif entry.get("native_form") != o19forms.RULE and (entry.get("replace_seed") or tstate.get("started")):
+            elif not chart and entry.get("native_form") != o19forms.RULE and (
+                    entry.get("replace_seed") or tstate.get("started")):
                 with operation("clear replaceable target rows", fields=target, scope="whole table"):
                     query("DELETE FROM `{0}`.`{1}`".format(dst, table))
             tstate["started"] = True
@@ -5537,7 +5554,7 @@ def fitted_entries(src_info, dst_info, protect_residuals: bool = True):
         if entry["class"] in ("copy", "merge") and table in src_info:
             adjusted, notes = effective_entry(table, entry,
                                               src_info[table], src_tables, protect_residuals)
-            effective[table] = adjusted
+            effective[table] = o19forms.with_parents(table, adjusted, src_info)
             patch_notes.extend(notes)
             adaptive_lines.extend(adaptive_report_lines(table, entry, src_info[table]))
             drift_lines.extend(adaptive_drift_lines(table, adjusted,
@@ -5886,6 +5903,10 @@ def run_etl(ctx, make_password_hash: Callable[[], Tuple[str, str, str]]):
                    len(absent_tables)) + "\n  ".join(absent_tables))
 
     etl_unknown_tables(run)
+    # The source-only tables have been fully captured. Project active visits only.
+    from . import o19editions, o19split
+    for projection in (o19editions, o19split):
+        projection.copy(query, src, dst, src_info, dst_info)
     report_etl_findings(run)
 
     # -- roles, privileges and CARLOS-required rows (M8) -------------------
@@ -6417,6 +6438,7 @@ def value_check_entry(table: str, entry: dict,
     write."""
     entry, _notes = effective_entry(table, entry, src_info[table],
                                     src_tables, protect_charset_residuals)
+    entry = o19forms.with_parents(table, entry, src_info)
     # the same fold P4 applies before it writes (etl_archived_columns).
     # Without it the `import_archived_` columns are invisible here:
     # the copy check would silently not verify requirement B's column
@@ -7386,8 +7408,9 @@ def other_answers_parity(plain_query, src_schema: str, dst_schema: str,
     """(ok_lines, mismatch_lines): both archives hold exactly the answers that the copy
     left out (`etl_other_answers`), compared row by row and value by value."""
     table = o19forms.ROURKE[1]
-    copied = o19forms.copied_rows(table, o19map_schema.TABLES.get(table, {}), src_schema)
-    if copied is None or not set(o19forms.ROURKE) <= set(src_info):
+    entry = o19forms.with_parents(table, o19map_schema.TABLES.get(table, {}), src_info)
+    copied = o19forms.copied_rows(table, entry, src_schema)
+    if copied is None or table not in src_info or not ({o19forms.ROURKE[0], o19forms.R2020} & set(src_info)):
         return [], []
     others = "NOT " + copied
     expected = int(plain_query("SELECT COUNT(*) FROM `{0}`.`{1}` s WHERE {2}".format(
@@ -7498,6 +7521,9 @@ def archived_column_parity(plain_query, src_schema: str, dst_schema: str,
                 src_sql += " AND NOT ({0})".format(predicate)
             if table in billing_generations:
                 src_sql += " AND " + o19billing.retained_predicate(table, archive_schema)
+            selected = o19chart.active(o19chart.fit(table, o19map_schema.TABLES.get(table, {}), src_info[table]))
+            if selected:
+                src_sql += " AND " + selected
             src_n = int(plain_query(src_sql)[0][0])
             surplus = twin_surplus(plain_query, table, source, src_sql,
                                    src_schema, archive_schema,
@@ -7619,6 +7645,7 @@ def row_parity(plain_query, src_schema: str, dst_schema: str,
         if entry["class"] in ("copy", "merge") and table in src_info:
             entry, _notes = effective_entry(table, entry, src_info[table],
                                             src_tables)
+            entry = o19forms.with_parents(table, entry, src_info)
         if entry.get("fk_remap"):
             # the copy dropped remaps whose parent is absent from this
             # dump, so no id map exists for them: the parity join must
@@ -7682,7 +7709,8 @@ def row_parity(plain_query, src_schema: str, dst_schema: str,
             expected = int(plain_query("SELECT COUNT(*) FROM `{0}`.`{1}` s WHERE {2}".format(
                 src_schema, table, copied))[0][0])
             if expected != src_n:
-                note = " ({0} other answer(s) archived)".format(src_n - expected)
+                what = "chart revision(s)" if o19chart.HISTORY in entry else "other answer(s)"
+                note = " ({0} {1} archived)".format(src_n - expected, what)
         if admin_user and admin_provider_no:
             sql = admin_row_count_sql(table, dst_schema, admin_user,
                                       admin_provider_no)

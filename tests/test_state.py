@@ -2692,6 +2692,41 @@ class TestRowParityComposition(unittest.TestCase):
         self.assertEqual(bad, [])
         self.assertTrue(any("ACKNOWLEDGED" in line for line in ok), ok)
 
+    def test_sign_off_cannot_waive_changed_pro_rourke_originals_or_twins(self):
+        from carlos_ctl import o19editions, o19split
+
+        # Simulate a clean clinical projection but changed archived revisions
+        # with the right counts. An unrelated vendor finding stays waivable.
+        clinical = (o19editions.F20, *o19split.PARTS)
+        tables = (*clinical, "vendor_extra")
+        twins = [o19etl.archived_table(t) for t in tables]
+        source = dict.fromkeys(tables, 2)
+        homes = dict.fromkeys(twins, 2)
+        query = self.db(
+            staging=source, archive=source, live=homes,
+            columns={"o19_import": dict.fromkeys(tables, ["ID", "answer"]),
+                     "o19_archive": dict.fromkeys(tables, ["ID", "answer"]),
+                     "carlos": dict.fromkeys(twins, ["ID", "answer"])},
+            content={**{("o19_archive", t): 3 for t in tables},
+                     **{("carlos", t): 4 for t in twins}})
+        ctx = self.ctx(query)
+        ctx["accepted"] = ["content-migration"]
+        with mock.patch.object(o19import.o19forms, "verify", return_value=([], [])), \
+                mock.patch.object(o19editions, "verify", return_value=[]), \
+                mock.patch.object(o19split, "verify", return_value=[]), \
+                contextlib.redirect_stderr(io.StringIO()):
+            for phase in ("P4", "P7"):
+                with self.subTest(phase=phase):
+                    ok, bad = o19import._row_parity(ctx, phase=phase)
+                    self.assertEqual(len(bad), 2 * len(clinical), bad)
+                    for table in clinical:
+                        self.assertTrue(any("o19_archive." + table in line for line in bad))
+                        twin = "carlos." + o19etl.archived_table(table)
+                        self.assertTrue(any(twin in line for line in bad))
+                    accepted = [line for line in ok if "ACKNOWLEDGED" in line]
+                    self.assertEqual(len(accepted), 2)
+                    self.assertTrue(all("vendor_extra" in line for line in accepted))
+
     MERGE_TABLE = next(t for t, e in sorted(o19map_schema.TABLES.items())
                        if e["class"] == "merge"
                        and t not in o19etl.POST_ETL_REWRITTEN)
@@ -3657,6 +3692,7 @@ class TestTheImportReport(unittest.TestCase):
         text = o19report.render_text(self.build())
         self.assertIn("NEXT STEPS", text)
         self.assertIn("carlos-ctl backup full", text)
+        self.assertIn("o19_archive separately", text)
         self.assertIn("--cleanup", text)
 
     def test_the_verdict_carries_an_acknowledged_mismatch(self):
@@ -3700,6 +3736,8 @@ class TestTheImportReport(unittest.TestCase):
         self.assertIn("do NOT apply the properties fragment", text)
         self.assertIn("--resume", text)
         self.assertNotIn("carlos-ctl backup full", text)
+        self.assertIn("snapshot IDs", text)
+        self.assertNotIn("restic restore latest", text)
         self.assertNotIn("then `carlos-ctl import-o19 --cleanup`", text)
 
     def test_a_passing_report_still_gives_the_go_live_list(self):

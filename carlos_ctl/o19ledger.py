@@ -35,7 +35,7 @@ ledger cannot describe a plan the ETL does not run.
 
 from typing import Dict, Iterable, List, Optional
 
-from . import o19debug, o19etl, o19map_schema
+from . import o19chart, o19debug, o19etl, o19map_schema
 
 FORMAT = 1
 KIND = "o19-adaptation-ledger"
@@ -135,6 +135,10 @@ def _table_columns(table: str, entry: dict, src_cols: Dict[str, dict],
                if d["refusal"] is not None}
     held = {c.lower(): r for c, r in (entry.get("held") or {}).items()}
     for col in o19etl.unknown_columns(entry, src_cols):
+        if col in effective.get(o19chart.HISTORY, ()):
+            rows.append({"column": col, "decision": "archived", "preserved_as": f"{archive}.{table}",
+                         "reason": "full original chart history retained separately from active visits"})
+            continue
         if col.lower() in taken:
             continue
         where = _preserved_as(table, entry, col, "__unknown_cols", archive)

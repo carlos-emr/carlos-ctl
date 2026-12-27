@@ -765,33 +765,40 @@ import, and no `--accept` option changes that: the root-only
 form number and patient number, after a dry run too. A person has to decide
 about it.
 
-**OSCAR Pro and other source variants.** Stop if preflight reports
-unsupported chart form history. The split OSCAR Pro Rourke 2009 layout needs
-a separate migration that reconciles `formRourke2009_base` and
-`formRourke2009_page1` through `formRourke2009_page4` by ID. Rows in any one
-of those tables stop this import, even without the corresponding view or
-parent. This importer also cannot put a saved `formRourke2020` revision and
-its checkbox answers together in the live chart. It also cannot preserve the
-CDC or WHO chart selection in a populated `formGrowth0_36` with
-`chart_type`, or the visibility of a mapped chart form with a nonzero or
-NULL `archived` status. Even an explicit zero on every record does not
-establish schema compatibility. For example, the OSCAR Pro Rourke 2017 table
-has an additional status column and the shared answer table can have a
-different key collation. Keep a complete copy of the original database. Do
-not delete those columns or rows to pass preflight. No archive sign-off
-clears these checks.
+**Archived chart forms in OSCAR Pro and OSCAR 19.** When a supported
+chart parent carries `archived`, the importer stores a complete copy of
+the original table in `o19_archive` under its original name. Only records
+explicitly marked `0` enter the active chart. Records marked `1` remain
+in the archive. A NULL or unrecognized status stops the import. On
+`formGrowth0_36` with `chart_type`, only active WHO records enter the
+chart. CDC plots remain in the original archive because the chart
+standards differ. An unknown chart type stops the import.
 
-`form_boolean_value` holds the checkbox answers of several editions. The
-import copies an answer when it names `formRourke2017` exactly, that saved
-form is in the source, and the question has a name. Every other answer is
-archived with all its columns, once the history checks pass, at
-`o19_archive.form_boolean_value` and in the CARLOS database as
-`import_archived_form_boolean_value`. For example, a failed save may leave
-checkbox answers without a parent. With no saved 2020 parent, the 2020 flags
-stay in the archives even when a saved 2017 form has the same ID. CARLOS
-does not show these answers. The dry run and the import report give their
-number for each form name. P4, P7 and `--cleanup` compare both archives with
-the source, row by row. carlos-ctl 1.5.5 refused such a source.
+For the reviewed OSCAR Pro layout, stage the five original Rourke 2009
+tables, including all four pages. The joined view is unnecessary.
+An orphan page or conflicting visit number stops the import. The active
+chart receives the named columns from each page. Missing pages leave NULLs.
+The original tables and the complete 2020 parent are retained under their
+original names in `o19_archive`. Review the list before acknowledging
+`unknown-as-archive` for vendor tables. Active formRourke2020 visits also
+populate the native clinical table. The importer checks its 162 source
+fields, their patient links and the additional destination fields.
+
+Back up `o19_archive` separately and retain the full original dump. The
+standard application backup does not dump this database. Restrict access as for the
+original clinical database. It includes active and archived revisions,
+with the original chart IDs, dates, blank answers and extra columns.
+The copy reserves form IDs above the highest source ID for subsequent
+visits. The importer compares the original definitions, rows and values
+before copying active visits, during verification and before cleanup.
+An interrupted copy can reuse verified originals. If verification fails,
+keep the source, archive and active copies for reconciliation.
+
+`form_boolean_value` shares its checkbox keys across editions. Match a
+saved visit by its exact form name and ID. An unmatched flag cannot
+belong to a later visit just because its numeric ID is the same. The
+importer preserves unmatched answers in `o19_archive.form_boolean_value`
+and `import_archived_form_boolean_value` for review.
 
 On resume, an interrupted native copy can reuse a committed table only
 if the saved checkpoint records the start and the source and destination

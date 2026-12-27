@@ -167,35 +167,119 @@ class TestNativeFormsMariaDB(unittest.TestCase):
                       self.verify(province), o19etl.other_answers_parity(self.plain, self.src, self.dst, self.arch, self.source))
         return [line for ok, _ in checks for line in ok], [line for _, bad in checks for line in bad]
 
-    def test_unsupported_pro_histories_stop_copy_and_verification_before_archiving(self):
+    def test_two_rourke_editions_and_archived_flags_never_cross_visit_boundaries(self):
+        from carlos_ctl import o19chart, o19editions
         self.prepare(ROURKE)
         self.seed_rourke()
-        # An existing 2017 form with the same ID cannot own a 2020 flag.
-        self.writer(f"INSERT INTO {self.src}.form_boolean_value VALUES ('formRourke2020',101,'a',1)")
-        tables = ("formrourke2020", "formRourke2009_base", "FORMROURKE2009_PAGE3", "formGrowth0_36")
-        for table in tables:
-            self.plain(f"CREATE TABLE {self.src}.{table} (ID INT PRIMARY KEY, Chart_Type VARCHAR(3))")
-        self.plain(f"CREATE TABLE {self.src}.form2minwalk (ID INT PRIMARY KEY, Demographic_No INT, "
-                   "FormCreated DATE, formEdited TIMESTAMP, Archived TINYINT(1))")
-        self.rules["form2MinWalk"] = {"class": "copy", "cols": ["ID", "demographic_no", "formCreated", "formEdited"]}
-        source = o19etl.introspect_columns(self.plain, self.src)
-        for table, value in [(t, "'WHO'") for t in tables] + [("formGrowth0_36", "'CDC'")]:
-            with self.subTest(table=table, value=value):
-                self.plain(f"INSERT INTO {self.src}.{table} VALUES (101,{value})")
-                for province in ("on", "bc"):
-                    checks = source, self.target, self.rules, province
-                    problems = o19forms.precheck(self.plain, self.src, *checks)
-                    self.assertIn(table.lower(), problems[0].lower())
-                    self.assertEqual(o19forms.verify(self.plain, self.src, self.dst, *checks), ([], problems))
-                self.plain(f"DELETE FROM {self.src}.{table}")
-        for value in ("1", "7", "NULL", "0"):
-            with self.subTest(archived=value):
-                self.plain(f"INSERT INTO {self.src}.form2minwalk (ID, Archived) VALUES (1,{value})")
-                problems = o19forms.precheck(self.plain, self.src, source, self.target, self.rules, "on")
-                self.assertEqual(bool(problems), value != "0", problems)
-                self.plain(f"DELETE FROM {self.src}.form2minwalk")
-        self.assertFalse(self.raw(self.dst, ROURKE[1]))
-        self.assertFalse(self.plain(f"SHOW TABLES FROM {self.arch}"))
+        original, flags = ROURKE
+        later = o19editions.F20
+        self.plain(f"""
+            ALTER TABLE {self.src}.{original} ADD archived TINYINT(1) NOT NULL DEFAULT 0;
+            ALTER TABLE {self.src}.{original} CONVERT TO CHARACTER SET latin1;
+            ALTER TABLE {self.src}.{flags} CONVERT TO CHARACTER SET latin1;
+            ALTER TABLE {self.dst}.{original} MODIFY ID INT(10) AUTO_INCREMENT;
+            CREATE TABLE {self.src}.{later} LIKE {self.src}.{original};
+            CREATE TABLE {self.dst}.{later} LIKE {self.dst}.{original};
+            ALTER TABLE {self.dst}.{later} ADD archived TINYINT(1) NOT NULL DEFAULT 0, ADD extra_note TEXT;
+        """)
+        self.writer(f"""
+            INSERT INTO {self.src}.{later} SELECT * FROM {self.src}.{original};
+            UPDATE {self.src}.{original} SET archived=1 WHERE ID=101;
+            UPDATE {self.src}.{later} SET archived=1 WHERE ID=102;
+            INSERT INTO {self.src}.{flags} VALUES
+            ('{later}',101,'a',7), ('{later}',101,'b',NULL), ('{later}',102,'a',0);
+        """)
+        self.source = o19etl.introspect_columns(self.plain, self.src)
+        self.target = o19etl.introspect_columns(self.plain, self.dst)
+        args = self.src, self.dst, self.source, self.target
+        self.assertEqual(o19editions.precheck(self.plain, self.src, self.source, self.target, self.rules), [])
+        self.assertEqual(self.precheck("on"), [])
+        with patch.object(o19etl.o19map_schema, "TABLES", self.rules), tempfile.TemporaryDirectory() as state:
+            effective = o19etl.fitted_entries(self.source, self.target)[0]
+            run = SimpleNamespace(query=self.writer, plain=self.plain, src=self.src, dst=self.dst,
+                                  arch=self.arch, src_info=self.source, state_dir=state, progress={"tables": {}},
+                                  counts={"copy": 0, "unknown_archived": 0}, seed_group=set(), admin_user=None,
+                                  admin_pn=None, kept={}, report=lambda line: None)
+            for t, rule in effective.items():
+                o19etl.etl_copy_table(run, t, rule, run.progress["tables"].setdefault(t, {}), self.target[t], set())
+            o19etl.etl_unknown_tables(run)
+            for _ in range(2):
+                o19editions.copy(self.writer, *args)
+                self.assertEqual(o19editions.verify(self.plain, *args), [])
+            self.assertEqual(self.check_copy("on")[1], [])
+            self.assertEqual(o19chart.verify(self.plain, self.src, self.dst, self.arch,
+                                             self.source, self.rules)[1], [])
+            self.assertEqual(self.plain(f"SELECT form_name,form_id,field_name,value FROM {self.dst}.{flags} "
+                                        "ORDER BY form_name,field_name"),
+                             [[original, "102", "a", "1"], [original, "102", "c", "2"],
+                              [later, "101", "a", "7"], [later, "101", "b", "NULL"]])
+            self.assertEqual(self.plain(f"SELECT COUNT(*) FROM {self.arch}.{flags}"), [["3"]])
+            for t in (original, later):
+                self.assertEqual(self.plain(f"SELECT COUNT(*) FROM {self.arch}.{t}"), [["2"]])
+            self.plain(f"UPDATE {self.dst}.{later} SET extra_note='invented' WHERE ID=101")
+            with self.assertRaises(RuntimeError):
+                o19editions.copy(self.writer, *args)
+
+    def test_archived_chart_rows_keep_complete_originals_and_distinct_ids(self):
+        from carlos_ctl import o19chart
+        for table in ("form2MinWalk", "formGrowth0_36"):
+            with self.subTest(table=table), tempfile.TemporaryDirectory() as state:
+                growth = table == "formGrowth0_36"
+                cols = ["ID", "demographic_no", "formCreated", "formEdited", "note"]
+                rules = {table: {"class": "copy", "cols": cols}}
+                common = ("ID INT AUTO_INCREMENT PRIMARY KEY, demographic_no INT, formCreated DATE, "
+                          "formEdited DATETIME, note TEXT")
+                extra = ", Chart_Type VARCHAR(3) DEFAULT 'WHO'" if growth else ""
+                self.plain(f"CREATE TABLE {self.src}.{table} ({common}, Archived TINYINT(1){extra}); "
+                           f"CREATE TABLE {self.dst}.{table} ({common}); "
+                           f"INSERT INTO {self.src}.{table} (ID, demographic_no, note, Archived) VALUES "
+                           "(1,41,'FAKE active',0), (9,41,'FAKE hidden  ',1), (12,42,NULL,1)")
+                if growth:
+                    self.plain(f"UPDATE {self.src}.{table} SET Chart_Type='CDC', Archived=0 WHERE ID=9")
+                src = o19etl.introspect_columns(self.plain, self.src)
+                dst = o19etl.introspect_columns(self.plain, self.dst)
+                for value in ("7", "NULL"):
+                    self.plain(f"UPDATE {self.src}.{table} SET Archived={value} WHERE ID=12")
+                    self.assertTrue(o19forms.precheck(self.plain, self.src, src, dst, rules, "bc"))
+                self.plain(f"UPDATE {self.src}.{table} SET Archived=1 WHERE ID=12")
+                self.assertEqual(o19forms.precheck(self.plain, self.src, src, dst, rules, "on"), [])
+                entry, _ = o19etl.effective_entry(table, rules[table], src[table])
+                self.assertEqual(o19etl.archived_column_plan(entry, src[table]), [])
+                mark = {}
+                run = SimpleNamespace(query=self.writer, plain=self.plain, src=self.src, dst=self.dst,
+                                      arch=self.arch, src_info=src, state_dir=state, progress={"tables": {table: mark}},
+                                      counts={"copy": 0}, seed_group=set(), admin_user=None, admin_pn=None,
+                                      report=lambda line: None)
+
+                def copy():
+                    o19etl.etl_copy_table(run, table, entry, mark, dst[table], set())
+
+                def verify(live=True):
+                    return o19chart.verify(self.plain, self.src, self.dst, self.arch, {table: src[table]},
+                                           rules, live=live)[1]
+
+                copy()
+                self.assertEqual(self.plain(f"SELECT ID FROM {self.dst}.{table}"), [["1"]])
+                self.assertEqual(self.plain(f"SELECT * FROM {self.arch}.{table} ORDER BY ID"),
+                                 self.plain(f"SELECT * FROM {self.src}.{table} ORDER BY ID"))
+                self.assertEqual(verify(), [])
+                with patch.object(o19etl.o19map_schema, "TABLES", rules):
+                    self.assertEqual(o19etl.row_parity(self.plain, self.src, self.dst, dst_info=dst)[1], [])
+                    self.assertEqual(o19etl.copy_content_parity(self.plain, self.src, self.dst, src, dst)[1], [])
+                del mark["done"]
+                copy()
+                self.assertTrue(mark["done"])
+                self.plain(f"INSERT INTO {self.dst}.{table} (demographic_no) VALUES (42)")
+                self.assertEqual(self.plain(f"SELECT MAX(ID) FROM {self.dst}.{table}"), [["13"]])
+                self.assertTrue(verify())
+                self.assertEqual(verify(live=False), [])
+                with self.assertRaises(o19etl.QueryError):
+                    copy()
+                self.assertEqual(self.plain(f"SELECT COUNT(*) FROM {self.dst}.{table}"), [["2"]])
+                self.plain(f"UPDATE {self.arch}.{table} SET note=RTRIM(note) WHERE ID=9")
+                self.assertTrue(verify(live=False))
+                with self.assertRaises(o19etl.QueryError):
+                    copy()
 
     def test_answers_without_a_saved_form_are_archived_and_the_others_copied(self):
         # OSCAR Pro keeps the answers of Rourke 2020 in the same table. Both programs commit the answers

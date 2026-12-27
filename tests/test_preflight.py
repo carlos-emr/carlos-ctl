@@ -223,27 +223,29 @@ class TestVerdicts(unittest.TestCase):
                                properties=clean_props())
         self.assertEqual(report["verdict"], "go")
 
-    def test_unsupported_form_histories_never_offer_archive_sign_off(self):
-        split = ["formRourke2009_base"] + ["formRourke2009_page" + str(i) for i in range(1, 5)]
-        for table in split + ["formRourke2020", "formgrowth0_36", "FORM2MINWALK"]:
+    def test_unknown_chart_status_or_growth_standard_cannot_be_accepted(self):
+        for table, condition in (("formgrowth0_36", "`chart_type` IS NULL"), ("FORM2MINWALK", "`archived` IS NULL"),
+                                 ("formRourke2020", "`archived` IS NULL")):
             with self.subTest(table=table):
                 columns = ["id", "Demographic_No", "formCreated", "FORMEDITED", "Archived"]
                 if table == "formgrowth0_36":
                     columns.append("Chart_Type")
                 db = FakeDb(base_tables(**{table: 1}), columns={table: columns},
-                            where_counts={(table, "`archived`"): 1})
+                            where_counts={(table, condition): 1})
                 report = pf.run_checks(db, clean_props(), accepted=["unknown-as-archive", "archived-forms"])
                 self.assertEqual(report["verdict"], "no-go")
                 refusal, = [f for f in report["findings"] if f["id"] == "unsupported-form-history"]
                 self.assertNotIn("accept", refusal)
                 self.assertIn(table.lower(), refusal["detail"].lower())
-                self.assertNotIn("B2-unknown-tables", [f["id"] for f in report["findings"]])
 
-    def test_empty_pro_tables_and_active_forms_keep_the_usual_checks(self):
-        db = FakeDb(base_tables(formRourke2009_page2=0, formRourke2020=0, formGrowth0_36=0, form2MinWalk=1),
-                    columns={"formGrowth0_36": ["chart_type"],
-                             "form2MinWalk": ["ID", "demographic_no", "formCreated", "formEdited", "archived"]})
-        self.assertEqual(pf.run_checks(db, clean_props())["verdict"], "go")
+    def test_archived_chart_rows_report_their_separate_originals(self):
+        db = FakeDb(base_tables(form2MinWalk=3),
+                    columns={"form2MinWalk": ["ID", "demographic_no", "formCreated", "formEdited", "archived"]},
+                    where_counts={("form2MinWalk", "`archived` = '1'"): 2})
+        report = pf.run_checks(db, clean_props())
+        self.assertEqual(report["verdict"], "go")
+        finding, = [f for f in report["findings"] if f["id"] == "archived-chart-forms"]
+        self.assertIn("form2MinWalk: 2", finding["detail"])
 
     def test_unknown_table_with_rows_blocks(self):
         db = FakeDb(base_tables(well_custom_widget=7))

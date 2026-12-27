@@ -51,7 +51,7 @@ from typing import (Callable, Dict, Iterator, List, Optional,
                     Sequence, Set, Tuple)
 
 from . import (formsdb, o19_preflight, o19billing, o19bundle, o19debug, o19digest, o19docs, o19forms,
-               o19etl, o19host, o19ledger, o19manifest, o19map_props, o19map_schema,
+               o19chart, o19etl, o19host, o19ledger, o19manifest, o19map_props, o19map_schema,
                o19report, o19sql, o19sources, phones, schema_contract)
 from .util import (die, genpw, genrandom, log, run, warn)
 
@@ -2055,12 +2055,14 @@ def write_adaptation_ledger(ctx, report: Dict) -> Optional[Dict]:
 
 def other_answer_findings(query, staged_names: Dict[str, str]) -> List[Dict]:
     """The numbers of the Rourke answers that the import archives and does not copy."""
-    names = {table: staged_names.get(table.lower()) for table in o19forms.ROURKE}
-    if not all(names.values()):
+    names = {t: staged_names[t.lower()] for t in (*o19forms.ROURKE, o19forms.R2020) if t.lower() in staged_names}
+    if o19forms.ROURKE[1] not in names or len(names) < 2:
         return []
     try:
+        tables = o19etl.introspect_columns(query, STAGING_SCHEMA)
+        source = {table: tables.get(spelling, {}) for table, spelling in names.items()}
         others = o19forms.other_answers(o19etl.reader(query, STAGING_SCHEMA, names), STAGING_SCHEMA,
-                                        o19map_schema.TABLES)
+                                        o19map_schema.TABLES, source)
     except (RuntimeError, ValueError) as exc:
         return [o19_preflight.finding(
             "form-answers-archived", o19_preflight.ADVISORY, "the answers outside the copy could not be counted",
@@ -2071,7 +2073,7 @@ def other_answer_findings(query, staged_names: Dict[str, str]) -> List[Dict]:
         "form-answers-archived", o19_preflight.ADVISORY,
         "{0} saved answer(s) belong to no form that the import copies".format(sum(n for n, _ in others)),
         "\n".join("{0}: {1} answer(s) {2}".format(o19forms.ROURKE[1], n, what) for n, what in others)
-        + "\nThe import copies the answers of the saved formRourke2017 forms. It keeps these others with all "
+        + "\nOnly answers linked to an active visit of the matching edition enter the chart. It keeps these others with all "
           "columns at {0}.{1} and in the CARLOS database as {2}, and CARLOS does not show them.".format(
               ARCHIVE_SCHEMA, o19forms.ROURKE[1], o19etl.archived_table(o19forms.ROURKE[1])))]
 
@@ -2583,6 +2585,13 @@ def make_etl_query(base_argv: List[str],
                     CREDENTIAL_SQL_RE.sub(r"\1'<redacted>'",
                                           error.strip())), error, client_exit_status=cp.returncode)
         warning_codes = sql_warning_codes(cp.stdout)
+        # MariaDB warns about the maximum *possible* row on an empty LIKE
+        # clone of wide Pro forms. No values have been copied yet. Keep every
+        # write warning fatal and independently compare the clone and its rows.
+        if warning_codes == {"139"} and re.fullmatch(
+                r"CREATE TABLE `[A-Za-z0-9_]+`\.`__chart_[a-f0-9]{32}` LIKE "
+                r"`[A-Za-z0-9_]+`\.`form[A-Za-z0-9_]+`", sql):
+            warning_codes.clear()
         if warning_codes:
             codes = sorted(warning_codes)
             # Diagnostics can echo clinical values. Report codes only; the
@@ -2656,8 +2665,13 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
         o19map_schema.TABLES, ctx.get("province", "on"))
     other_ok, other_bad = o19etl.other_answers_parity(
         ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive, src_info)
-    ok.extend(form_ok + other_ok)
-    bad.extend(form_bad + other_bad)
+    chart_ok, chart_bad = o19chart.verify(
+        ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive, src_info, o19map_schema.TABLES)
+    from . import o19editions, o19split
+    for projection in (o19editions, o19split):
+        bad.extend(projection.verify(ctx["query"], STAGING_SCHEMA, ctx["target_db"], src_info, dst_info))
+    ok.extend(form_ok + other_ok + chart_ok)
+    bad.extend(form_bad + other_bad + chart_bad)
     # the KEYS of every differing row, for the private details file. A
     # primary key joins straight back to a patient, an appointment or a
     # bill, so the report gets the count and this file gets the keys.
@@ -2719,9 +2733,19 @@ def _row_parity(ctx, document_placeholders=(), *, phase="P4"):
         pruned_property_prefixes=o19_preflight.DROPPED_PROP_PREFIXES,
         pruned_property_keys=o19_preflight.DROPPED_PROP_KEYS,
         protect_charset_residuals=protect_residuals, post_copy=merge_post_copy)
-    preserved_bad = content_bad
+    # The Pro projections above check only active visits. Their six original
+    # tables and live archive twins hold the archived revisions. A changed
+    # original is a structural failure, even with --accept content-migration.
+    # preserved_content_parity prefixes each finding with its source table.
+    originals = {o19editions.F20, *o19split.PARTS}
+    preserved_bad = []
+    for finding in content_bad:
+        if finding.partition(":")[0] in originals:
+            bad.append(finding)
+        else:
+            preserved_bad.append(finding)
     content_ok = content_ok + copy_ok + merge_ok
-    content_bad = content_bad + copy_bad + merge_bad
+    content_bad = preserved_bad + copy_bad + merge_bad
     path = os.path.join(ctx["state_dir"], CONTENT_DETAILS)
     # written on EVERY pass, "clean" when there is nothing to itemize:
     # a failed attempt's keys used to survive the clean --resume that
@@ -3956,8 +3980,10 @@ def _cleanup_home_parity(ctx) -> Tuple[List[str], List[str]]:
         o19map_schema.TABLES, live=False, generation_tables=generations)
     form_ok, form_bad = o19etl.other_answers_parity(
         ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive, src_info)
-    return (kept_ok + content_ok + billing_ok + form_ok,
-            kept_bad + content_bad + billing_bad + form_bad)
+    chart_ok, chart_bad = o19chart.verify(
+        ctx["query"], STAGING_SCHEMA, ctx["target_db"], archive, src_info, o19map_schema.TABLES, live=False)
+    return (kept_ok + content_ok + billing_ok + form_ok + chart_ok,
+            kept_bad + content_bad + billing_bad + form_bad + chart_bad)
 
 
 def cleanup_data_refusal(started: bool,
@@ -4132,7 +4158,9 @@ NEXT_STEPS = (
     "review and apply the properties fragment "
     "(o19-derived-carlos.properties), then `carlos-ctl restart` — it "
     "carries imported credentials to rotate or verify first",
-    "run `carlos-ctl backup full` (the post-import snapshot)",
+    "run `carlos-ctl backup full` (the post-import snapshot). Back up "
+    "o19_archive separately and keep the original dump. Check that both "
+    "databases can be restored together before cleanup",
     "TECHNICAL REVIEW before clinical use: import-report.txt, "
     "report.txt, manual spot checks and a UI smoke of the migrated "
     "charts",
@@ -4172,10 +4200,10 @@ FAILED_NEXT_STEPS = (
     "only: the etl phase is recorded done, so a change made in the "
     "staging schema is never copied across",
     "if the fix belongs in the clinic's source data, or cannot be made "
-    "at all, roll back to the pre-import snapshot (`carlos-ctl backup "
-    "restic restore latest --tag db --target ...`, see the guide's "
-    "rollback section) and start the run over — the snapshot is the "
-    "run's rollback point",
+    "at all, roll back to the pre-import snapshot. Confirm the host "
+    "and the snapshot IDs of the database and matching files from P3. "
+    "A newer backup might contain a partial import. Follow the guide's "
+    "rollback section and start the run over",
     "`--cleanup` is refused while verification has not passed, and is "
     "the LAST step after a clean re-verification, never a way to clear "
     "a failure",

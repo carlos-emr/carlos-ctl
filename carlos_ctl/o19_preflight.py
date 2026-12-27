@@ -3890,46 +3890,63 @@ def check_locked_notes(c):
     return locked_notes
 
 
-# Check these parents independently of the generic vendor-table archive policy.
-SPLIT_ROURKE = frozenset(["formrourke2009_base"] + ["formrourke2009_page" + str(i) for i in range(1, 5)])
+# Reviewed chart maps only. Rourke 2017 also requires a separate check
+# on its shared answer table.
+CHART_PARENTS = frozenset((
+    "form2minwalk", "formadfv2", "formalpha", "formannual", "formannualv2", "formbcar",
+    "formbcar2007", "formbcar2012", "formbcbirthsummo", "formbcbirthsummo2008",
+    "formbcclientchartchecklist", "formbchp", "formbcinr", "formbcnewborn", "formbcnewborn2008",
+    "formbpmh", "formcesd", "formcaregiver", "formconsult", "formcostquestionnaire",
+    "formcounseling", "formfalls", "formgripstrength", "formgrowth0_36", "formgrowthchart",
+    "formhomefalls", "formimmunallergy", "formintakeinfo", "forminternetaccess", "formlabreq",
+    "formlabreq07", "formlabreq10", "formlatelifefdidisability", "formlatelifefdifunction",
+    "formmmse", "formmentalhealth", "formmentalhealthform1", "formmentalhealthform14",
+    "formmentalhealthform42", "formpalliativecare", "formperimenopausal", "formpositionhazard",
+    "formrhimmuneglobulin", "formrourke", "formrourke2006", "formrourke2017",
+    "formsf36", "formsf36caregiver",
+    "formsatisfactionscale", "formselfadministered", "formselfassessment", "formselfefficacy",
+    "formselfmanagement", "formtreatmentpref", "formvtform", "formchf", "wcb",
+))
+CHART_FIELDS = frozenset(("id", "demographic_no", "formcreated", "formedited"))
+
+
+def chart_history_columns(table, columns):
+    """The source fields deciding whether a mapped visit may appear on a chart."""
+    name = table.lower()
+    if name not in CHART_PARENTS:
+        return ()
+    fields = dict((c.lower(), c) for c in columns)
+    keys = ("archived", "chart_type") if name == "formgrowth0_36" else ("archived",)
+    return tuple(fields[k] for k in keys if k in fields)
 
 
 def unsupported_form_history(names, columns, copied, count):
-    """Check the source before archive sign-off, live copying and verification.
-
-    OSCAR Pro can mark a saved form archived. No chart form in this importer
-    maps that status to a live archive control. A preservation column would
-    leave the original visit visible as active. Restrict the check to copied
-    chart parents so a flag on an unrelated table keeps its own policy.
-    """
-    parents = {name.lower() for name in copied if name.lower().startswith("form") or name.lower() == "wcb"}
+    """Use the same status policy before archive sign-off, copying and verification."""
+    parents = {n.lower() for n in copied if n.lower().startswith("form") or n.lower() == "wcb"}
     problems = []
     for table in sorted(names):
         name = table.lower()
-        if name in SPLIT_ROURKE:
-            if count(table):
-                problems.append("{0}: the split Rourke 2009 history needs a separate OSCAR Pro migration "
-                                "that reconciles the base record and all four pages by ID. Keep the complete "
-                                "source, including pages without a base record.".format(table))
-            continue
-        if name == "formrourke2020":
-            # Its answers can share the same numeric form_id with Rourke 2017.
-            # Only an absent or empty parent leaves genuinely orphaned flags.
-            if count(table):
-                problems.append("formRourke2020: this importer cannot copy saved Rourke 2020 forms "
-                                "with their answers in form_boolean_value. Keep the complete source.")
-            continue
-        if name not in parents and name != "formgrowth0_36":
+        if name not in parents and name != "formrourke2020":
             continue
         fields = {field.lower() for field in columns.get(table, {})}
-        if name == "formgrowth0_36" and "chart_type" in fields and count(table):
-            problems.append("formGrowth0_36: the source records a growth chart type. This importer "
-                            "cannot preserve the choice of CDC or WHO chart. Keep the complete source.")
+        history = chart_history_columns(name, fields)
+        if (history or name == "formrourke2020") and not CHART_FIELDS <= fields and count(table):
+            problems.append("{0}: missing required chart history columns.".format(table))
             continue
-        if (name in parents and {"id", "demographic_no", "formcreated", "formedited", "archived"} <= fields
-                and count(table, "NOT (BINARY `archived` <=> BINARY '0')")):
-            problems.append("{0}: the source has archived forms or an unknown archive status. "
-                            "CARLOS could show these visits as active. Keep the complete source.".format(table))
+        if "chart_type" in history and count(
+                table, "`chart_type` IS NULL OR BINARY `chart_type` NOT IN ('WHO','CDC')"):
+            problems.append("{0}: the growth chart type must be WHO or CDC.".format(table))
+        if "archived" not in fields:
+            continue
+        if history or name == "formrourke2020":
+            if count(table, "`archived` IS NULL OR BINARY `archived` NOT IN ('0','1')"):
+                problems.append(
+                    "{0}: the archive status must be exactly 0 or 1. Keep the complete "
+                    "source and review unknown values before migration.".format(table))
+        elif CHART_FIELDS <= fields and count(table, "NOT (BINARY `archived` <=> BINARY '0')"):
+            problems.append(
+                "{0}: the imported layout cannot separate archived forms from active records. "
+                "Keep the complete source.".format(table))
     return problems
 
 
@@ -3939,9 +3956,7 @@ def check_unknown_tables(c):
     findings = c.findings
     tables = c.tables
     # --- B2: tables the manifest does not know ---------------------------
-    # These editions get a non-waivable clinical check even on unknown tables.
-    unknown = sorted(t for t in tables if t not in KNOWN_TABLES
-                     and t.lower() != "formrourke2020" and t.lower() not in SPLIT_ROURKE)
+    unknown = sorted(t for t in tables if t not in KNOWN_TABLES)
     unknown_with_rows = {}
     for t in unknown:
         n = count(t)
@@ -5445,7 +5460,11 @@ def check_unknown_columns(c, schema_map):
         for t, entry in schema_map.TABLES.items():
             if entry.get("class") not in ("copy", "merge"):
                 continue
-            extra = unknown_columns(entry, c.columns.get(c.tables.get(t), ()))
+            columns = c.columns.get(c.tables.get(t), ())
+            extra = unknown_columns(entry, columns)
+            if entry["class"] == "copy":
+                history = chart_history_columns(t, columns)
+                extra = [col for col in extra if col not in history]
             if extra:
                 unknown_cols[t] = extra
         if unknown_cols:
@@ -5871,7 +5890,21 @@ def run_checks(query, properties=None, province="on", accepted=(),
     locked_notes = check_locked_notes(c)
     copied = (name for name, kind in KNOWN_TABLES.items() if kind == "copy")
     for problem in unsupported_form_history(c.live_names, c.columns, copied, c.count):
-        findings.append(finding("unsupported-form-history", BLOCKER, "unsupported chart form history", problem))
+        findings.append(finding("unsupported-form-history", BLOCKER,
+                                "unsupported chart form history", problem))
+    for table, live in sorted(c.tables.items()):
+        if KNOWN_TABLES.get(table) != "copy":
+            continue
+        history = chart_history_columns(table, c.columns.get(live, ()))
+        if history:
+            excluded = ["BINARY `{0}` = '{1}'".format(
+                col, "CDC" if col.lower() == "chart_type" else "1") for col in history]
+            archived = c.count(live, " OR ".join(excluded))
+            if archived:
+                findings.append(finding(
+                    "archived-chart-forms", ADVISORY, "archived chart forms remain separate",
+                    "{0}: {1} revision(s) remain outside the chart, including archived forms "
+                    "and CDC plots. o19_archive keeps the complete table.".format(table, archived)))
     check_unknown_tables(c)
     check_patient_data_in_absent_tables(c)
     check_preserved_class_rows(c)
