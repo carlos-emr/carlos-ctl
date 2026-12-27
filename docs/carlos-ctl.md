@@ -686,12 +686,13 @@ has the complete recovery sequence.
 OSCAR 19 has many columns without a stored value (SQL NULL). Where CARLOS needs
 one, the import stores the zero of the type: `0`, an empty text, or a zero date.
 A required timestamp gets the time of the import. CARLOS needs a value in a
-column that it declares NOT NULL, and in the columns that `PRIMITIVE_COLUMNS` in
-the schema manifest lists. In the Ontario schema 1,169 columns of 55 tables get a
-value only because of that list, 1,079 of them in `formRourke2009`.
+column that it declares NOT NULL. Generic transfers also supply values for
+Java primitive fields listed in `PRIMITIVE_COLUMNS`. Verbatim form transfers
+preserve SQL NULL, including the Ontario and BC `formRourke2009` histories
+with schema map format 9. The importer also checks for invented values when
+it resumes an interrupted copy.
 
-- A tick box without a value becomes `0`, which means the same: not ticked. That
-  is so in `formRourke2009`, and for `b_creatinine` and `b_acRatioUrine` in
+- Legacy generic transfers can replace empty checkbox fields with `0`. This affects `b_creatinine` and `b_acRatioUrine` in
   `formLabReq07`.
 - `preventions.refused` and `.never` get an empty text. The dashboards compare
   `refused` with the number 0, so they count such a prevention as given. In
@@ -727,9 +728,10 @@ these files. The setting of the server is not changed.
 
 ### Native form history from OSCAR Galaxy 19
 
-Use the matching CARLOS schema manifest format 8 and carlos-ctl 1.5.5 for
-Rourke 2017, BC-AR 2020 and the optional native Invoice in both Ontario
-and BC. Form packages and their approved catalogue govern display. Import
+Use CARLOS schema map format 9 with carlos-ctl 1.6.2 or later. This adds
+verbatim Rourke 2009 history in Ontario and BC to the format 8 coverage of
+Rourke 2017, BC-AR 2020 and the optional native Invoice.
+Form packages and their approved catalogue govern display. Import
 uses the ordinary `import-o19` workflow and needs no activation option.
 Older CLI versions refuse format 8. If copying already started under an
 older mapping, finish with that package pair or restore the pre-import
@@ -741,10 +743,23 @@ Staging checks the mapping and destination province. Before copying, the
 importer checks complete columns, compatible types, answer keys, page
 numbers and the patient link for every version.
 Invoice uses the reviewed 21-column profile when the source table is
-present. Where the BC Rourke 2009 source has columns missing from the
-destination, any saved row blocks the copy. Preserve the full source,
-including rows with blank answers, for a compatible profile. The dry run
-reports all of this. A saved form whose patient is not in the source stops the
+present.
+
+With schema map format 9, the BC Rourke 2009 destination contains 1,515
+columns. The two source editions have 813 and 1,227 columns, including
+525 in common. A stored zero stays zero. A missing column leaves a NULL,
+even if the original Java model expects a primitive value. The importer
+checks the columns that were present and verifies that no new answer was
+invented for those that were absent. Preserve the full source if a saved
+row cannot be represented on the destination. Review any locally modified
+table separately before proceeding.
+
+After transfer apply the reviewed inventory and keep the history frozen.
+Use the Rourke 2009 package at 3.0.2 to inspect the earlier BC codes.
+The 288 earlier fields retain their original identifiers and values.
+The clinical editor never converts them into contemporary choices.
+
+The dry run checks patient ownership. A saved form whose patient is not in the source stops the
 import, and no `--accept` option changes that: the root-only
 `form-links-details.txt` in the import workspace names each one with its form,
 form number and patient number, after a dry run too. A person has to decide

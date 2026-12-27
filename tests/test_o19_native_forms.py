@@ -278,6 +278,84 @@ class TestNativeFormCopy(unittest.TestCase):
         self.assertIn(expected, sql)
 
 
+class TestWideRourkeHistory(unittest.TestCase):
+    """The two BC editions have different columns. Neither may supply defaults for the other."""
+
+    def setUp(self):
+        self.table = o19forms.R2009
+        self.key = {"type": "int", "column_type": "int(10)", "nullable": False}
+        self.flag = {"type": "tinyint", "column_type": "tinyint(1)", "nullable": True, "default": None}
+        common = {"ID": self.key, "demographic_no": self.key, "formEdited": self.key,
+                  "provider_no": self.key, "formCreated": self.key,
+                  **{f"shared{i}": self.flag for i in range(520)}}
+        self.narrow = {**common, **{f"older{i}": self.flag for i in range(288)}}
+        self.later = {**common, **{f"later{i}": self.flag for i in range(702)}}
+        self.all = {**self.narrow, **self.later}
+        self.rule = {"class": "copy", "native_form": o19forms.RULE, "cols": list(self.all)}
+
+    def info(self, fields):
+        return {self.table: fields, "demographic": {"demographic_no": self.key}}
+
+    def precheck(self, src, dst, rule):
+        return o19forms.precheck(counts("never"), "stage", self.info(src),
+                                 self.info(dst), {self.table: rule}, "bc")
+
+    def test_source_intersection_keeps_each_original_column_and_zero_dates(self):
+        for fields in (self.narrow, self.later, self.all):
+            with self.subTest(size=len(fields)):
+                self.assertEqual(self.precheck(fields, self.all, self.rule), [])
+                effective, _ = o19etl.effective_entry(self.table, self.rule, fields)
+                self.assertCountEqual(effective["cols"], fields)
+                columns = {name: dict(info, primitive=True) for name, info in self.all.items()}
+                self.assertEqual(o19etl.primitive_supplied_columns(effective, columns), [])
+                self.assertEqual(o19etl.not_null_coercion_count_sql(self.table, effective, "stage", columns), [])
+                dates = dict(self.all, formCreated=dict(type="date", nullable=True))
+                self.assertEqual(o19etl.written_expr(effective, "formCreated", dates, None, None),
+                                 "s.`formCreated`")
+
+    def test_never_use_a_partial_mapping_or_old_archive_rule_on_the_new_target(self):
+        for rule in (dict(self.rule, cols=list(self.later)), dict(self.rule, dropped={"older1": {}}),
+                     dict(self.rule, native_form=None), dict(self.rule, value_exprs={"older1": "0"})):
+            self.assertTrue(self.precheck(self.narrow, self.all, rule))
+        self.assertTrue(self.precheck(self.narrow, self.later, self.rule))
+        self.assertTrue(self.precheck(self.narrow, dict(self.all, older1=dict(self.flag, generated=True)),
+                                      self.rule))
+        self.assertTrue(self.precheck(self.narrow, dict(self.all, later1=dict(self.flag, default="0")),
+                                      self.rule))
+        self.assertTrue(self.precheck(self.narrow, dict(self.all, older1=dict(self.flag, nullable=False)),
+                                      self.rule))
+
+    def test_ontario_uses_only_the_original_1227_columns(self):
+        entry = dict(self.rule, cols=list(self.later))
+        for src, dst, ok in ((self.later, self.later, True), (self.narrow, self.later, False),
+                             (self.later, self.all, False)):
+            def query(sql):
+                return [["1" if sql == "SELECT COUNT(*) FROM `stage`.`formRourke2009`" else "0"]]
+            result = o19forms.precheck(query, "stage", self.info(src), self.info(dst),
+                                       {self.table: entry}, "on")
+            self.assertEqual(not result, ok, result)
+        empty = o19forms.precheck(counts("never"), "stage", self.info(self.narrow),
+                                  self.info(self.later), {self.table: entry}, "on")
+        self.assertEqual(empty, [])
+        self.assertEqual(o19forms.verify(counts("never"), "stage", "live", self.info(self.narrow),
+                                         self.info(self.later), {self.table: entry}, "on"), ([], []))
+
+    def test_preserve_latin1_in_a_wider_unicode_column_without_truncating(self):
+        source = dict(type="varchar", charset="latin1", char_len=60, nullable=True)
+        destination = dict(source, charset="utf8mb4", char_len=175)
+        self.assertTrue(o19forms._wide_compatible(source, destination))
+        self.assertFalse(o19forms._wide_compatible(source, dict(destination, char_len=59)))
+        self.assertFalse(o19forms._wide_compatible(source, dict(destination, charset="ascii")))
+
+    def test_verify_catches_both_lost_values_and_invented_negatives(self):
+        def verify(query):
+            return o19forms.verify(query, "stage", "live", self.info(self.narrow), self.info(self.all),
+                                   {self.table: self.rule}, "bc")
+        self.assertFalse(verify(counts("never"))[1])
+        for sql in ("s.`older7` <=> d.`older7`", "`later1` IS NOT NULL", "p.demographic_no IS NULL"):
+            self.assertTrue(verify(counts(sql))[1], sql)
+
+
 class TestNativeFormHistory(unittest.TestCase):
     def setUp(self):
         self.family = ROURKE + BCAR + INVOICE

@@ -56,7 +56,9 @@ MANIFEST_FORMAT = 1
 # and validation of every revision, patient link and child answer.
 # Format 8 requires clinical Invoice verification and an Ontario BC-AR
 # destination. Older importers could silently archive personal invoices.
-SCHEMA_MANIFEST_FORMAT = 8
+# Format 9 verifies the union of the two BC Rourke 2009 histories.
+# Older clients cannot verify a retry against the original key and all flags.
+SCHEMA_MANIFEST_FORMAT = 9
 # Preflight format 2 adds APPOINTMENT_STATUS_RULES to the inlined block.
 PREFLIGHT_MANIFEST_FORMAT = 2
 
@@ -172,7 +174,7 @@ def load(kind: str, *, include_format=False) -> Dict[str, Any]:
     # `type is int`, not `==`: JSON true would otherwise pass as format 1
     expected_format = manifest_format(kind)
     previous_format, new_keys = PREVIOUS_FORMATS.get(kind, (None, ()))
-    supported = (expected_format, previous_format, 4, 5, 6, 7) if kind == "o19map-schema" else (expected_format, previous_format)
+    supported = (expected_format, previous_format, 4, 5, 6, 7, 8) if kind == "o19map-schema" else (expected_format, previous_format)
     if type(fmt) is not int or fmt not in supported:
         raise ManifestError(
             "{0}: manifest format {1!r}, but this carlos-ctl reads format "

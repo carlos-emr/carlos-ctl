@@ -621,6 +621,10 @@ def primitive_supplied_columns(entry: dict, dst_cols: Dict[str, dict]
     whose default is NULL ends up holding NULL, and that is the row
     Hibernate cannot hydrate. So this is the narrowest possible set: the
     columns where doing nothing produces an unreadable row."""
+    # The native readers project nullable historical values directly. Supplying
+    # a primitive fallback would invent answers missing from older layouts.
+    if entry.get("native_form") == o19forms.RULE:
+        return []
     cols = set(entry["cols"])
     out = []
     for col in sorted(dst_cols):
@@ -693,6 +697,8 @@ def not_null_coercion_count_sql(table: str, entry: dict, src_schema: str,
     """(column, COUNT-sql) pairs counting source rows that are NULL in a
     column CARLOS declares NOT NULL — reported so the substitution the
     server makes is never silent (the rows themselves still copy)."""
+    if entry.get("native_form") == o19forms.RULE:
+        return []
     out = []
     for c in entry["cols"]:
         info = dst_cols.get(c)
@@ -4955,7 +4961,8 @@ def etl_copy_table(run: 'EtlRun', table: str, entry: dict, tstate: dict,
             with operation("verify native target before checkpoint", fields=target, scope="whole table"):
                 try:
                     committed = o19forms.committed_copy(
-                        plain, src, dst, table, run.src_info[table], tstate.get("started"), copied)
+                        plain, src, dst, table, run.src_info[table], tstate.get("started"), copied,
+                        destination=dcols)
                 except ValueError as exc:
                     raise QueryError(str(exc)) from exc
             if committed:
