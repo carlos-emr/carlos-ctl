@@ -249,6 +249,20 @@ class TestConsentFeature(unittest.TestCase):
                 self.change_manifest(lambda model: model.update({"format": version}))
                 self.assertTrue(classify(self.root))
 
+    def test_current_schema_rejects_missing_consent_expressions_in_either_province(self):
+        for province in ("ON", "BC"):
+            with self.subTest(province=province):
+                self.fixture(True, True, True)
+
+                def edit(model):
+                    model["format"] = manifest_format("o19map-schema")
+                    profile = model if province == "ON" else model["PROFILES"]["bc"]
+                    del profile["TABLES"]["Consent"]["value_exprs"]
+
+                self.change_manifest(edit)
+                with self.assertRaisesRegex(ConsentFeatureError, f"^{province}: incomplete Consent ranking expressions"):
+                    classify(self.root)
+
     def test_missing_or_unreadable_evidence_is_not_absence(self):
         self.fixture()
         for path in (self.overlay, self.manifest):
