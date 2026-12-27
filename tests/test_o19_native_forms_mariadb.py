@@ -167,6 +167,36 @@ class TestNativeFormsMariaDB(unittest.TestCase):
                       self.verify(province), o19etl.other_answers_parity(self.plain, self.src, self.dst, self.arch, self.source))
         return [line for ok, _ in checks for line in ok], [line for _, bad in checks for line in bad]
 
+    def test_unsupported_pro_histories_stop_copy_and_verification_before_archiving(self):
+        self.prepare(ROURKE)
+        self.seed_rourke()
+        # An existing 2017 form with the same ID cannot own a 2020 flag.
+        self.writer(f"INSERT INTO {self.src}.form_boolean_value VALUES ('formRourke2020',101,'a',1)")
+        tables = ("formrourke2020", "formRourke2009_base", "FORMROURKE2009_PAGE3", "formGrowth0_36")
+        for table in tables:
+            self.plain(f"CREATE TABLE {self.src}.{table} (ID INT PRIMARY KEY, Chart_Type VARCHAR(3))")
+        self.plain(f"CREATE TABLE {self.src}.form2minwalk (ID INT PRIMARY KEY, Demographic_No INT, "
+                   "FormCreated DATE, formEdited TIMESTAMP, Archived TINYINT(1))")
+        self.rules["form2MinWalk"] = {"class": "copy", "cols": ["ID", "demographic_no", "formCreated", "formEdited"]}
+        source = o19etl.introspect_columns(self.plain, self.src)
+        for table, value in [(t, "'WHO'") for t in tables] + [("formGrowth0_36", "'CDC'")]:
+            with self.subTest(table=table, value=value):
+                self.plain(f"INSERT INTO {self.src}.{table} VALUES (101,{value})")
+                for province in ("on", "bc"):
+                    checks = source, self.target, self.rules, province
+                    problems = o19forms.precheck(self.plain, self.src, *checks)
+                    self.assertIn(table.lower(), problems[0].lower())
+                    self.assertEqual(o19forms.verify(self.plain, self.src, self.dst, *checks), ([], problems))
+                self.plain(f"DELETE FROM {self.src}.{table}")
+        for value in ("1", "7", "NULL", "0"):
+            with self.subTest(archived=value):
+                self.plain(f"INSERT INTO {self.src}.form2minwalk (ID, Archived) VALUES (1,{value})")
+                problems = o19forms.precheck(self.plain, self.src, source, self.target, self.rules, "on")
+                self.assertEqual(bool(problems), value != "0", problems)
+                self.plain(f"DELETE FROM {self.src}.form2minwalk")
+        self.assertFalse(self.raw(self.dst, ROURKE[1]))
+        self.assertFalse(self.plain(f"SHOW TABLES FROM {self.arch}"))
+
     def test_answers_without_a_saved_form_are_archived_and_the_others_copied(self):
         # OSCAR Pro keeps the answers of Rourke 2020 in the same table. Both programs commit the answers
         # before the form, so a failed save leaves answers alone. The ids of two editions can be equal.

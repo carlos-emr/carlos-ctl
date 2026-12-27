@@ -3890,13 +3890,58 @@ def check_locked_notes(c):
     return locked_notes
 
 
+# Check these parents independently of the generic vendor-table archive policy.
+SPLIT_ROURKE = frozenset(["formrourke2009_base"] + ["formrourke2009_page" + str(i) for i in range(1, 5)])
+
+
+def unsupported_form_history(names, columns, copied, count):
+    """Check the source before archive sign-off, live copying and verification.
+
+    OSCAR Pro can mark a saved form archived. No chart form in this importer
+    maps that status to a live archive control. A preservation column would
+    leave the original visit visible as active. Restrict the check to copied
+    chart parents so a flag on an unrelated table keeps its own policy.
+    """
+    parents = {name.lower() for name in copied if name.lower().startswith("form") or name.lower() == "wcb"}
+    problems = []
+    for table in sorted(names):
+        name = table.lower()
+        if name in SPLIT_ROURKE:
+            if count(table):
+                problems.append("{0}: the split Rourke 2009 history needs a separate OSCAR Pro migration "
+                                "that reconciles the base record and all four pages by ID. Keep the complete "
+                                "source, including pages without a base record.".format(table))
+            continue
+        if name == "formrourke2020":
+            # Its answers can share the same numeric form_id with Rourke 2017.
+            # Only an absent or empty parent leaves genuinely orphaned flags.
+            if count(table):
+                problems.append("formRourke2020: this importer cannot copy saved Rourke 2020 forms "
+                                "with their answers in form_boolean_value. Keep the complete source.")
+            continue
+        if name not in parents and name != "formgrowth0_36":
+            continue
+        fields = {field.lower() for field in columns.get(table, {})}
+        if name == "formgrowth0_36" and "chart_type" in fields and count(table):
+            problems.append("formGrowth0_36: the source records a growth chart type. This importer "
+                            "cannot preserve the choice of CDC or WHO chart. Keep the complete source.")
+            continue
+        if (name in parents and {"id", "demographic_no", "formcreated", "formedited", "archived"} <= fields
+                and count(table, "NOT (BINARY `archived` <=> BINARY '0')")):
+            problems.append("{0}: the source has archived forms or an unknown archive status. "
+                            "CARLOS could show these visits as active. Keep the complete source.".format(table))
+    return problems
+
+
 def check_unknown_tables(c):
     """B2: tables the manifest has never heard of, and their row counts."""
     count = c.count
     findings = c.findings
     tables = c.tables
     # --- B2: tables the manifest does not know ---------------------------
-    unknown = sorted(t for t in tables if t not in KNOWN_TABLES)
+    # These editions get a non-waivable clinical check even on unknown tables.
+    unknown = sorted(t for t in tables if t not in KNOWN_TABLES
+                     and t.lower() != "formrourke2020" and t.lower() not in SPLIT_ROURKE)
     unknown_with_rows = {}
     for t in unknown:
         n = count(t)
@@ -5824,6 +5869,9 @@ def run_checks(query, properties=None, province="on", accepted=(),
     check_carried_credentials(c)
     check_oauth_grants(c)
     locked_notes = check_locked_notes(c)
+    copied = (name for name, kind in KNOWN_TABLES.items() if kind == "copy")
+    for problem in unsupported_form_history(c.live_names, c.columns, copied, c.count):
+        findings.append(finding("unsupported-form-history", BLOCKER, "unsupported chart form history", problem))
     check_unknown_tables(c)
     check_patient_data_in_absent_tables(c)
     check_preserved_class_rows(c)

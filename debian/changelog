@@ -3,6 +3,8 @@ carlos-ctl (1.6.2) resolute; urgency=medium
   * Read format 9 OSCAR 19 schema maps and retain support for older maps.
     Preserve Rourke 2009 history in Ontario and both BC layouts, including
     original nulls, zeros and columns absent from earlier visits.
+  * Stop imports that cannot preserve OSCAR Pro archived visits, chart
+    standards, split histories or links to shared Rourke answers.
   * Report package media and support explicitly approved print corrections.
 
  -- CARLOS EMR Maintainers <michael@maplecreekmedical.ca>  Sun, 27 Dec 2026 05:37:00 +0000

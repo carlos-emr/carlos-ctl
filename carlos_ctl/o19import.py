@@ -2219,7 +2219,7 @@ def run_p2(ctx) -> Dict:
         report["findings"].append(o19_preflight.finding(
             "native-form-package-contract", o19_preflight.BLOCKER,
             "incompatible native form migration", problem))
-    if not form_problems:
+    if not form_problems and not any(f["id"] == "unsupported-form-history" for f in report["findings"]):
         report["findings"].extend(other_answer_findings(query, staged_names))
     billing_problems = o19billing.manifest_problems(
         o19map_schema.TABLES,

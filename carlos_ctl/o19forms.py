@@ -9,6 +9,8 @@ queries here are read-only and return counts, never chart data. Only
 """
 import re
 
+from . import o19_preflight
+
 RULE = "verbatim-v1"
 ROURKE = ("formRourke2017", "form_boolean_value")
 BCAR = ("formBCAR2020", "formBCAR2020Data", "formBCAR2020Text")
@@ -162,7 +164,15 @@ def _wide_problems(entry, source, target, province):
 
 
 def _active(query, src, src_info, dst_info, entries, province):
-    problems = manifest_problems(entries, src_info, province)
+    def count(table, where=None):
+        sql = "SELECT EXISTS(SELECT 1 FROM " + _table(src, table)
+        if where:
+            sql += " WHERE " + where
+        return int(query(sql + ")")[0][0])
+
+    copied = (name for name, entry in entries.items() if entry.get("class") == "copy")
+    problems = o19_preflight.unsupported_form_history(src_info, src_info, copied, count)
+    problems.extend(manifest_problems(entries, src_info, province))
     problems.extend(province_problems(query, src, src_info, province, entries))
     # Never fall back to archive-only storage, even if every extra answer is blank.
     original = src_info.get(R2009, {})

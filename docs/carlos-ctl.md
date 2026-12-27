@@ -765,17 +765,33 @@ import, and no `--accept` option changes that: the root-only
 form number and patient number, after a dry run too. A person has to decide
 about it.
 
+**OSCAR Pro and other source variants.** Stop if preflight reports
+unsupported chart form history. The split OSCAR Pro Rourke 2009 layout needs
+a separate migration that reconciles `formRourke2009_base` and
+`formRourke2009_page1` through `formRourke2009_page4` by ID. Rows in any one
+of those tables stop this import, even without the corresponding view or
+parent. This importer also cannot put a saved `formRourke2020` revision and
+its checkbox answers together in the live chart. It also cannot preserve the
+CDC or WHO chart selection in a populated `formGrowth0_36` with
+`chart_type`, or the visibility of a mapped chart form with a nonzero or
+NULL `archived` status. Even an explicit zero on every record does not
+establish schema compatibility. For example, the OSCAR Pro Rourke 2017 table
+has an additional status column and the shared answer table can have a
+different key collation. Keep a complete copy of the original database. Do
+not delete those columns or rows to pass preflight. No archive sign-off
+clears these checks.
+
 `form_boolean_value` holds the checkbox answers of several editions. The
 import copies an answer when it names `formRourke2017` exactly, that saved
 form is in the source, and the question has a name. Every other answer is
-archived with all its columns, at `o19_archive.form_boolean_value` and in the
-CARLOS database as `import_archived_form_boolean_value`. OSCAR Pro, for
-example, keeps the answers of Rourke 2020 in the same table. Both programs can
-also leave answers behind when saving a form fails, because they store the
-answers first. CARLOS does not show archived answers. They never stop the
-import and need no `--accept` option: the dry run and the report of the import
-give their number for each form name. P4, P7 and `--cleanup` compare both
-archives with the source, row by row. carlos-ctl 1.5.5 refused such a source.
+archived with all its columns, once the history checks pass, at
+`o19_archive.form_boolean_value` and in the CARLOS database as
+`import_archived_form_boolean_value`. For example, a failed save may leave
+checkbox answers without a parent. With no saved 2020 parent, the 2020 flags
+stay in the archives even when a saved 2017 form has the same ID. CARLOS
+does not show these answers. The dry run and the import report give their
+number for each form name. P4, P7 and `--cleanup` compare both archives with
+the source, row by row. carlos-ctl 1.5.5 refused such a source.
 
 On resume, an interrupted native copy can reuse a committed table only
 if the saved checkpoint records the start and the source and destination
