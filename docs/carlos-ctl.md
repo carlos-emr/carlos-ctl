@@ -277,13 +277,17 @@ sudo carlos-ctl forms install ./my-form-1.2.0.zip
   with exactly that release. It is dropped by a later install, when no saved
   record or draft refers to it and the generation has been in use for a day.
   Without an answer from MariaDB nothing is dropped.
-- `--opens SHA256` states that the new release was reviewed for the records of an
-  earlier manifest. This can affect display, editing, printing and export.
-  It has to be repeated for each later release.
+- `--opens SHA256` states that the new release was reviewed for records saved
+  with an earlier manifest. It can change how clinicians open, edit and
+  print those records. Repeat the review for each later release. FHIR export of an existing
+  versioned response still requires the release that recorded it.
 
 ### Offering a corrected print of an earlier record
 
-For a report fix, the operator can offer a corrected copy alongside the original.
+If a report clips a saved answer, an operator can install a fixed report and
+offer a corrected copy alongside the original. CARLOS renders the PDF when
+the clinician chooses **Print corrected copy**. This cannot recover a value
+that was never saved.
 Find the earlier release of the same form in `forms status --json` and use its full
 `manifest` value. The example assumes `OLD_MANIFEST` contains those 64 hex digits.
 
