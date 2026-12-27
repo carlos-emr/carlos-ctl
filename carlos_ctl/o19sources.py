@@ -219,7 +219,7 @@ def statement_session_assignments(statement, offset, mode_captures=None):
             return session_assignments(tokens, mode_captures)
 
 
-def restore_chunks(stream, spool_dir=None):
+def restore_chunks(stream, spool_dir=None, *, create_markers=None):
     """Restore original SQL with uniqueness, zero keys and diagnostics preserved.
 
     mysqldump itself sets UNIQUE_CHECKS=0, overriding --init-command. Append
@@ -228,12 +228,19 @@ def restore_chunks(stream, spool_dir=None):
     """
     mode_captures = set()
     for statement in statements(stream, spool_dir):
-        verb, _, offset = statement_info(statement)
+        verb, table, offset = statement_info(statement)
         if verb == "SET":
             statement_session_assignments(statement, offset, mode_captures)
+        # Only the statement lexer knows the boundaries of a CREATE. A
+        # chunk inside a large clinical literal can start with the same text.
+        markers = create_markers(table, statement, offset) if create_markers and verb == "CREATE" else None
+        if markers:
+            yield markers[0]
         statement.seek(0)
         for chunk in iter(lambda: statement.read(1 << 20), b""):
             yield chunk
+        if markers:
+            yield markers[1]
         if verb == "SET":
             # SQL_NOTES=0 suppresses Notes even when note_verbosity is 'all'.
             # Both controls are needed on the packaged MariaDB floor (11.4).

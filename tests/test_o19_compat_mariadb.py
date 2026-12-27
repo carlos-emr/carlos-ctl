@@ -825,6 +825,34 @@ class TestO19Compatibility(unittest.TestCase):
         self.assertIn("1265", refusal)
         self.assertNotIn("1287", refusal)
 
+    def test_only_an_empty_wide_pro_chart_definition_may_report_row_capacity(self):
+        if int(self.q("SELECT @@innodb_page_size")[0][0]) not in (16384, 32768):
+            self.skipTest("tests the 16 KiB and 32 KiB CARLOS profiles")
+        columns = ", ".join(f"`note{i}` varchar(200) DEFAULT NULL" for i in range(100))
+
+        def restore(table, value):
+            path = Path(self.temp.name) / (table + ".sql")
+            path.write_text("SET SESSION innodb_strict_mode=0;\n"
+                            f"CREATE TABLE `{table}` (\n  `ID` int NOT NULL, {columns},\n"
+                            "  `archived` tinyint(1) NOT NULL DEFAULT 0, PRIMARY KEY (`ID`)\n"
+                            ") ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci;\n"
+                            f"INSERT INTO `{table}` (ID, note1, archived) VALUES (1, 'first', {value});\n"
+                            "-- Dump completed\n")
+            diagnostics = path.with_suffix(".log")
+            argv = self.base + list(o19import.CLIENT_COMMON_ARGS) + [
+                "--init-command=" + o19import.staging_init_command(10), self.src]
+            left, right, _, refusal = o19import._stream_dump(
+                ["cat", str(path)], argv, diagnostics_path=str(diagnostics))
+            self.assertEqual((left, right), (0, 0))
+            self.assertIn("139", o19import.sql_warning_codes(diagnostics.read_text()))
+            return refusal
+
+        self.assertIsNone(restore("formPalliativeCare", 1))
+        self.assertEqual(self.q(f"SELECT ID,note1,archived FROM {self.src}.formPalliativeCare"),
+                         [["1", "first", "1"]])
+        self.assertIn("139", restore("someOtherTable", 1))
+        self.assertIn("1264", restore("formRourke", 999))
+
     def test_staging_preserves_zero_auto_increment_keys_with_or_without_a_mode_header(self):
         headers = ("", "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;\n")
         for index, header in enumerate(headers):

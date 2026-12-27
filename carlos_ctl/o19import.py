@@ -1584,6 +1584,32 @@ class RedirectScanner:
         return redirect_message(self.syntax.feed(chunk, final=final))
 
 
+# These six OSCAR Pro definitions exceed InnoDB's theoretical row
+# capacity on 16 KiB pages. Two also exceed it on 32 KiB pages. MariaDB
+# warns even when creating an empty table. Data statements must still
+# succeed without a single write warning.
+_WIDE_PRO_FORMS = frozenset(("formPalliativeCare", "formPeriMenopausal", "formRourke",
+                             "formSF36", "formSF36Caregiver", "formVTForm"))
+_EMPTY_ROW_WARNING = re.compile(
+    r"Warning(?: \(Code 139\): |\t139\t)Row size too large \(> (?:8126|16318)\)\. "
+    r"Changing some columns to TEXT or BLOB may help\. In current row format, "
+    r"BLOB prefix of 0 bytes is stored inline\.")
+
+
+def _empty_pro_form(table, statement, offset):
+    """Recognize only a plain mysqldump definition, never CREATE ... SELECT."""
+    if table not in _WIDE_PRO_FORMS:
+        return False
+    statement.seek(offset)
+    ddl = statement.read(65537)
+    return (len(ddl) <= 65536
+            and ddl.startswith(b"CREATE TABLE `" + table.encode("ascii") + b"` (")
+            and b"`archived` tinyint(1) NOT NULL DEFAULT 0" in ddl
+            and not re.search(rb"\b(?:SELECT|VALUES|AS|UNION)\b", ddl, re.I)
+            and re.search(rb"\) ENGINE=InnoDB(?: AUTO_INCREMENT=\d+)? DEFAULT CHARSET=latin1"
+                          rb"(?: COLLATE=latin1_swedish_ci)?;\Z", ddl) is not None)
+
+
 def _stream_dump(opener: List[str], restore_argv: List[str],
                  available_collations=(),
                  restore_env: Optional[Dict[str, str]] = None,
@@ -1617,9 +1643,19 @@ def _stream_dump(opener: List[str], restore_argv: List[str],
     broken = False
     redirect = None
     failure = None
+    # --show-warnings reports no statement number. Bracket only reviewed,
+    # empty definitions with private result lines, without logging the SQL.
+    nonce = os.urandom(16).hex()
+    begin, end = nonce + "_begin", nonce + "_end"
+
+    def create_markers(table, statement, offset):
+        if _empty_pro_form(table, statement, offset):
+            return tuple(f"\nSELECT '{tag}' AS stage_ddl;\n".encode("ascii") for tag in (begin, end))
+        return None
+
     try:
         for chunk in o19sources.restore_chunks(src.stdout,
-                os.path.dirname(diagnostics_path) if diagnostics_path else None):
+                os.path.dirname(diagnostics_path) if diagnostics_path else None, create_markers=create_markers):
             # the whole stream is scanned, not only its head: a USE /
             # CREATE DATABASE anywhere would steer the rest of the dump
             # (the account's grants and --one-database are the backstops)
@@ -1655,8 +1691,14 @@ def _stream_dump(opener: List[str], restore_argv: List[str],
     diagnostics.seek(0)
     warnings = set()
     errors = set()
+    in_definition = False
     for line in diagnostics:
-        text = line.decode("utf-8", "replace")
+        text = line.decode("utf-8", "replace").rstrip("\r\n")
+        if text in (begin, end):
+            in_definition = text == begin
+        elif in_definition and _EMPTY_ROW_WARNING.fullmatch(text):
+            in_definition = False
+            continue
         warnings.update(sql_warning_codes(text))
         errors.update(re.findall(r"^ERROR\s+(\d+)\b", text))
     diagnostics.close()
