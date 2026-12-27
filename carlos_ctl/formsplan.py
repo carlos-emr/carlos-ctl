@@ -159,6 +159,7 @@ class Request:
     #: Granted with this command, by member of the policy.
     grants: Dict[str, Set[str]] = field(default_factory=dict)
     opens: Tuple[str, ...] = ()
+    print_corrections: Tuple[str, ...] = ()
     required: bool = False
     history: bool = False
     unrevoke: bool = False
@@ -203,7 +204,7 @@ def install(installed: Installed, request: Request, site: Site) -> Plan:
                          "command with\n  " + " ".join(dict.fromkeys(grant.argument(key) for _, grant, key in missing)))
     _check_sources(plan, packages, site)
     if plan.changed:
-        _drop_unused(plan, installed, site)
+        _drop_unused(plan, installed, site, keep=request.print_corrections)
     _check_records(plan, installed, site)
     plan.notes += [text for _, forms, text in earlier_records(plan.items.values(), site.references or {},
                                                               site.sources) if forms]
@@ -229,10 +230,11 @@ def _refuse_unknown_options(packages: Sequence[Package], request: Request) -> No
                                                             for key in getattr(package, grant.member)}
         if unused:
             raise FormsError(f"no package of this command asks for the {grant.name} {', '.join(sorted(unused))}")
-    if request.opens and len(packages) != 1:
-        raise FormsError("--opens is a decision about one package; install that package alone")
-    if request.opens and request.history:
-        raise FormsError("--opens needs the package to be active; do not combine it with --history")
+    for flag, digests in (("--opens", request.opens), ("--print-correction", request.print_corrections)):
+        if digests and len(packages) != 1:
+            raise FormsError(f"{flag} is a decision about one package; install that package alone")
+        if digests and request.history:
+            raise FormsError(f"{flag} needs the package to be active; do not combine it with --history")
 
 
 def _version(release: str) -> Tuple[int, ...]:
@@ -268,6 +270,7 @@ def _put(plan: Plan, installed: Installed, package: Package, request: Request, s
            **{grant.member: sorted(grants[grant.member] & set(getattr(package, grant.member))) for grant in GRANTS
               if state == "active" or not grant.active_only},
            "opens": sorted({*request.opens, *(item or {}).get("opens", ())}),
+           "printCorrections": sorted({*request.print_corrections, *(item or {}).get("printCorrections", ())}),
            "required": state == "active" and (request.required or bool((old or {}).get("required")))}
     new = {key: value for key, value in new.items() if value not in ([], False)}
     if item is not None and _same(item, new):
@@ -278,7 +281,7 @@ def _put(plan: Plan, installed: Installed, package: Package, request: Request, s
             plan.say("unchanged", name)
         return grants
     plan.changed = True
-    details = [f"sha256 {package.digest}", _storage(package)]
+    details = [f"sha256 {package.digest}", package.summary(), _storage(package)]
     before = old or item or {}
     for grant in GRANTS:
         details += _added(grant.allows, new, before, grant.member)
@@ -295,16 +298,52 @@ def _put(plan: Plan, installed: Installed, package: Package, request: Request, s
     else:
         if old["manifest"] in plan.items:
             _retire(plan.items[old["manifest"]])
+        for digest in sorted(set(old.get("printCorrections", ())) - set(new.get("printCorrections", ()))):
+            plan.warnings.append(f"{name} will no longer offer a corrected print for {digest}. "
+                                 "Use --print-correction again to enable it for this release.")
         records = f"{site.uses(old['manifest'])}" if site.references is not None else "the"
         plan.say("update", f"{package.id} {old['release']} -> {package.release}  {title}",
                  f"{records} saved records of {old['release']} keep that release", *details)
     plan.items[package.digest] = new
+    _check_print_corrections(plan, new, site)
     return grants
 
 
 def _retire(item: dict, state: str = "history") -> None:
     item["state"] = state
     item.pop("required", None)
+    item.pop("printCorrections", None)
+
+
+def _check_print_corrections(plan: Plan, new: dict, site: Site) -> None:
+    """The operator chooses the exact releases. CARLOS checks their report compatibility."""
+    for digest in new.get("printCorrections", ()):
+        original = plan.items.get(digest)
+        if (not original or original["state"] != "history" or original["id"] != new["id"]
+                or _version(original["release"]) >= _version(new["release"])):
+            raise FormsError(f"--print-correction {digest} needs an earlier installed, non-revoked release "
+                             f"of {new['id']}")
+        count = f" ({site.uses(digest)} saved records)" if site.references is not None else ""
+        plan.say("print only", f"{new['id']} {original['release']} via {new['release']}{count}", digest)
+    if new["state"] == "active" and (new.get("opens") or new.get("printCorrections")):
+        active = [item for item in plan.items.values() if item["state"] == "active"]
+        readers = {digest for item in active for digest in item.get("opens", ())}
+        printers = {digest for item in active for digest in item.get("printCorrections", ())}
+        if readers & printers:
+            raise FormsError("--opens and --print-correction cannot target the same manifest: "
+                             + ", ".join(sorted(readers & printers)))
+
+
+def _forget_print_target(plan: Plan, digest: str) -> None:
+    """An earlier package that leaves the catalogue or is revoked cannot be printed."""
+    for item in plan.items.values():
+        if digest in item.get("printCorrections", ()):
+            rest = [source for source in item["printCorrections"] if source != digest]
+            if rest:
+                item["printCorrections"] = rest
+            else:
+                del item["printCorrections"]
+            plan.say("stop print", f"corrected print for {digest} is no longer available")
 
 
 def _same(item: dict, new: dict) -> bool:
@@ -386,14 +425,15 @@ def _check_sources(plan: Plan, packages: Sequence[Package], site: Site) -> None:
                          + "\nReview and change it with 'carlos-ctl forms inventory apply FILE'.")
 
 
-def _drop_unused(plan: Plan, installed: Installed, site: Site) -> None:
+def _drop_unused(plan: Plan, installed: Installed, site: Site, *, keep: Tuple[str, ...] = ()) -> None:
     """Forget old releases that no record refers to. Without the database nothing is forgotten."""
     if site.references is None or installed.name is None or formsroot.age(installed.name) < SETTLED:
         return
     for digest, item in installed.items.items():
-        if item["state"] == "history" and digest not in site.references \
+        if item["state"] == "history" and digest not in site.references and digest not in keep \
                 and plan.items[digest]["state"] == "history":
             del plan.items[digest]
+            _forget_print_target(plan, digest)
             plan.say("drop", f"{item['id']} {item['release']}", "no saved record refers to it")
 
 
@@ -429,6 +469,7 @@ def remove(installed: Installed, form: str, site: Site, *, release: Optional[str
     records = f"{site.uses(item['manifest'])}" if site.references is not None else "the"
     _retire(item, "revoked" if revoke else "history")
     if revoke:
+        _forget_print_target(plan, item["manifest"])
         plan.say("revoke", f"{form} {item['release']}",
                  f"{records} records that were saved with it can no longer be opened with this form",
                  "the records themselves stay in the database")
@@ -476,6 +517,7 @@ def rollback(installed: Installed, target: Installed, site: Site, find) -> Plan:
             if package is not None:
                 plan.changed = True
                 plan.items[digest], plan.packages[digest] = dict(item), package
+                _forget_print_target(plan, digest)
                 plan.say("revoked", f"{item['id']} {item['release']}", "stays revoked")
     if plan.inventory != target.inventory:
         plan.changed = True

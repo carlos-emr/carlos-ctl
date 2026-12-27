@@ -296,7 +296,8 @@ def _install(options) -> int:
             log(file.heading(packages))
         request = formsplan.Request(
             packages, {grant.member: set(getattr(options, grant.member)) for grant in formsplan.GRANTS},
-            tuple(options.opens), options.required, options.history, options.unrevoke, reviewed)
+            opens=tuple(options.opens), print_corrections=tuple(options.print_correction), required=options.required,
+            history=options.history, unrevoke=options.unrevoke, reviewed=reviewed)
         plan = formsplan.install(installed, request, site)
         _compare_inventory(plan, database, site)
         status = _carry_out(root, installed, plan, "install", options, site.references)
@@ -408,6 +409,7 @@ def _verify(options) -> int:
             good = good and (misfit or verdict.state(package.digest) == formsverifier.GOOD)
             print(f"{package.id} {package.release}  {formsverifier.GOOD if misfit else verdict.explain(package.digest)}")
             print(f"  sha256 {package.digest}")
+            print(f"  {package.summary()}")
             if misfit and package.stores_in not in unknown:
                 print(f"  does not fit this site yet: {verdict.packages[package.digest][1]}")
             for grant in formsplan.GRANTS:
@@ -632,6 +634,8 @@ def report(root: formsroot.Root, database: Optional[formsdb.Database], quick: bo
     for digest, item in sorted(installed.items.items(), key=lambda pair: (pair[1]["id"], pair[1]["state"])):
         entry = {"id": item["id"], "release": item["release"], "manifest": digest, "state": item["state"],
                  "required": bool(item.get("required")), "health": "ok", "detail": ""}
+        if item.get("printCorrections"):
+            entry["printCorrections"] = item["printCorrections"]
         if digest in installed.damaged:
             entry.update(health="DAMAGED", detail=installed.damaged[digest])
         elif item["state"] != "revoked" and verdict is not None and verdict.state(digest) != formsverifier.GOOD:
@@ -735,6 +739,8 @@ def _print_status(result: dict, quick: bool) -> None:
             records = f"  {entry['records']} records" if "records" in entry else ""
             print(f"  {entry['id']} {entry['release']}{records}{'  required' if entry['required'] else ''}"
                   + (f"  {entry['health']}" if entry["health"] != "ok" else ""))
+            for digest in entry.get("printCorrections", ()):
+                print(f"    corrected print for {digest}")
     alone = [entry for entry in result["sources"] if not entry["forms"] and entry.get("rows") != 0]
     if alone:
         print("\nhistorical sources without a form (listed in the chart from the site inventory)")
@@ -907,6 +913,8 @@ def _parser() -> argparse.ArgumentParser:
     install.add_argument("--history", action="store_true", help="only for records that were saved with this release")
     install.add_argument("--opens", action="append", default=[], type=_digest, metavar="SHA256",
                          help="this release was reviewed to present the records of that earlier manifest")
+    install.add_argument("--print-correction", action="append", default=[], type=_digest, metavar="SHA256",
+                         help="offer a corrected print for this earlier installed manifest only; repeat for more")
     install.add_argument("--unrevoke", action="store_true", help="install a release that was revoked here")
     remove = command(commands, "remove", _remove, "stop new records of a form; saved records stay readable", changes=True)
     remove.add_argument("id", metavar="ID", help="id of the form")

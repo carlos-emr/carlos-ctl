@@ -30,6 +30,34 @@ class InstallTest(FormsTestCase):
             self.assertIn(mode, ("0o40750", "0o100640"), path)
         self.assertEqual(sorted(os.listdir(self.path)), ["CURRENT", "HISTORY", "generations"])
 
+    def test_unsigned_zip_carries_the_form_and_all_media_without_a_known_digest(self):
+        declared = {"type": "carlos-modular", "version": "1.0.0"}
+        files = {"assets/figure.png": b"FAKE image", "assets/print/sheet.pdf": b"FAKE report"}
+        package = self.package("unseen", extra=files,
+                               manifest={"formStandard": declared, "license": "FAKE licence",
+                                         "extensions": {"https://example.org/metadata": "opaque"}})
+        archive = shutil.make_archive(os.path.join(self.temporary, "portable"), "zip", package)
+        digest = digest_of(package)
+        shutil.rmtree(package)
+        summary = "carlos-modular 1.0.0  images: 1  PDFs: 1  licence: FAKE licence"
+        self.assertIn(summary, self.ok("verify", archive))
+        self.assertIn(summary, self.install(archive))
+        name = self.root.current()
+        item, = self.root.policy(name)
+        self.assertEqual(item["manifest"], digest)
+        self.assertNotIn("extensions", item)
+        directory = os.path.join(self.root.generation(name), item["path"])
+        self.assertEqual(digest_of(directory), digest)
+        for path, data in files.items():
+            with open(os.path.join(directory, path), "rb") as fh:
+                self.assertEqual(fh.read(), data)
+
+    def test_an_extension_cannot_grant_permissions(self):
+        package = self.package(registration=aliases("/form/a"), manifest={
+            "extensions": {"https://example.org/permissions": '{"addresses":["/form/a"]}'}})
+        self.refused("install", package, "--yes", says="--grant-address")
+        self.assertIsNone(self.root.current())
+
     def test_an_archive_and_a_directory_together(self):
         archive = os.path.join(self.temporary, "second.tar.gz")
         with tarfile.open(archive, "w:gz") as bundle:
@@ -536,6 +564,86 @@ class OpensTest(FormsTestCase):
         # The next release must have been reviewed for them too.
         self.refused("install", self.package(release="1.1.0"), "--yes", says="repeat --opens")
         self.ok("install", self.package(release="1.1.0"), "--opens", "a" * 64, "--yes")
+
+
+class PrintCorrectionTest(FormsTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.first = self.package()
+        self.install(self.first)
+        self.digest = digest_of(self.first)
+        self.next = self.package(release="1.0.1")
+
+    def active_policy(self):
+        return next(item for item in self.root.policy(self.root.current())
+                    if item["state"] == "active" and item["id"] == "fake-visit")
+
+    def test_explicit_grant_is_print_only_and_a_later_release_needs_a_new_decision(self):
+        self.saved(self.first, records=2)
+        before = self.root.current()
+        command = ("install", self.next, "--print-correction", self.digest)
+        output = self.ok(*command, "--dry-run")
+        self.assertIn("print only", output)
+        self.assertIn("1.0.0 via 1.0.1 (2 saved records)", output)
+        self.assertEqual(self.root.current(), before)
+        self.ok(*command, "--yes")
+        self.assertEqual(self.active_policy()["printCorrections"], [self.digest])
+        self.assertNotIn("opens", self.active_policy())
+        self.assertIn("nothing to change", self.install(self.next))
+        self.assertIn(f"corrected print for {self.digest}", self.ok("status"))
+        self.assertIn("will no longer offer", self.install(self.package(release="1.0.2")))
+        for item in self.root.policy(self.root.current()):
+            self.assertNotIn("printCorrections", item)
+        self.assertEqual(self.states()[("fake-visit", "1.0.0")], "history")
+
+    def test_history_unknown_wrong_form_self_and_overlapping_grants_are_refused(self):
+        other = self.package("fake-other")
+        self.install(other)
+        self.refused("install", self.next, "--print-correction", self.digest, "--history", "--yes",
+                     says="--print-correction needs the package to be active")
+        self.refused("install", self.next, other, "--print-correction", self.digest, "--yes",
+                     says="decision about one package")
+        self.refused("install", self.next, "--opens", self.digest, "--print-correction", self.digest, "--yes",
+                     says="cannot target the same manifest")
+        self.ok("remove", "fake-visit", "--revoke", "--yes")
+        for value in (self.digest, digest_of(other), digest_of(self.next), "0" * 64):
+            with self.subTest(digest=value):
+                self.refused("install", self.next, "--print-correction", value, "--yes",
+                             says="needs an earlier installed, non-revoked release")
+
+    def test_a_revoke_also_clears_the_print_policy_across_rollback(self):
+        self.install(self.next, "--print-correction", self.digest)
+        with_grant = self.root.current()
+        self.refused("install", self.next, "--opens", self.digest, "--yes",
+                     says="cannot target the same manifest")
+        self.ok("remove", "fake-visit", "--release", "1.0.0", "--revoke", "--yes")
+        self.assertNotIn("printCorrections", self.active_policy())
+        self.ok("rollback", with_grant, "--yes")
+        self.assertNotIn("printCorrections", self.active_policy())
+        self.assertEqual(self.states()[("fake-visit", "1.0.0")], "revoked")
+
+    def test_a_reviewed_history_release_is_still_present_after_installation(self):
+        self.install(self.next)
+        self.settle()
+        self.install(self.next, "--print-correction", self.digest)
+        self.assertEqual(self.active_policy()["printCorrections"], [self.digest])
+        self.assertEqual(self.states()[("fake-visit", "1.0.0")], "history")
+
+    def test_pruning_an_unused_release_only_drops_its_own_mapping(self):
+        self.install(self.next)
+        second = self.saved(self.next, release="1.0.1")
+        self.install(self.package(release="1.0.2"), "--print-correction", self.digest, "--print-correction", second)
+        self.assertEqual(self.active_policy()["printCorrections"], sorted([self.digest, second]))
+        self.settle()
+        self.install(self.package("fake-other"))
+        self.assertEqual(self.active_policy()["printCorrections"], [second])
+
+    def test_carlos_can_reject_an_incompatible_report_without_changing_the_active_generation(self):
+        self.application.problems.append("incompatible corrected print")
+        before = self.root.current()
+        self.refused("install", self.next, "--print-correction", self.digest, "--yes", says="incompatible")
+        self.assertEqual(self.root.current(), before)
 
 
 class RemoveTest(FormsTestCase):

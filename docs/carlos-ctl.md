@@ -166,7 +166,7 @@ See [Native forms](#native-forms-1) for how these work together.
 |---|---|
 | `forms status [--json] [--quick]` | The generation in use, every form with its state and number of saved records, historical sources without a form, and everything that is wrong. Exit status 0: in order; 1: a problem; 3: something could not be checked, for example because MariaDB did not answer. `--quick` neither asks CARLOS nor counts historical rows |
 | `forms verify DIR\|ARCHIVE...` | Check packages without installing them. `--grants FILE` also compares a file of reviewed permissions with them |
-| `forms install DIR\|ARCHIVE...` | Install or update forms. Shows the change and asks (`--dry-run`, `--yes`). `--grants FILE`, `--grant-source KEY`, `--grant-setting NAME`, `--grant-address PATH`, `--grant-name NAME`, `--fitting`, `--required`, `--history`, `--opens SHA256`, `--unrevoke` |
+| `forms install DIR\|ARCHIVE...` | Install or update forms. Shows the change and asks (`--dry-run`, `--yes`). `--grants FILE`, `--grant-source KEY`, `--grant-setting NAME`, `--grant-address PATH`, `--grant-name NAME`, `--fitting`, `--required`, `--history`, `--opens SHA256`, `--print-correction SHA256`, `--unrevoke` |
 | `forms remove ID` | Stop new records of a form. Saved records stay readable, unless `--revoke` is given. `--release`, `--allow-required` |
 | `forms rollback [GENERATION]` | Go back to the previous generation, or to the one named |
 | `forms list-generations [--json]` | The generations on this host |
@@ -204,7 +204,11 @@ transport, exact delegation scope, lifecycle, compatibility and completion rules
 
 ## Native forms
 
-A native form is a package of data files: questions, layout, rules and texts.
+A native form package carries the FHIR R4 Questionnaire, its layout, rules,
+translations, images and PDF templates. No media needs to be installed in
+CARLOS beforehand. A clinic can install a new unsigned package without an
+external catalogue or a list of expected digests. The installer checks the files
+against the supplied manifest. The manifest digest identifies that exact release.
 CARLOS reads the packages; `carlos-ctl` decides which ones are there. A package
 contains no code that runs, and it cannot give itself access to anything. The
 operator sees what it asks for, and decides.
@@ -237,6 +241,12 @@ sudo carlos-ctl forms install ./my-form-1.2.0.zip
 
 - A package is a directory, a zip or a tar archive. Links, unlisted files, wrong
   digests, paths that lead out of the package and oversized archives are refused.
+- The installer shows the declared form standard, counts of images and PDFs,
+  and the licence. A v1 package without `formStandard` uses the original
+  `carlos-modular` reader at version `1.0.0`. The installed CARLOS schema
+  determines which declarations it accepts. Optional manifest `extensions`
+  stay with the package. Their identifiers are never fetched and their contents
+  confer no permissions.
 - The plan shows what the package may do. In an update, `(NEW)` marks what the
   release before it could not do.
 - Four things are never given silently. Without a permission the command stops,
@@ -268,7 +278,31 @@ sudo carlos-ctl forms install ./my-form-1.2.0.zip
   record or draft refers to it and the generation has been in use for a day.
   Without an answer from MariaDB nothing is dropped.
 - `--opens SHA256` states that the new release was reviewed for the records of an
-  earlier manifest. It has to be repeated for each later release.
+  earlier manifest. This can affect display, editing, printing and export.
+  It has to be repeated for each later release.
+
+### Offering a corrected print of an earlier record
+
+For a report fix, the operator can offer a corrected copy alongside the original.
+Find the earlier release of the same form in `forms status --json` and use its full
+`manifest` value. The example assumes `OLD_MANIFEST` contains those 64 hex digits.
+
+```bash
+sudo carlos-ctl forms install ./my-form-1.2.1.zip --print-correction "$OLD_MANIFEST" --dry-run
+sudo carlos-ctl forms install ./my-form-1.2.1.zip --print-correction "$OLD_MANIFEST"
+```
+
+Install one active package at a time for this option. Repeat `--print-correction`
+for each earlier installed release that needs the fix. CARLOS checks compatibility
+before activating the change. A corrected print leaves saved answers, normal
+printing and FHIR export with their original release. The same earlier manifest
+cannot also be listed under `--opens`.
+
+The option only applies to the active release you chose. A subsequent release
+needs an explicit decision again. Revoking or dropping the original release also
+removes its corrected print. `forms status` shows the mappings in effect.
+
+### Removing and restoring releases
 
 `forms remove` stops new records. `forms remove --revoke` also stops opening the
 records of that release, and a rollback does not undo that; `--unrevoke` does.
