@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from carlos_ctl.o19manifest import SCHEMA_MANIFEST_FORMAT
+from carlos_ctl.o19manifest import manifest_format
 
 from .consent_feature import classify, ConsentFeatureError
 
@@ -232,8 +232,9 @@ class TestConsentFeature(unittest.TestCase):
                     classify(self.root)
 
     def test_manifest_format_and_kind_must_match_the_actual_schema_contract(self):
+        next_format = manifest_format("o19map-schema") + 1
         for field, value in (("format", True), ("format", "1"), ("format", 1.0),
-                             ("format", 0), ("format", SCHEMA_MANIFEST_FORMAT + 1), ("format", None), ("kind", "wrong"),
+                             ("format", 0), ("format", next_format), ("format", None), ("kind", "wrong"),
                              ("kind", None)):
             with self.subTest(field=field, value=value):
                 self.fixture()
@@ -241,18 +242,26 @@ class TestConsentFeature(unittest.TestCase):
                 with self.assertRaises(ConsentFeatureError):
                     classify(self.root)
 
-    def test_schema_protocol_two_preserves_the_complete_consent_contract(self):
+    def test_all_schema_formats_through_the_current_one_preserve_the_consent_contract(self):
         self.fixture(True, True, True)
-        self.change_manifest(lambda model: model.update({"format": 2}))
-        self.assertTrue(classify(self.root))
+        for version in range(1, manifest_format("o19map-schema") + 1):
+            with self.subTest(version=version):
+                self.change_manifest(lambda model: model.update({"format": version}))
+                self.assertTrue(classify(self.root))
 
-    def test_current_schema_requires_complete_consent_in_both_provinces(self):
-        self.fixture(True, True, True)
-        self.change_manifest(lambda model: model.update({"format": SCHEMA_MANIFEST_FORMAT}))
-        self.assertTrue(classify(self.root))
-        self.change_manifest(lambda model: model["PROFILES"]["bc"]["TABLES"]["Consent"].pop("value_exprs"))
-        with self.assertRaises(ConsentFeatureError):
-            classify(self.root)
+    def test_current_schema_rejects_missing_consent_expressions_in_either_province(self):
+        for province in ("ON", "BC"):
+            with self.subTest(province=province):
+                self.fixture(True, True, True)
+
+                def edit(model):
+                    model["format"] = manifest_format("o19map-schema")
+                    profile = model if province == "ON" else model["PROFILES"]["bc"]
+                    del profile["TABLES"]["Consent"]["value_exprs"]
+
+                self.change_manifest(edit)
+                with self.assertRaisesRegex(ConsentFeatureError, f"^{province}: incomplete Consent ranking expressions"):
+                    classify(self.root)
 
     def test_missing_or_unreadable_evidence_is_not_absence(self):
         self.fixture()
