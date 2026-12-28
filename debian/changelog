@@ -7,6 +7,10 @@ carlos-ctl (1.6.2) resolute; urgency=medium
     Preserve archive status and growth standards. Rejoin Rourke 2009 pages,
     and attach 2017 and 2020 answers to their own edition and visit.
   * Report package media and support explicitly approved print corrections.
+  * On upgrade, replace the unedited nginx proxy-params.conf that 2026.08.0
+    alpha13 to beta12 installed. It was taken for an edited file, so those
+    servers missed every later change to it, including the one that stops a
+    duplicated Cross-Origin-Resource-Policy header.
 
  -- CARLOS EMR Maintainers <michael@maplecreekmedical.ca>  Sun, 27 Dec 2026 05:37:00 +0000
 

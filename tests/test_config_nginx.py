@@ -11,9 +11,12 @@ listeners and fall back to a restart."""
 import contextlib
 import io
 import os
+import stat
 import subprocess
+import tempfile
 import types
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from carlos_ctl import config
@@ -386,6 +389,49 @@ class TestNginxRendering(unittest.TestCase):
                 self.assertIn("listen 0.0.0.0:80;", rendered["listen-http.conf"])
                 self.assertEqual("listen [::]:80;" in rendered["listen-http.conf"], available)
                 self.assertEqual("listen [::]:443 ssl;" in rendered["listen-https.conf"], available)
+
+
+class TestProxyParamsUpgrade(unittest.TestCase):
+    """proxy-params.conf is not a dpkg conffile: only this step brings a server the new one."""
+
+    NEW = b"# this release\nproxy_max_temp_file_size 0;\n"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.target = Path(temporary.name, "proxy-params.conf")
+        self.template = Path(temporary.name, "skel.conf")
+        self.template.write_bytes(self.NEW)
+
+    def _install(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out):
+            config._install_proxy_params(str(self.target), str(self.template))
+        return out.getvalue()
+
+    def test_every_version_a_release_shipped_is_replaced(self):
+        shipped = sorted(Path(__file__).with_name("fixtures").joinpath("proxy-params").glob("*.conf"))
+        self.assertEqual(len(shipped), len(config._STOCK_PROXY_PARAMS_SHA256))
+        for release in shipped:
+            with self.subTest(release=release.stem):
+                self.target.write_bytes(release.read_bytes())
+                self.target.chmod(0o600)
+                self.assertIn("replacing the unedited nginx proxy-params.conf", self._install())
+                self.assertEqual(self.target.read_bytes(), self.NEW)
+                self.assertEqual(stat.S_IMODE(self.target.stat().st_mode), 0o644)
+                self.assertEqual(self._install(), "", "the new file is left alone")
+
+    def test_a_version_the_operator_edited_is_kept(self):
+        for release in Path(__file__).with_name("fixtures").joinpath("proxy-params").glob("*.conf"):
+            with self.subTest(release=release.stem):
+                edited = release.read_bytes().replace(b"proxy_read_timeout    300s;", b"proxy_read_timeout    900s;")
+                self.assertNotEqual(edited, release.read_bytes())
+                self.target.write_bytes(edited)
+                self._install()
+                self.assertEqual(self.target.read_bytes(), edited)
+
+    def test_a_missing_file_is_installed(self):
+        self._install()
+        self.assertEqual(self.target.read_bytes(), self.NEW)
 
 
 class TestBindAddressCanonicalisation(unittest.TestCase):
