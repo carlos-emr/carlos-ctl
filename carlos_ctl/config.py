@@ -43,21 +43,27 @@ PROVINCE_SCHEMA = {"on": "on", "bc": "bc", "other": "on"}
 WILDCARD_IPV4 = "0.0.0.0"  # nosec B104
 
 
-_LEGACY_PROXY_PARAMS_SHA256 = "2afb77a7ee504c3fe37f1714b0b5584551511351d32acc6611a14e302df79837"
+# proxy-params.conf exactly as earlier releases shipped it. A file that matches is one nobody
+# edited, so an upgrade replaces it. When CARLOS changes the file after a release has shipped it,
+# add the hash of the shipped version here, or upgraded servers never get the change.
+_STOCK_PROXY_PARAMS_SHA256 = frozenset({
+    "2afb77a7ee504c3fe37f1714b0b5584551511351d32acc6611a14e302df79837",  # 2026.08.0-alpha6 to alpha12
+    "23bbc6de2c5100dc328e13f7fa08269166d97bb9c2ed3b87de1f463e793cd7ae",  # 2026.08.0-alpha13 to beta12
+})
 
 
 def _install_proxy_params(target: str, template: str) -> None:
-    """Upgrade the old stock CSP-stripping fragment; preserve operator edits."""
+    """Install proxy-params.conf, replacing only an unedited version of an earlier release."""
     if os.path.exists(target):
         with open(target, "rb") as stream:
             current = stream.read()
-        if hashlib.sha256(current).hexdigest() != _LEGACY_PROXY_PARAMS_SHA256:
+        if hashlib.sha256(current).hexdigest() not in _STOCK_PROXY_PARAMS_SHA256:
             if re.search(rb"(?m)^\s*proxy_hide_header\s+Content-Security-Policy\s*;", current):
                 warn("custom nginx proxy-params.conf hides application Content-Security-Policy; "
                      "remove that proxy_hide_header directive, then run nginx -t and reload nginx "
                      "before using document annotation")
             return
-        log("upgrading stock nginx proxy parameters to preserve application CSP")
+        log("replacing the unedited nginx proxy-params.conf of an earlier release")
     import shutil
     shutil.copy(template, target)
     os.chmod(target, 0o644)
