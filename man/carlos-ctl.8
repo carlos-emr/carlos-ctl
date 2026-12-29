@@ -700,11 +700,16 @@ The command adapter requires a compatible Java export engine that explicitly
 advertises the requested qualified profile. Without that engine the adapter
 refuses before creating a delegation and cannot produce a clinical export.
 .IP
-New requests select either
+Choose exactly one selection option for a new request.
 .B --physicians ID[,ID]
-for every roster status or
+includes every patient status on the primary-provider rosters.
+.B --active-physicians ID[,ID]
+selects patients with status AC when the engine reads those rosters.
+Merged charts can still include inactive records.
+If the engine lacks this feature, the adapter refuses the request before
+delegation. It never falls back to all statuses.
 .B --patients-file PATH
-for a protected explicit selection. Categories default to all; an explicit
+uses a protected explicit selection. Categories default to all. An explicit
 .B --categories LIST
 must include Demographics. Encryption recipient and complete historical-audit
 access use server registry keys, never a command-line private key or password.

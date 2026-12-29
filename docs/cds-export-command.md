@@ -22,6 +22,8 @@ must identify `engine` as `cds-export`, protocol 1, Java 25, a heap budget of
 at least 128 MiB (no maximum of carlos-ctl's own), and operations `export`, `status`, `resume`, `cancel`, `report` and
 `download`. A new export additionally needs its exact profile in `qualifiedProfiles`.
 Detached submission and submission lookup require literal `true` capability flags.
+Only `--active-physicians` requires the additional `activePhysicianRoster` flag
+to be `true`. Older engines can still process existing selection options.
 A mismatched or unqualified engine is refused before a delegation ticket is created.
 
 The invoking Unix identity is independently established by the root supervisor.
@@ -35,10 +37,20 @@ Normal completion removes the owned ticket. The installed tmpfiles rules also
 retire orphan import/export tickets older than ten minutes when the system's
 cleanup timer runs; package installation does not create application identities.
 
-New requests require an explicit provider, profile, encryption recipient registry key,
-verified audit-plan registry key, and either physician roster IDs or a protected patient
-selection file. Categories default to all; an explicit list must include Demographics.
-Physician rosters include all statuses. The Java engine validates a protected UTF-8
+New requests require an explicit provider, profile, encryption recipient registry key
+and verified audit-plan registry key. Categories default to all. An explicit list must
+include Demographics. Choose exactly one patient selection option.
+
+* `--physicians ID[,ID]` includes every patient status on the primary-provider rosters.
+* `--active-physicians ID[,ID]` selects patients with status `AC` when the engine
+  reads those rosters. A merged chart can still include inactive records.
+* `--patients-file PATH` selects patients from a protected file.
+
+The engine records the roster choice with the job. Once it seals the patient list,
+resuming the job uses that list even if patient statuses change. The adapter never
+falls back to all statuses if the active roster option is unavailable.
+
+For `--patients-file`, the Java engine validates a protected UTF-8
 JSON selection file with the exact shape `{"version":1,"patients":[27,28]}`. IDs must be
 positive, unique integers, with at most 10,000 patients. Paths must remain inside
 `cds.export.selectionRoot` and meet the Java ownership/permission/no-symlink checks; a
