@@ -26,7 +26,7 @@ from .util import (
 # 'other' is a deliberate ALIAS for Ontario, not a third jurisdiction: the WAR
 # ships only common/on/bc migration locations, and the application recognises
 # only ON and BC. Rendering billregion=OTHER would not give a neutral install,
-# it would give a broken one — Billing2Action is
+# it would give a broken one — the /billing page chooses by
 # `return "ON".equals(region) ? "ON" : "BC";`, so the Billing tab would chain
 # into the BC screens against tables the on migrations never create; ~40 JSP
 # and Java sites do an exact .equals("ON"); and FlywaySchemaValidator
