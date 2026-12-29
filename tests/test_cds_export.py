@@ -17,10 +17,32 @@ from carlos_ctl import cdsexport, cdsruntime
 
 EXPORT = ["--provider", "007", "--physicians", "007,T099", "--profile", "omd-5.2",
           "--recipient", "recipient-fixture", "--audit-plan", "retained-fixture"]
+ACTIVE_EXPORT = [*EXPORT[:2], "--active-physicians", "T099,007", *EXPORT[4:]]
 RUN = "0f1e2d3c-4b5a-4987-8a6b-5c4d3e2f1a0b"
 CAPS = {"engine": "cds-export", "protocol": 1, "java": 25, "cliHeapMiB": 512,
         "operations": sorted(cdsexport.OPERATIONS), "qualifiedProfiles": ["omd-5.2"],
         "submissionLookup": True, "detachedSubmission": True}
+
+
+class TestExportSetup(unittest.TestCase):
+    def test_only_the_two_exact_commands_reach_the_installed_helper(self):
+        with mock.patch.object(os, "geteuid", return_value=0), mock.patch.object(cdsexport.util, "hold_db_ownership_lock") as lock, \
+                mock.patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=2)) as run:
+            for verb in ("setup-status", "repair-setup"):
+                self.assertEqual(2, cdsexport.cmd_cds_export([verb]))
+                run.assert_called_with(["/usr/lib/carlos-emr/carlos-emr-cds-setup", verb], check=False)
+            lock.assert_called_once_with("cds-export repair-setup")
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertNotEqual(0, cdsexport.cmd_cds_export(["repair-setup", "--provider", "FAKE"]))
+            self.assertEqual(2, run.call_count)
+
+    def test_no_setup_without_root_or_a_matching_package(self):
+        with mock.patch.object(subprocess, "run", side_effect=FileNotFoundError()) as run, contextlib.redirect_stderr(io.StringIO()):
+            with mock.patch.object(os, "geteuid", return_value=1000):
+                self.assertEqual(3, cdsexport.cmd_cds_export(["repair-setup"]))
+                run.assert_not_called()
+            with mock.patch.object(os, "geteuid", return_value=0):
+                self.assertEqual(2, cdsexport.cmd_cds_export(["setup-status"]))
 
 
 class TestExportArguments(unittest.TestCase):
@@ -39,6 +61,8 @@ class TestExportArguments(unittest.TestCase):
             args = cdsexport.parse_args(argv)
         self.assertEqual(args.patients_file, os.path.abspath("./selection-fixture.json"))
         self.assertNotIn("--physicians", cdsexport.engine_arguments(args))
+        self.assertNotIn("--active-physicians", cdsexport.engine_arguments(args))
+        self.assertEqual(cdsexport.engine_arguments(args)[-2:], ["--patients-file", args.patients_file])
 
     def test_categories_must_explicitly_include_demographics(self):
         args = cdsexport.parse_args(EXPORT + ["--categories", "Reports,Demographics"])
@@ -62,7 +86,8 @@ class TestExportArguments(unittest.TestCase):
         for operation in ("status", "resume", "cancel", "report"):
             args = cdsexport.parse_args(["--provider", "007", "--" + operation, RUN])
             self.assertEqual(cdsexport.engine_arguments(args), ["--operation", operation, "--provider", "007", "--run", RUN])
-            for extra in (["--profile", "omd-5.2"], ["--physicians", "007"], ["--facility", "1"], ["--submission-key", "other"]):
+            for extra in (["--profile", "omd-5.2"], ["--physicians", "007"], ["--active-physicians", "007"],
+                          ["--facility", "1"], ["--submission-key", "other"]):
                 with self.subTest(operation=operation, extra=extra), self.assertRaises(cdsexport.CdsCommandError):
                     cdsexport.parse_args(["--provider", "007", "--" + operation, RUN, *extra])
         resumed = cdsexport.parse_args(["--provider", "007", "--resume", RUN, "--detach"])
@@ -89,9 +114,17 @@ class TestExportArguments(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(cdsexport.CdsCommandError) as error:
                 cdsexport.parse_args(EXPORT + extra)
             self.assertNotIn("SENTINEL", str(error.exception))
-        for physicians in ("007,007", "007,", "007,٣"):
-            with self.subTest(physicians=physicians), self.assertRaises(cdsexport.CdsCommandError):
-                cdsexport.parse_args([*EXPORT[:3], physicians, *EXPORT[4:]])
+        for flag in ("--physicians", "--active-physicians"):
+            for physicians in ("", "007,007", "007,", "007,٣", ",".join(map(str, range(101)))):
+                with self.subTest(flag=flag, physicians=physicians), self.assertRaises(cdsexport.CdsCommandError):
+                    cdsexport.parse_args([*EXPORT[:2], flag, physicians, *EXPORT[4:]])
+
+    def test_active_roster_cannot_be_repeated_or_combined_with_another_selection(self):
+        for flag in ("--active-physicians", "--physicians", "--patients-file"):
+            with self.subTest(flag=flag), self.assertRaises(cdsexport.CdsCommandError) as error:
+                cdsexport.parse_args([*ACTIVE_EXPORT, flag, "SENTINEL"])
+            self.assertEqual(error.exception.code, 1)
+            self.assertNotIn("SENTINEL", str(error.exception))
 
     def test_run_identifiers_are_canonical_uuids_before_any_ticket_is_issued(self):
         for value in ("run-fixture", RUN.upper(), RUN + "x", "{" + RUN + "}", RUN.replace("-", "")):
@@ -107,7 +140,7 @@ class TestExportArguments(unittest.TestCase):
     def test_help_works_without_root_or_an_installed_war(self):
         cp = subprocess.run([sys.executable, "-m", "carlos_ctl.cli", "cds-export", "--help"], capture_output=True, text=True)
         self.assertEqual(cp.returncode, 0, cp.stderr)
-        for flag in ("--physicians", "--patients-file", "--detach", "--status-submission", "--download"):
+        for flag in ("--physicians", "--active-physicians", "--patients-file", "--detach", "--status-submission", "--download"):
             self.assertIn(flag, cp.stdout)
 
 
@@ -184,6 +217,28 @@ class TestExportEngineBoundary(unittest.TestCase):
         self.assertEqual(executed.call_args.args[0], ["java", "-Xmx512m"])
         self.assertEqual(executed.call_args.args[1], created.call_args.args[4])
         ticket.remove.assert_called_once()
+
+    def test_roster_mode_is_bound_to_the_ticket_and_engine_arguments(self):
+        for request, caps, flag in ((EXPORT, CAPS, "--physicians"),
+                                    (ACTIVE_EXPORT, {**CAPS, "activePhysicianRoster": True}, "--active-physicians")):
+            with self.subTest(flag=flag):
+                result, ticket, created, executed = self.invoke(request, caps)
+                self.assertEqual(result, 0)
+                expected = ["--operation", "export", "--provider", "007", "--profile", "omd-5.2",
+                            "--categories", "all", "--recipient", "recipient-fixture",
+                            "--audit-plan", "retained-fixture", flag, "007,T099"]
+                self.assertEqual(created.call_args.args[4], expected)
+                self.assertEqual(executed.call_args.args[1], expected)
+                ticket.remove.assert_called_once()
+
+    def test_active_roster_refuses_older_or_incompatible_engines_before_delegation(self):
+        for value in (None, False, 1, "true"):
+            with self.subTest(value=value):
+                capabilities = CAPS if value is None else {**CAPS, "activePhysicianRoster": value}
+                result, _, created, executed = self.invoke(ACTIVE_EXPORT, capabilities)
+                self.assertEqual(result, 2)
+                created.assert_not_called()
+                executed.assert_not_called()
 
     def test_a_heap_above_the_old_16384_mib_limit_reaches_the_engine(self):
         # carlos-ctl sets no heap maximum of its own; the engine's configured heap is used as is.

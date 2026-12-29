@@ -80,6 +80,8 @@ _USAGE = """carlos-ctl — administration for a CARLOS EMR host
   carlos-ctl cds-export           durable OntarioMD CDS export jobs
                                   with foreground or detached submission,
                                   status/resume/cancel/report/download
+  carlos-ctl cds-export setup-status   check the installed export folders, key and time zone
+  carlos-ctl cds-export repair-setup   provision missing setup without replacing existing keys
 
   carlos-ctl cert status          what certificate is being served
   carlos-ctl cert selfsigned      (re)generate the self-signed certificate

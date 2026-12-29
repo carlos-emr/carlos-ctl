@@ -560,6 +560,18 @@ def _report_drugref_seed() -> None:
              "dpkg-reconfigure carlos-emr-drugref does not overwrite populated databases.")
 
 
+def _provision_cds_export() -> int:
+    """The caller already holds the provisioning lock. Older packages have no helper."""
+    helper = Path(util.LIB, "carlos-emr-cds-setup")
+    if not helper.is_file():
+        return 0
+    try:
+        return run([str(helper), "repair-setup"]).returncode
+    except OSError:
+        warn("could not run the installed CDS setup helper")
+        return 1
+
+
 def _apply_chart_filter_defaults() -> int:
     # Older application packages do not ship this migration.
     if not CHART_FILTER_DEFAULTS.is_file():
@@ -644,6 +656,7 @@ def cmd_finish_install(argv) -> int:
     # running and the site enabled, fails outright on a port it cannot bind.
     _free_front_door(s.bind_ip, boot)
     _required("init-config", config.cmd_init_config, [], note=note)
+    _required("CDS export setup", _provision_cds_export, note=note)
     _required("the chart filter defaults migration", _apply_chart_filter_defaults, note=note)
     _required("db-apply-settings", dbops.cmd_db_apply_settings, [], note=note)
     _required("db-users", dbops.cmd_db_users, [], note=note)

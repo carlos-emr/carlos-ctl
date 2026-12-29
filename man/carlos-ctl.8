@@ -695,16 +695,32 @@ inspect the recorded per-patient/category outcomes, outstanding review,
 attachments/contacts/routing/audit and report-delivery state.
 .SS CDS patient-data export
 .TP
+.B cds-export setup-status
+As root, check local export storage, keys and the clinic time zone without
+changing them. Requires the setup helper installed by the CARLOS EMR package.
+.TP
+.B cds-export repair-setup
+As root, run the same helper under the provisioning lock to supply missing
+defaults. Existing settings and keys are preserved. Restore lost keys from
+backup. Restart CARLOS after configuration changes and repeat
+.BR "cds-export setup-status" .
+Neither setup command enables export, grants access or registers a recipient.
+.TP
 .B cds-export --provider ID --profile KEY --recipient KEY --audit-plan KEY
 The command adapter requires a compatible Java export engine that explicitly
 advertises the requested qualified profile. Without that engine the adapter
 refuses before creating a delegation and cannot produce a clinical export.
 .IP
-New requests select either
+Choose exactly one selection option for a new request.
 .B --physicians ID[,ID]
-for every roster status or
+includes every patient status on the primary-provider rosters.
+.B --active-physicians ID[,ID]
+selects patients with status AC when the engine reads those rosters.
+Merged charts can still include inactive records.
+If the engine lacks this feature, the adapter refuses the request before
+delegation. It never falls back to all statuses.
 .B --patients-file PATH
-for a protected explicit selection. Categories default to all; an explicit
+uses a protected explicit selection. Categories default to all. An explicit
 .B --categories LIST
 must include Demographics. Encryption recipient and complete historical-audit
 access use server registry keys, never a command-line private key or password.

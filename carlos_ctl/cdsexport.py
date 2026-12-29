@@ -10,8 +10,9 @@ import argparse
 import os
 import re
 import sys
+import subprocess
 from typing import Sequence
-from . import cdsruntime
+from . import cdsruntime, util
 
 MAIN_CLASS = "io.github.carlos_emr.carlos.demographic.cdsexport.CdsExport"
 PROTOCOL = 1
@@ -108,6 +109,9 @@ def parser():
     selection = ap.add_mutually_exclusive_group()
     selection.add_argument("--physicians", action=_Once, type=_physicians, metavar="ID[,ID]",
                            help="discover the primary-provider (MRP) roster, including every patient status")
+    selection.add_argument("--active-physicians", action=_Once, type=_physicians, metavar="ID[,ID]",
+                           help="select patients with active status (AC) on these primary-provider rosters; "
+                                "merged charts can include inactive records")
     selection.add_argument("--patients-file", action=_Once, metavar="PATH",
                            help="protected UTF-8 JSON patient selection file within the configured selection root")
     ap.add_argument("--profile", action=_Once, choices=PROFILES,
@@ -147,7 +151,8 @@ def parse_args(argv: Sequence[str]):
     args.run_id = getattr(args, existing[0]) if existing else None
     provided = getattr(args, "_provided", set())
     if args.operation == "export":
-        if not (args.physicians or args.patients_file) or not args.profile or not args.recipient or not args.audit_plan:
+        selection = args.physicians or args.active_physicians or args.patients_file
+        if not selection or not args.profile or not args.recipient or not args.audit_plan:
             ap.error("new exports require selection, profile, recipient and audit plan")
         if args.artifact or args.output:
             ap.error("download-only options")
@@ -191,6 +196,8 @@ def engine_arguments(args):
                  "--recipient", args.recipient, "--audit-plan", args.audit_plan]
         if args.physicians:
             argv += ["--physicians", ",".join(args.physicians)]
+        elif args.active_physicians:
+            argv += ["--active-physicians", ",".join(args.active_physicians)]
         else:
             argv += ["--patients-file", args.patients_file]
         if args.facility:
@@ -213,6 +220,16 @@ def cmd_cds_export(argv: Sequence[str]) -> int:
     ticket = None
     result = 2
     try:
+        if list(argv) in (["setup-status"], ["repair-setup"]):
+            if os.geteuid() != 0:
+                raise CdsCommandError("CDS_AUTHORIZATION: use sudo carlos-ctl cds-export", 3)
+            helper = os.path.join(util.LIB, "carlos-emr-cds-setup")
+            if argv[0] == "repair-setup":
+                util.hold_db_ownership_lock("cds-export repair-setup")
+            try:
+                return subprocess.run([helper, argv[0]], check=False).returncode
+            except OSError:
+                raise CdsCommandError("CDS_SETUP_UNAVAILABLE: install a CARLOS package with CDS setup support", 2) from None
         args = parse_args(argv)
         if os.geteuid() != 0:
             raise CdsCommandError("CDS_AUTHORIZATION: use sudo carlos-ctl cds-export", 3)
@@ -223,6 +240,8 @@ def cmd_cds_export(argv: Sequence[str]) -> int:
         if args.operation == "export" and (not isinstance(capabilities.get("qualifiedProfiles"), list)
                                           or args.profile not in capabilities["qualifiedProfiles"]):
             raise CdsCommandError("CDS_HANDSHAKE: the requested export profile is not qualified by the installed engine", 2)
+        if args.active_physicians and capabilities.get("activePhysicianRoster") is not True:
+            raise CdsCommandError("CDS_HANDSHAKE: active patient selection requires a matching CARLOS release", 2)
         if args.status_submission and capabilities.get("submissionLookup") is not True:
             raise CdsCommandError("CDS_HANDSHAKE: submission lookup requires a matching CARLOS release", 2)
         if args.detach and capabilities.get("detachedSubmission") is not True:
