@@ -1222,19 +1222,26 @@ class TestRoleAdvisories(unittest.TestCase):
             self.assertFalse(rule.match(bad), bad)
 
     @requires_carlos_src
-    def test_login_name_rule_matches_the_engine_and_login2action(self):
+    def test_login_name_rule_matches_the_engine_and_the_login(self):
         # three copies of one rule: the standalone preflight (imports
         # nothing), the engine, and the Java login they both describe.
-        # Login2Action is the authority; the Python copies are pinned to
+        # The Java class is the authority; the Python copies are pinned to
         # it so a change there fails here instead of at a clinic's login.
         # A contract with carlos-emr/carlos: runs in its CI (CARLOS_SRC).
+        # The class was called Login2Action until CARLOS left Struts and is
+        # LoginController since; this suite runs against both.
         self.assertEqual(pf.LOGIN_NAME_PATTERN,
                          o19etl.LOGIN_NAME_PATTERN)
-        java = Path(carlos_path(
-            "src/main/java/io/github/carlos_emr/carlos/login/"
-            "Login2Action.java")).read_text()
+        login = Path(carlos_path(
+            "src/main/java/io/github/carlos_emr/carlos/login"))
+        sources = [login / name
+                   for name in ("LoginController.java", "Login2Action.java")
+                   if (login / name).is_file()]
+        self.assertEqual(len(sources), 1,
+                         "exactly one login class under either name")
+        java = sources[0].read_text()
         m = re.search(r'Pattern\.matches\("([^"]+)", userName\)', java)
-        self.assertIsNotNone(m, "Login2Action's user-name rule moved")
+        self.assertIsNotNone(m, "the login's user-name rule moved")
         self.assertEqual("^" + m.group(1) + "$", pf.LOGIN_NAME_PATTERN)
         self.assertEqual(java.count('Pattern.matches("[a-zA-Z0-9]{1,30}"'),
                          2, "the login and the forced-reset re-auth both")

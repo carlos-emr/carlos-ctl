@@ -307,7 +307,7 @@ def unsafe_identifiers(src_info: Dict[str, Dict[str, dict]]) -> List[str]:
 
 
 # CARLOS's login accepts exactly this user-name shape and nothing else
-# (Login2Action: `Pattern.matches("[a-zA-Z0-9]{1,30}", userName)`, else
+# (its Java class: `Pattern.matches("[a-zA-Z0-9]{1,30}", userName)`, else
 # the name becomes "Invalid Username" and the attempt fails before any
 # password check). OSCAR 19 has no such rule, so a clinic can carry
 # logins with '.', '_', '@' or '-' that CARLOS will refuse; those are
@@ -316,7 +316,7 @@ def unsafe_identifiers(src_info: Dict[str, Dict[str, dict]]) -> List[str]:
 # rule is enforced: an earlier, wider pattern accepted `it.admin` and
 # produced an administrator who could never log in (Ubuntu 26.04
 # rehearsal). o19_preflight.py carries a standalone copy of this pattern;
-# tests pin the two together and both to Login2Action's.
+# tests pin the two together and both to the Java class.
 LOGIN_NAME_PATTERN = "^[a-zA-Z0-9]{1,30}$"
 LOGIN_NAME_RE = re.compile(LOGIN_NAME_PATTERN)
 ADMIN_USER_RE = LOGIN_NAME_RE

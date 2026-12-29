@@ -2573,7 +2573,7 @@ def run_p3(ctx) -> None:
 
 def _make_password_hash():
     """(password, {bcrypt} hash, 4-digit pin) — same contract as
-    cmd_bootstrap_admin (Login2Action silently discards non-4-digit PINs)."""
+    cmd_bootstrap_admin (the login silently discards non-4-digit PINs)."""
     import bcrypt  # python3-bcrypt is a package dependency
     password = genpw()
     pin = genrandom(4, "0123456789")

@@ -4513,7 +4513,7 @@ def check_expired_logins(c):
                 "go-live."))
 
 
-# CARLOS's login accepts exactly this user-name shape (Login2Action:
+# CARLOS's login accepts exactly this user-name shape (its Java class:
 # `Pattern.matches("[a-zA-Z0-9]{1,30}", userName)`); anything else is
 # refused as "Invalid Username" before the password is looked at. OSCAR
 # 19 has no such rule. Standalone copy of carlos_ctl.o19etl

@@ -892,7 +892,7 @@ def cmd_bootstrap_admin(argv) -> int:
 
     import bcrypt  # python3-bcrypt is a package dependency
     password = genpw()
-    # EXACTLY FOUR DIGITS: Login2Action discards any submitted PIN that does
+    # EXACTLY FOUR DIGITS: the login discards any submitted PIN that does
     # not match [0-9]{4} and then compares the resulting empty string — a
     # six-digit PIN made the fresh administrator account impossible to log
     # into, with a message blaming the password. Verified live.

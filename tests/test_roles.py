@@ -1182,7 +1182,7 @@ class TestVerifyRoleChecks(unittest.TestCase):
         self.assertTrue(any("olduser" in line for line in private))
 
     def test_logins_carlos_refuses_by_name_are_an_advisory(self):
-        # OSCAR 19 allowed `dr.smith`; CARLOS's login (Login2Action,
+        # OSCAR 19 allowed `dr.smith`; CARLOS's login (the rule
         # [a-zA-Z0-9]{1,30}) refuses it before the password is checked.
         # An advisory with the count in report.txt, the names in the
         # private file, and no rename.
