@@ -23,6 +23,27 @@ CAPS = {"engine": "cds-export", "protocol": 1, "java": 25, "cliHeapMiB": 512,
         "submissionLookup": True, "detachedSubmission": True}
 
 
+class TestExportSetup(unittest.TestCase):
+    def test_only_the_two_exact_commands_reach_the_installed_helper(self):
+        with mock.patch.object(os, "geteuid", return_value=0), mock.patch.object(cdsexport.util, "hold_db_ownership_lock") as lock, \
+                mock.patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=2)) as run:
+            for verb in ("setup-status", "repair-setup"):
+                self.assertEqual(2, cdsexport.cmd_cds_export([verb]))
+                run.assert_called_with(["/usr/lib/carlos-emr/carlos-emr-cds-setup", verb], check=False)
+            lock.assert_called_once_with("cds-export repair-setup")
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertNotEqual(0, cdsexport.cmd_cds_export(["repair-setup", "--provider", "FAKE"]))
+            self.assertEqual(2, run.call_count)
+
+    def test_no_setup_without_root_or_a_matching_package(self):
+        with mock.patch.object(subprocess, "run", side_effect=FileNotFoundError()) as run, contextlib.redirect_stderr(io.StringIO()):
+            with mock.patch.object(os, "geteuid", return_value=1000):
+                self.assertEqual(3, cdsexport.cmd_cds_export(["repair-setup"]))
+                run.assert_not_called()
+            with mock.patch.object(os, "geteuid", return_value=0):
+                self.assertEqual(2, cdsexport.cmd_cds_export(["setup-status"]))
+
+
 class TestExportArguments(unittest.TestCase):
     def test_explicit_roster_and_literal_provider_keys_reach_the_engine(self):
         args = cdsexport.parse_args(EXPORT)

@@ -111,6 +111,13 @@ without capture and retires its own attestation after the engine exits.
 See [the operator reference](docs/carlos-ctl.md#cds-import) and
 `carlos-ctl cds-import --help` for flags and exit semantics.
 
+Run `sudo carlos-ctl cds-export setup-status` to check chart export storage, key and
+time zone. Run `sudo carlos-ctl cds-export repair-setup` to supply missing defaults
+with the same helper used by the CARLOS installer. Both commands require an EMR
+package with the setup helper. Restore a lost active key from backup. Repair never
+rotates an active key or overwrites site settings. Restart CARLOS after changing settings.
+These commands do not enable export, grant access or register recipients.
+
 `carlos-ctl cds-export` runs OntarioMD CDS exports through the same durable CARLOS
 jobs as the browser: foreground or detached, with status, resume, cancel, report and
 recipient-encrypted download. It requires a matching qualified Java engine before

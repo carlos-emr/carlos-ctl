@@ -10,8 +10,9 @@ import argparse
 import os
 import re
 import sys
+import subprocess
 from typing import Sequence
-from . import cdsruntime
+from . import cdsruntime, util
 
 MAIN_CLASS = "io.github.carlos_emr.carlos.demographic.cdsexport.CdsExport"
 PROTOCOL = 1
@@ -213,6 +214,16 @@ def cmd_cds_export(argv: Sequence[str]) -> int:
     ticket = None
     result = 2
     try:
+        if list(argv) in (["setup-status"], ["repair-setup"]):
+            if os.geteuid() != 0:
+                raise CdsCommandError("CDS_AUTHORIZATION: use sudo carlos-ctl cds-export", 3)
+            helper = os.path.join(util.LIB, "carlos-emr-cds-setup")
+            if argv[0] == "repair-setup":
+                util.hold_db_ownership_lock("cds-export repair-setup")
+            try:
+                return subprocess.run([helper, argv[0]], check=False).returncode
+            except OSError:
+                raise CdsCommandError("CDS_SETUP_UNAVAILABLE: install a CARLOS package with CDS setup support", 2) from None
         args = parse_args(argv)
         if os.geteuid() != 0:
             raise CdsCommandError("CDS_AUTHORIZATION: use sudo carlos-ctl cds-export", 3)
