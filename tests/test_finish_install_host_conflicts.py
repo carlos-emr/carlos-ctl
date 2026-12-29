@@ -109,6 +109,35 @@ class FinishInstallCase(unittest.TestCase):
         return [c for c in self.commands() if c[:1] == ["mariadb"]]
 
 
+class TestCdsRecovery(FinishInstallCase):
+
+    def test_retries_after_config_under_the_lock_and_retains_marker_on_failure(self):
+        helper = p.Path(self.tmp, "carlos-emr-cds-setup")
+        helper.touch()
+
+        def repair(cmd, **kwargs):
+            if str(helper) in cmd:
+                self.assertIsNotNone(p._LOCK_HANDLE)
+                self.mocks["cmd_init_config"].assert_called_once()
+                return completed(2)
+            return completed()
+
+        self.mocks["run"].side_effect = repair
+        with mock.patch.object(p.util, "LIB", self.tmp):
+            rc, out, err = self.finish(["--boot"])
+            self.assertEqual(rc, 1, out + err)
+            self.assertIn("CDS export setup failed", err)
+            self.assertTrue(os.path.exists(self.marker))
+            self.assertIn([str(helper), "repair-setup"], self.commands())
+            self.mocks["cmd_db_apply_settings"].assert_not_called()
+            self.mocks["run"].side_effect = None
+            self.mocks["_table_count"].return_value = 0
+            rc, out, err = self.finish(["--boot"])
+            self.assertEqual(rc, 0, out + err)
+            self.assertFalse(os.path.exists(self.marker))
+            self.assertEqual(self.commands().count([str(helper), "repair-setup"]), 2)
+
+
 class TestChartFilterDefaultsRecovery(FinishInstallCase):
 
     def test_does_not_clear_incomplete_state_when_the_shipped_migration_fails(self):
