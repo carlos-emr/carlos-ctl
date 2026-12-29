@@ -695,6 +695,17 @@ inspect the recorded per-patient/category outcomes, outstanding review,
 attachments/contacts/routing/audit and report-delivery state.
 .SS CDS patient-data export
 .TP
+.B cds-export setup-status
+As root, check local export storage, keys and the clinic time zone without
+changing them. Requires the setup helper installed by the CARLOS EMR package.
+.TP
+.B cds-export repair-setup
+As root, run the same helper under the provisioning lock to supply missing
+defaults. Existing settings and keys are preserved. Restore lost keys from
+backup. Restart CARLOS after configuration changes and repeat
+.BR "cds-export setup-status" .
+Neither setup command enables export, grants access or registers a recipient.
+.TP
 .B cds-export --provider ID --profile KEY --recipient KEY --audit-plan KEY
 The command adapter requires a compatible Java export engine that explicitly
 advertises the requested qualified profile. Without that engine the adapter

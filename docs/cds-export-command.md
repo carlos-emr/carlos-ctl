@@ -11,6 +11,24 @@ The matching web application submits durable jobs asynchronously. Qualification
 evidence for the paired revisions is recorded in
 [carlos-emr/carlos#5706](https://github.com/carlos-emr/carlos/pull/5706).
 
+## Check and repair a host
+
+These two commands require root and a CARLOS package with the CDS setup helper.
+They take no provider, patient or job arguments.
+
+- `sudo carlos-ctl cds-export setup-status` checks storage, key files and the clinic
+  time zone without changing the installation. `CDS_SETUP_READY` confirms the
+  local setup. It does not check the recipient or authorize an export.
+- `sudo carlos-ctl cds-export repair-setup` runs the installer helper under the
+  provisioning lock. It creates missing defaults on a fresh host, preserves
+  existing settings and keys, and reports unsafe permissions and missing keys.
+  Restore a lost key from backup. Restart CARLOS after a configuration change.
+
+Run `setup-status` again after repair. An administrator still needs to configure
+delivery and enable export in CARLOS. Existing file-based policies remain in use.
+
+## Export jobs
+
 Import and export share `cdsruntime.py` for Java launch selection, bounded capability
 probes, root-issued delegation tickets, signal forwarding and process outcomes.
 Clinical mapping, permissions, snapshots, jobs and package publication belong to
